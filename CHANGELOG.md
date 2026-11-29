@@ -1,3 +1,10 @@
+## Control 0.10.52 — én fast Spotify-kvote, og køen virker, mens Spotify siger vent
+
+- Alle kald til Spotifys Web API går nu gennem én fælles kvote pr. konto: 30 kald i minuttet i jævn takt og højst 30 i et ryk, langt under Spotifys egen grænse. Baggrundslæsninger (afspilning, enheder, kølabels) lader altid de sidste 10 stå til tryk (afspil, søg, Find musik); er der ikke plads, sendes intet, og den sidste tilstand bliver stående. To ens læsninger på samme tid bliver til ét kald.
+- Mens musik spiller på PodConnects egen højttaler, læses Spotify hvert 10. sekund (Speakers melder selv ændringer), på en anden enhed hvert 5. sekund (før hvert 3.). Enhedslisten læses højst én gang i minuttet og efter et tryk. Når et rums musik skifter, læses kontoen højst én gang pr. 5 sekunder, aldrig én gang pr. ændring. Målt i en 10-minutters prøve med kø-siden åben: ca. 10 kald i minuttet (før ca. 45).
+- Spotifys »vent« (Retry-After) huskes nu også hen over en genstart af Home Assistant: intet kald før tidspunktet. Før kaldte en genstart midt i en pause straks igen og fik timer oveni (Green 29/11: 8395 s, så 7229 s).
+- Rummets kø kommer fra Speakers alene, når kontoens Spotify-tilstand ikke er til at få (rate limit, for gammel, eller ikke fanget op efter en start): `get_room_queue_controls` viser kø-rækkerne, og et tryk på en række forberedes og udføres med Speakers' egne værn. Ny læsetjeneste `get_room_queue_binding` siger, hvor kontoens musik spiller ifølge Speakers (motor, rum, HomePod) uden Web API. Web API-læsningen af kontoens kø bruges kun til at sætte navne på rækker, højst hvert 30. sekund pr. nummer.
+
 ## Control 0.10.51 — køen og tidslinjen følger rummet med det samme
 
 - Når musikken i et rum skifter (en start, et nyt nummer, pause eller stop), læser PodConnect nu straks kontoens Spotify-tilstand. Før kunne der gå op til 10 s efter en start, og imens blev hver kø-læsning afvist, så PodView viste en tom kø og »Afspilning ikke bekræftet«, selv om musikken spillede.

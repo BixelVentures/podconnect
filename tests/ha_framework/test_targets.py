@@ -63,6 +63,9 @@ def expire_spotify_backoff(entries):
 class TargetFrameworkTests(unittest.IsolatedAsyncioTestCase):
     # The PodConnect speaker's Spotify id; only that device becomes an HA entity.
     engine_identity = "a" * 40
+    # These tests send far more than a family does (132 commands in a second): the
+    # account's call budget is lifted unless a test measures it (test_spotify_budget).
+    spotify_budget_capacity = 1e9
 
     async def asyncSetUp(self):
         self.stack = AsyncExitStack()
@@ -103,6 +106,12 @@ class TargetFrameworkTests(unittest.IsolatedAsyncioTestCase):
             self.stack.enter_context(
                 patch.object(spotify_api, "SPOTIFY_API", self.base + "/spotify")
             )
+            # Fixtures borrowing this setUp (CommandFrameworkTests) get the same default.
+            capacity = getattr(self, "spotify_budget_capacity", 1e9)
+            if capacity is not None:
+                self.stack.enter_context(
+                    patch.object(spotify_api.SpotifyBudget, "CAPACITY", capacity)
+                )
 
             (Path(self.temp.name) / "custom_components").symlink_to(
                 ROOT / "custom_components", target_is_directory=True

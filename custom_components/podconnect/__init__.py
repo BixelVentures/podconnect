@@ -27,6 +27,7 @@ from homeassistant.helpers.config_entry_oauth2_flow import (
     OAuth2Session,
     async_get_config_entry_implementation,
 )
+from homeassistant.helpers.storage import Store
 
 from .account_diagnostic_service import register_account_diagnostic_service
 from .api import SpotifyApi, SpotifyApiError
@@ -314,7 +315,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: PodConnectConfigEntry) -
     if not set(session.token["scope"].split(" ")).issuperset(SPOTIFY_SCOPES):
         raise ConfigEntryAuthFailed("Spotify scopes changed; please re-authenticate")
 
-    api = SpotifyApi(hass, session)
+    # Spotify's Retry-After survives a restart: no call before its deadline (Green
+    # 29 Nov: a restart during an 8395 s backoff called again and got 7229 s more).
+    api = SpotifyApi(
+        hass, session, Store(hass, 1, f"{DOMAIN}.rate_limit.{entry.entry_id}")
+    )
+    await api.async_restore_rate_limit()
     coordinator = PodConnectCoordinator(hass, entry, api)
     try:
         await coordinator.async_config_entry_first_refresh()

@@ -213,10 +213,11 @@ class RoomPlayerFrameworkTests(unittest.IsolatedAsyncioTestCase):
         asked = []
         account = entry.runtime_data.coordinator
 
-        async def request_refresh():
+        def request_refresh():
             asked.append(True)
 
-        with unittest.mock.patch.object(account, "async_request_refresh", request_refresh):
+        # One coalesced account read per change (coordinator.async_request_account_read), never one per event.
+        with unittest.mock.patch.object(account, "async_request_account_read", request_refresh):
             await self._read_rooms()
             self.assertEqual(asked, [])  # Nothing changed since the last read.
             self.room_rows["room-alpha"]["track"]["uri"] = "spotify:track:" + "B" * 22

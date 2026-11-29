@@ -157,6 +157,7 @@ def services(api=None, speakers=None):
         devices=AsyncMock(return_value=[device()]),
         playback_state=AsyncMock(return_value={"is_playing": False}),
         transfer=AsyncMock(),
+        async_restore_rate_limit=AsyncMock(),
     )
     data = SimpleNamespace(api=api, speakers=speakers, active=True)
     entries = [
@@ -914,6 +915,8 @@ class TargetTests(unittest.IsolatedAsyncioTestCase):
                     ConfigEntryAuthFailed=RuntimeError,
                     SPOTIFY_SCOPES=["scope-A"],
                     SpotifyApi=lambda *a: data.api,
+                    Store=lambda *a: None,
+                    DOMAIN="podconnect",
                     PodConnectCoordinator=lambda *a: coord,
                     ObservationReader=lambda c, a: SimpleNamespace(coordinator=c, api=a),
                     PlaybackCommands=command_owner,

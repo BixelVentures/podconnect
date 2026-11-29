@@ -28,8 +28,15 @@ SPOTIFY_SCOPES = [
 # How often to poll Spotify's Web API for playback state + devices.
 # Gentle on dev-mode rate limits; HomePod push-state (go-librespot events) lands in a later phase.
 POLL_INTERVAL_SECONDS = 10
-# While music plays, read Spotify more often so changes from other apps show quickly.
-ACTIVE_POLL_INTERVAL_SECONDS = 3
+# While music plays on another Spotify device (a phone), read Spotify more often so
+# changes from other apps show quickly. Music on PodConnect's own engine is followed
+# by Speakers' playback revisions instead, so it keeps the 10 s poll.
+ACTIVE_POLL_INTERVAL_SECONDS = 5
+# The device list changes rarely: read it at most once a minute (and after commands);
+# in between the playback read's own device row keeps it current.
+DEVICES_MAX_AGE_SECONDS = 60
+# A room's music changing asks for one account read; changes closer than this are one.
+ACCOUNT_READ_GAP_SECONDS = 5
 # Fired once per real playback change (state, track, device, volume, shuffle, repeat).
 EVENT_PLAYBACK_CHANGED = "podconnect_playback_changed"
 

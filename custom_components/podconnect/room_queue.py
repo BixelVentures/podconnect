@@ -12,9 +12,10 @@ import time
 import uuid
 
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.util import dt as dt_util
 
 from .artwork import validate_spotify_artwork
-from .observations import QUEUE_CACHE_S, current
+from .observations import PLAYBACK_MAX_AGE_S, QUEUE_CACHE_S, current
 from .room_transport import valid_identity
 from .speakers import SpeakersError
 
@@ -27,6 +28,15 @@ _H64 = re.compile(r"[a-f0-9]{64}")
 _DEC = re.compile(r"0|[1-9][0-9]{0,19}")
 _TRACK = re.compile(r"spotify:track:[A-Za-z0-9]{22}")
 _LOGGER = logging.getLogger(__name__)
+
+# Why the account observation (Spotify Web API) has nothing for the room right now.
+# The room's queue does not wait for it: Speakers owns that queue and fences every
+# occurrence (account, engine, room, session, revision, route and writer) itself.
+_ACCOUNT_UNOBSERVED = frozenset({"rate_limited", "stale", "unavailable"})
+# Labels from the account's queue (one Web API read) are asked for at most this often.
+METADATA_WARM_GAP_S = 30.0
+# How long Speakers' engine identity is reused for a Speakers-only binding.
+ENGINE_IDENTITY_TTL_S = 60.0
 
 
 # Finite CommandRejected kinds that may appear in a diagnostic log line.
@@ -187,6 +197,102 @@ class RoomQueue:
         self.preparations = {}
         self._queue_read_log_after = {}
         self._metadata_task = None
+        self._engine = None
+        self.speakers_only_reads = 0
+
+    def observe(self, hass, entry, target, *, for_command=False):
+        """The account's controls for the target, or Speakers' own when it has none.
+
+        The Web API observation may only add to the room's queue (labels); it never
+        gates it. While Spotify rate limits the account (or its observation is old,
+        or has not seen the start yet) the queue's authority is Speakers alone.
+        """
+        from .commands import CommandRejected
+
+        commands = self.commands
+        try:
+            return commands.controls(entry, target, for_command=for_command)
+        except CommandRejected as exc:
+            kind = str(exc)
+            if kind == "target_not_current":
+                seen = commands.data.observations.playback(entry)
+                if not seen.get("ok") or seen["playback"]["target"] is not None:
+                    raise
+            elif kind not in _ACCOUNT_UNOBSERVED:
+                raise
+        if not commands._refresh_owner_current(hass, entry):
+            raise CommandRejected("owner_replaced")
+        capacity = for_command or commands.command_sequence < 2**53 - 1
+        ready = capacity and (for_command or not commands.busy)
+        return {
+            "ok": True,
+            "schema": "podconnect.controls.v1",
+            "config_entry_id": entry,
+            "owner_epoch": commands.owner_epoch,
+            "poll_sequence": commands.data.coordinator.poll_sequence,
+            "next_command_sequence": commands.command_sequence + 1
+            if capacity
+            else None,
+            "observation": {
+                "status": "speakers_only",
+                "observed_at": dt_util.utcnow().isoformat(),
+                "age_ms": 0,
+                "max_age_ms": int(PLAYBACK_MAX_AGE_S * 1000),
+                "source": "podconnect_speakers",
+            },
+            "target": {"kind": "spotify_device", "target_id": target, "name": None},
+            "actions": [],
+            "volume_percent": None,
+            "track_play_supported": True,
+            "status": "ready" if ready else "awaiting_observation",
+            "physical_result_verified": False,
+        }
+
+    async def binding(self, hass, entry):
+        """Where the account's music plays, from Speakers alone (no Web API).
+
+        The room PodView asks about is bound when Speakers says Spotify plays there
+        for this account; the engine is Speakers' own configured Spotify identity.
+        """
+        from .speaker_rules import room_account
+
+        data = current(hass, entry, self.commands.data)
+        config = hass.config_entries.async_get_entry(entry)
+        rooms = getattr(data.rooms, "data", None)
+        if data.speakers is None or not isinstance(rooms, dict) or config is None:
+            return {"ok": False, "error_kind": "unavailable"}
+        playing = [
+            row
+            for row in rooms.values()
+            if isinstance(row, dict)
+            and row.get("source") == "spotify"
+            and row.get("state") in ("playing", "paused")
+        ]
+        if len(playing) != 1:
+            return {"ok": False, "error_kind": "not_playing"}
+        row = playing[0]
+        if room_account(row, config.unique_id) == "other":
+            return {"ok": False, "error_kind": "other_account"}
+        homepod = row.get("homepod_id")
+        if not isinstance(row.get("id"), str) or not _decimal(homepod, 1):
+            return {"ok": False, "error_kind": "unavailable"}
+        now = time.monotonic()
+        if self._engine is None or now >= self._engine[1]:
+            try:
+                engine = await data.speakers.start_identity()
+            except SpeakersError:
+                return {"ok": False, "error_kind": "unavailable"}
+            current(hass, entry, data)
+            self._engine = (engine, now + ENGINE_IDENTITY_TTL_S)
+        return {
+            "ok": True,
+            "schema": "podconnect.room_queue_binding.v1",
+            "config_entry_id": entry,
+            "target_id": self._engine[0],
+            "native_room_id": row["id"],
+            "homepod_id": homepod,
+            "source": "podconnect_speakers",
+        }
 
     def _warm_queue_metadata(self, hass, entry_id):
         if self._metadata_task is not None and not self._metadata_task.done():
@@ -210,9 +316,16 @@ class RoomQueue:
         async def warm():
             try:
                 verify()
+                started = time.monotonic()
                 await reader.queue(entry_id, 20, verify)
             except HomeAssistantError:
                 return
+            # A panel reads the room's queue every few seconds; its labels come from
+            # Speakers. The account's queue (a Web API read) fills gaps at most this
+            # often for the same track (a new track reads at once).
+            reader._queue_next_read_at = max(
+                reader._queue_next_read_at, started + METADATA_WARM_GAP_S
+            )
 
         self._metadata_task = entry.async_create_background_task(
             hass, warm(), "podconnect native queue labels", eager_start=False
@@ -275,8 +388,8 @@ class RoomQueue:
             != scope
         ):
             raise CommandRejected("owner_replaced")
-        observed = self.commands.controls(
-            request["config_entry_id"], request["target_id"], for_command=True
+        observed = self.observe(
+            hass, request["config_entry_id"], request["target_id"], for_command=True
         )
         # The selected occurrence is fenced by Speakers (observation, session,
         # queue revision, route and writer) at prepare and commit. A routine
@@ -294,7 +407,7 @@ class RoomQueue:
         try:
             scope = self._scope(hass, entry, target, room, homepod)
             reason = "playback_before_unavailable"
-            before = self.commands.controls(entry, target)
+            before = self.observe(hass, entry, target)
             observed = before
             # Several screens read the same room's queue. A newer read never
             # invalidates an older one; Speakers fences each occurrence at
@@ -308,7 +421,7 @@ class RoomQueue:
                 scope, autoplay_preview=autoplay_preview
             )
             reason = "playback_after_unavailable"
-            latest = self.commands.controls(entry, target)
+            latest = self.observe(hass, entry, target)
             observed = latest
             reason = "scope_changed"
             if self._scope(hass, entry, target, room, homepod) != scope:
@@ -483,7 +596,9 @@ class RoomQueue:
             )
         # Account metadata can label an existing Native occurrence, but it
         # cannot supply order, membership, authority, or an action deadline.
-        if (
+        if latest["observation"]["status"] == "speakers_only":
+            self.speakers_only_reads += 1
+        elif (
             (autoplay is None or autoplay["kind"] != "preview")
             and not cache_current
             and any(not row["metadata_known"] for row in items)

@@ -85,9 +85,9 @@ class RoomStatus(DataUpdateCoordinator[dict[str, dict]]):
     def _follow_account(self, rows: list[dict]) -> None:
         """A room's Spotify music changed (a start, a new track, pause or stop): read the account now.
 
-        The account observation (Spotify Web API, read every 10 s while idle) fences the queue, transport and moves.
-        Without this a start from idle is unknown to it for up to 10 s, and every queue read meanwhile fails (the
-        panel showed an empty queue for the whole song). The account coordinator debounces the requests.
+        The account observation (Spotify Web API, read every 10 s while idle) fences transport and moves. Without
+        this a start from idle is unknown to it for up to 10 s. The account coordinator coalesces the requests into
+        at most one read per ACCOUNT_READ_GAP_SECONDS, never one per change (Spotify's rate limit).
         """
         seen = {
             row["id"]: (row.get("state"), (row.get("track") or {}).get("uri"))
@@ -100,7 +100,7 @@ class RoomStatus(DataUpdateCoordinator[dict[str, dict]]):
         data = getattr(self.config_entry, "runtime_data", None)
         account = getattr(data, "coordinator", None)
         if account is not None:
-            self.hass.async_create_task(account.async_request_refresh(), eager_start=False)
+            account.async_request_account_read()
 
 
 async def async_setup_rooms(hass, entry, async_add_entities) -> None:
@@ -328,9 +328,9 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
             raise HomeAssistantError(f"{self.name or self.room_id}: start failed") from err
         finally:
             await self.coordinator.async_refresh()
-            # The account observation follows the start now, not at its next 10 s poll (queue, transport).
+            # The account observation follows the start soon, not at its next 10 s poll (transport, moves).
             if data.coordinator is not None:
-                await data.coordinator.async_request_refresh()
+                data.coordinator.async_request_account_read()
 
     async def async_play_from_library(self, source: str, shuffle: bool = False) -> None:
         raise HomeAssistantError("Library starts run through play_media on a room")

@@ -14,9 +14,11 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
-from .api import SpotifyApi, SpotifyApiError
+from .api import SpotifyApi, SpotifyApiError, SpotifyBudgetExceeded
 from .const import (
+    ACCOUNT_READ_GAP_SECONDS,
     ACTIVE_POLL_INTERVAL_SECONDS,
+    DEVICES_MAX_AGE_SECONDS,
     DOMAIN,
     EVENT_PLAYBACK_CHANGED,
     LOGGER,
@@ -25,11 +27,20 @@ from .const import (
 from .speakers import SpeakersError
 
 
+def _api_now(api) -> float:
+    """The API's own clock (budget, deadlines); monotonic time without one."""
+    clock = getattr(api, "_clock", None)
+    return clock() if callable(clock) else time.monotonic()
+
+
 class PodConnectCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     """Polls /me/player and /me/player/devices once per cycle for all entities."""
 
     _NATIVE_ENGINE_RECHECK_SECONDS = 60
     _NATIVE_WATCH_MAX_BACKOFF_SECONDS = 2
+    # Speakers' revisions can come in bursts (a start, a seek): one read per 0.75 s,
+    # each within the account's budget (api.SpotifyBudget).
+    _NATIVE_REFRESH_GAP_SECONDS = 0.75
 
     def __init__(self, hass: HomeAssistant, entry, api: SpotifyApi) -> None:
         """Initialise the coordinator."""
@@ -57,6 +68,18 @@ class PodConnectCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._native_pending = None
         self._native_last_started = 0.0
         self._native_last_completed = 0.0
+        # The last device list Spotify returned, and when (api clock).
+        self._devices_cached = True
+        self._devices = None
+        self._devices_at = 0.0
+        self._devices_wanted = False
+        # When the last account read was sent (api clock); demand reads keep a gap.
+        self._read_started_at = None
+        self._account_read_unsub = None
+        self._account_read_due = None
+        self.budget_deferred_polls = 0
+        # Speakers' playback revisions are arriving for the watched engine.
+        self._native_live = False
 
     async def _async_refresh(self, *args, native_scope=None, **kwargs):
         completed_before = self._native_last_completed
@@ -143,6 +166,7 @@ class PodConnectCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if scope == self._native_watch_scope:
             return
         self._native_watch_scope = scope
+        self._native_live = False
         self._native_pending = None
         for task in (self._native_watch_task, self._native_refresh_task):
             if task is not None and task is not asyncio.current_task():
@@ -171,6 +195,8 @@ class PodConnectCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             except SpeakersError:
                 # Older/unavailable Speakers keep normal Spotify polling in charge.
                 engine_checked = False
+                if self._native_live:
+                    self._native_lost()
                 await asyncio.sleep(delay)
                 # A room move or a fresh Speakers engine briefly has no bound
                 # route. Retry quickly so external pauses keep pushing to HA
@@ -178,6 +204,7 @@ class PodConnectCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 delay = min(self._NATIVE_WATCH_MAX_BACKOFF_SECONDS, delay * 2)
                 continue
             delay = 1
+            self._native_live = True
             if reply is None:
                 # Real quiet responses take 20s; cap retries for a broken fast server.
                 await asyncio.sleep(0.25)
@@ -209,12 +236,30 @@ class PodConnectCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # A fast stream can coalesce later changes without a hot request loop.
             await asyncio.sleep(0.25)
 
+    def _native_lost(self):
+        """Speakers stopped answering: Spotify's own poll takes over at once."""
+        self._native_live = False
+        playback = (
+            (self.data or {}).get("playback") if isinstance(self.data, dict) else None
+        )
+        if isinstance(playback, dict) and playback.get("is_playing"):
+            self.update_interval = timedelta(seconds=ACTIVE_POLL_INTERVAL_SECONDS)
+        if self.hass.is_stopping:
+            return
+        self.hass.async_create_background_task(
+            self._demand_refresh(), "podconnect native fallback read", eager_start=False
+        )
+
     async def _refresh_native_playback(self, scope):
         while (
             self._native_pending == scope
             and self._native_refresh_task is asyncio.current_task()
         ):
-            delay = self._native_last_started + 0.75 - self.hass.loop.time()
+            delay = (
+                self._native_last_started
+                + self._NATIVE_REFRESH_GAP_SECONDS
+                - self.hass.loop.time()
+            )
             if delay > 0:
                 await asyncio.sleep(delay)
             await self._async_refresh(native_scope=scope)
@@ -250,9 +295,11 @@ class PodConnectCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 playback.get("repeat_state"),
                 changed_at if type(changed_at) is int and changed_at > 0 else None,
             )
+            # Our own engine pushes its changes (Speakers' playback revisions); only
+            # music on another device needs the faster poll.
             self.update_interval = timedelta(
                 seconds=ACTIVE_POLL_INTERVAL_SECONDS
-                if playback.get("is_playing")
+                if playback.get("is_playing") and not self._native_followed()
                 else POLL_INTERVAL_SECONDS
             )
             if key == self._playback_key:
@@ -281,6 +328,8 @@ class PodConnectCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def async_refresh_after_command(self):
         """One bounded shared read; caller cancellation cannot cancel its owner."""
+        # A command can change the devices (a transfer): the next read includes them.
+        self._devices_wanted = True
         if self._command_refresh_task is None or self._command_refresh_task.done():
 
             async def refresh():
@@ -332,8 +381,67 @@ class PodConnectCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except (TimeoutError, UpdateFailed):
             return
 
+    def _native_followed(self) -> bool:
+        """Music on our own engine whose Speakers revisions arrive: they follow it."""
+        return self._native_watch_scope is not None and self._native_live
+
+    # --- demand reads: a room's music changed ---
+    def _now(self) -> float:
+        return _api_now(self.api)
+
+    def async_request_account_read(self) -> None:
+        """A room's music changed (start, track, pause, stop): read the account soon.
+
+        Never one read per event: while one is planned nothing more is planned, and
+        reads keep ACCOUNT_READ_GAP_SECONDS apart. Music on our own engine is already
+        followed by Speakers' playback revisions, so nothing is planned for it.
+        """
+        if self._account_read_unsub is not None or self.hass.is_stopping:
+            return
+        if self._native_followed():
+            return
+        started = self._read_started_at
+        gap = (
+            0.0 if started is None else started + ACCOUNT_READ_GAP_SECONDS - self._now()
+        )
+        self._account_read_due = self._now() + max(gap, 0.0)
+        if gap <= 0 and not self._poll_lock.locked():
+            self._fire_account_read()
+            return
+
+        @callback
+        def fire(_now) -> None:
+            self._account_read_unsub = None
+            self._fire_account_read()
+
+        self._account_read_unsub = async_call_later(self.hass, max(gap, 0.5), fire)
+
+    def _fire_account_read(self) -> None:
+        if self._account_read_unsub is not None:
+            self._account_read_unsub()
+            self._account_read_unsub = None
+        due, self._account_read_due = self._account_read_due, None
+        started = self._read_started_at
+        # A scheduled or native read that started since the request covers it.
+        if due is not None and started is not None and started >= due:
+            return
+        self.hass.async_create_background_task(
+            self._demand_refresh(), "podconnect account read", eager_start=False
+        )
+
+    async def _demand_refresh(self) -> None:
+        try:
+            async with asyncio.timeout(4):
+                self._check_command_owner()
+                await self.async_refresh()
+        except (TimeoutError, UpdateFailed):
+            return
+
     async def async_shutdown(self) -> None:
         await self.async_stop_native_playback()
+        if self._account_read_unsub is not None:
+            self._account_read_unsub()
+            self._account_read_unsub = None
         for unsub in self._followup_unsubs:
             unsub()
         self._followup_unsubs = []
@@ -350,23 +458,51 @@ class PodConnectCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 f"Spotify rate limited (retry-after={int(remaining + 0.999)}s)",
                 retry_after=remaining,
             )
+        clock = getattr(self.api, "_clock", None)
+        now = clock() if callable(clock) else time.monotonic()
+        # Without the cache (an owner built before it) every poll reads the devices.
+        cached = getattr(self, "_devices_cached", False)
+        read_devices = (
+            not cached
+            or self._devices is None
+            or self._devices_wanted
+            or now - self._devices_at >= DEVICES_MAX_AGE_SECONDS
+        )
+        budget = getattr(self.api, "budget", None)
+        if budget is not None and not budget.available(
+            "background", 2 if read_devices else 1
+        ):
+            # No room in PodConnect's own budget: nothing is sent and the last data
+            # stays (its age says how old it is). Taps keep their reserve.
+            self.budget_deferred_polls += 1
+            if isinstance(self.data, dict):
+                return self.data
+            raise UpdateFailed("Spotify call budget exhausted")
         self.poll_sequence += 1
         poll_sequence = self.poll_sequence
         poll_owner_epoch = getattr(self, "owner_epoch", None)
+        self._read_started_at = now
+        if cached and read_devices:
+            self._devices_wanted = False
 
         async def read_playback():
             playback = await self.api.playback_state()
             self._check_command_owner()
             return playback, dt_util.utcnow(), time.monotonic()
 
+        async def keep_devices():
+            return None
+
         reads = (
             asyncio.create_task(read_playback()),
-            asyncio.create_task(self.api.devices()),
+            asyncio.create_task(self.api.devices() if read_devices else keep_devices()),
         )
 
         def diagnose(outcome):
             # Introspect the same completed tasks only; no provider/body/error
             # text crosses this content-free best-effort diagnostic boundary.
+            if outcome == "budget":
+                return  # Nothing was sent; the deferral is counted, not logged.
             try:
                 if (
                     not isinstance(poll_owner_epoch, str)
@@ -429,7 +565,19 @@ class PodConnectCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 playback_result
             )
         except SpotifyApiError as err:
+            if getattr(err, "local_budget", False):
+                # PodConnect's own budget refused the read (SpotifyBudgetExceeded):
+                # nothing was sent; the last data stays.
+                outcome = "budget"
+                self.budget_deferred_polls += 1
+                if cached and read_devices:
+                    self._devices_wanted = True
+                if isinstance(self.data, dict):
+                    return self.data
+                raise UpdateFailed(str(err)) from err
             outcome = "spotify_api"
+            if cached and read_devices:
+                self._devices_wanted = True
             remaining = getattr(self.api, "rate_limit_remaining", lambda: 0.0)()
             if remaining > 0:
                 raise UpdateFailed(str(err), retry_after=remaining) from err
@@ -469,6 +617,10 @@ class PodConnectCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except Exception:
             diagnose("unexpected")
             raise
+        if devices is None:
+            devices = await self._current_devices(playback)
+        elif cached:
+            self._devices, self._devices_at = devices, now
         result = {
             "poll_sequence": poll_sequence,
             "playback": playback,
@@ -479,3 +631,32 @@ class PodConnectCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         }
         diagnose("success")
         return result
+
+    async def _current_devices(self, playback):
+        """The cached device list with the playing device's fresh row from playback.
+
+        A device Spotify plays on that the cached list does not know is read now.
+        """
+        device = playback.get("device") if isinstance(playback, dict) else None
+        target = device.get("id") if isinstance(device, dict) else None
+        rows = list(self._devices or [])
+        if target is not None and not any(
+            isinstance(row, dict) and row.get("id") == target for row in rows
+        ):
+            try:
+                rows = await self.api.devices()
+            except SpotifyBudgetExceeded:
+                return rows
+            self._check_command_owner()
+            self._devices, self._devices_at = rows, self._now()
+            return rows
+        if target is None:
+            return rows
+        return [
+            {**row, **device}
+            if isinstance(row, dict) and row.get("id") == target
+            else {**row, "is_active": False}
+            if isinstance(row, dict)
+            else row
+            for row in rows
+        ]

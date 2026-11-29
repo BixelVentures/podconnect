@@ -39,6 +39,8 @@ class RateLimitFixture(unittest.IsolatedAsyncioTestCase):
         test = self
         for name, value in (
             ("_clock", lambda self: test.now),
+            # Wall time moves with the test's clock (the persisted Retry-After deadline).
+            ("_wall", lambda self: 1_800_000_000.0 + test.now),
             ("_jitter", lambda self: 0.0),
         ):
             patcher = patch.object(spotify_api.SpotifyApi, name, value, create=True)

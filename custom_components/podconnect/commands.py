@@ -845,6 +845,12 @@ class PlaybackCommands:
                 observed = (
                     self.track_controls(entry_id, target_id, for_command=True)
                     if action in {"play_track", "play_context"}
+                    # A prepared queue occurrence needs no Web API observation:
+                    # Speakers fences it at commit (room_queue.RoomQueue.observe).
+                    else self.room_queue.observe(
+                        hass, entry_id, target_id, for_command=True
+                    )
+                    if room_queue is not None
                     else self.controls(
                         entry_id,
                         target_id,
@@ -1294,6 +1300,12 @@ def register_command_services(hass):
                 "physical_result_verified": False,
             }
 
+    async def room_queue_binding(call):
+        data = current(hass, call.data["config_entry_id"])
+        return await data.commands.room_queue.binding(
+            hass, call.data["config_entry_id"]
+        )
+
     async def room_queue_prepare(call):
         data = current(hass, call.data["config_entry_id"])
         return await data.commands.room_queue.prepare(hass, dict(call.data))
@@ -1467,6 +1479,11 @@ def register_command_services(hass):
             "get_room_queue_controls",
             room_queue_controls,
             {**room_identity, vol.Optional("autoplay_preview"): bool},
+        ),
+        (
+            "get_room_queue_binding",
+            room_queue_binding,
+            {vol.Required("config_entry_id"): target},
         ),
         ("prepare_room_queue", room_queue_prepare, queue_command_schema),
         (

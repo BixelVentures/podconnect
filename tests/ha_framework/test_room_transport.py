@@ -793,6 +793,8 @@ class RoomTransportFrameworkTests(CommandFrameworkTests):
             await playback_complete.wait()
             raise SpotifyApiError("private diagnostic sentinel", status=503)
 
+        # The device list is read at most once a minute; this poll is one that reads it.
+        coordinator._devices_wanted = True
         with self.assertLogs("custom_components.podconnect", level="INFO") as captured:
             with (
                 patch.object(coordinator.api, "playback_state", successful_playback),
