@@ -129,6 +129,12 @@ type radioSpotify interface {
 	// Spotify engine) so the speaker carries no Spotify leftovers. It never
 	// blocks the radio and never starts audio.
 	endSession()
+	// afterRadio readies Spotify's OwnTone once the radio has released the
+	// speaker: a player OwnTone suspended on the pipe ("pause") when the
+	// radio took the HomePod is resumed when Spotify takes over (takeover)
+	// and stopped cleanly otherwise, so the next Spotify pipe autostart starts
+	// it. It never touches a stopped or playing player.
+	afterRadio(takeover bool)
 }
 
 type radioPlayerConfig struct {
@@ -143,6 +149,10 @@ const (
 	radioYieldTimeout   = 3 * time.Second
 	radioResultHistory  = 256
 )
+
+// spotifyStartResumeGrace is how long after a Spotify start the bridge checks
+// for an OwnTone still suspended on the pipe.
+var spotifyStartResumeGrace = 1500 * time.Millisecond
 
 // radioStartWait bounds how long a start waits for the stream to play.
 var radioStartWait = 8 * time.Second
@@ -756,6 +766,7 @@ func (p *radioPlayer) apply(ctx context.Context, q radioCommand, room *Room, bef
 	case "stop":
 		err := p.release(ctx)
 		p.setStoppedLocked()
+		p.spotify.afterRadio(false)
 		return err
 	case "volume":
 		p.mu.Lock()
@@ -778,11 +789,12 @@ func (p *radioPlayer) apply(ctx context.Context, q radioCommand, room *Room, bef
 		station = before.StationID
 	}
 	// Last command wins: Spotify on this speaker is paused and its Connect
-	// session ends with a fresh Spotify engine pair (Native and Spotify's
-	// OwnTone), the same way choosing another AirPlay source takes the
-	// speaker from Spotify. A fresh OwnTone matters: the one that lost the
-	// HomePod to the radio stays suspended and never starts the next
-	// Spotify session. Without ending the session, the radio's AirPlay
+	// session ends with a fresh Spotify engine (Native only), the same way
+	// choosing another AirPlay source takes the speaker from Spotify. Spotify's
+	// OwnTone is never restarted here (a restart during the radio's start
+	// stalled the radio on Green); its player is stopped instead, so it never
+	// sits suspended on the pipe and the next Spotify session autostarts it.
+	// Without ending the session, the radio's AirPlay
 	// connection replaced Spotify's HomePod session underneath Spotify's
 	// OwnTone, and Spotify's engine then refused every later transfer from the
 	// phone ("alias registry unavailable") until the add-on restarted.
@@ -862,6 +874,7 @@ func (p *radioPlayer) yield(ctx context.Context, roomID string) bool {
 	}
 	p.setStopped("")
 	log.Printf("radio: stopped because Spotify took the speaker")
+	p.spotify.afterRadio(true)
 	return true
 }
 
@@ -930,9 +943,71 @@ func (managerSpotify) endSession() {
 	if room == nil || mgr == nil {
 		return
 	}
-	if rt := mgr.runtime(room.ID); rt != nil {
-		rt.freshEngines("radio took the speaker")
+	base := spotifyOwnToneBase(room)
+	rt := mgr.runtime(room.ID)
+	if rt == nil {
+		return
 	}
+	rt.freshNative("radio took the speaker", func() {
+		if stopSpotifyOwnTone(base) {
+			log.Printf("radio: Spotify's OwnTone stopped for the radio")
+		}
+	})
+}
+
+func (managerSpotify) afterRadio(takeover bool) {
+	room := primaryRoom()
+	if room == nil {
+		return
+	}
+	readySpotifyOwnToneAfterRadio(spotifyOwnToneBase(room), takeover)
+}
+
+// spotifyOwnToneBase is Spotify's OwnTone API for a room (replaced in tests).
+var spotifyOwnToneBase = func(room *Room) string { return room.OwnTone }
+
+// stopSpotifyOwnTone puts Spotify's OwnTone player into a clean stopped state
+// (never a restart). A suspended ("pause") player ignores the next Spotify
+// session's audio, a stopped one is started by the pipe autostart. OwnTone
+// refuses a stop while a Native owner still holds the transport; then the
+// Spotify start resumes it instead (resumeSuspendedSpotifyOwnTone).
+func stopSpotifyOwnTone(base string) bool {
+	state, _ := owntonePlayerProgress(base)
+	if state != "play" && state != "pause" {
+		return false
+	}
+	return owntoneTransport(base, "stop") == nil
+}
+
+// readySpotifyOwnToneAfterRadio handles Spotify's OwnTone after the radio
+// released the speaker (see radioSpotify.afterRadio).
+func readySpotifyOwnToneAfterRadio(base string, takeover bool) {
+	state, _ := owntonePlayerProgress(base)
+	if state != "pause" {
+		return
+	}
+	if takeover {
+		if owntoneTransport(base, "play") == nil {
+			log.Printf("radio: Spotify's suspended OwnTone resumed for Spotify")
+		}
+		return
+	}
+	if owntoneTransport(base, "stop") == nil {
+		log.Printf("radio: Spotify's suspended OwnTone stopped after the radio")
+	}
+}
+
+// resumeSuspendedSpotifyOwnTone resumes Spotify's OwnTone when a Spotify
+// session plays while the player is still suspended on the pipe ("pause"):
+// pipe autostart only starts a stopped player, so without this the room stays
+// silent until the watchdog's re-bind (~12 s). OwnTone admits a plain resume
+// of the current pipe item even under a Native owner.
+func resumeSuspendedSpotifyOwnTone(base string, stillPlaying func() bool) bool {
+	state, _ := owntonePlayerProgress(base)
+	if state != "pause" || !stillPlaying() {
+		return false
+	}
+	return owntoneTransport(base, "play") == nil
 }
 
 func (managerSpotify) pause() error {

@@ -24,10 +24,14 @@ import (
 //     (PLAYER_ONLY_PROBE): no output session;
 //   - PUT /api/player/play resumes a paused pipe and opens the session;
 //   - bound-state answers 409 without an output session (transport_identity_get);
+//   - PUT /api/player/stop stops the player and ends the session; OwnTone
+//     refuses it while a Native owner still holds the transport (refuseStop);
 //   - a fresh process starts stopped; the output selection is persisted.
 type spotifyOwnToneModel struct {
 	mu                  sync.Mutex
 	state               string // "stop" | "play" | "pause"
+	refuseStop          bool
+	stopAttempts        int
 	selected, session   bool
 	progress            int64
 	volume              int
@@ -103,6 +107,14 @@ func (m *spotifyOwnToneModel) handler(t *testing.T) http.Handler {
 			m.selected = len(body.Outputs) == 1 && body.Outputs[0] == "101"
 			m.session = m.selected && m.state == "play"
 			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPut && r.URL.Path == "/api/player/stop":
+			m.stopAttempts++
+			if m.refuseStop {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			m.state, m.session = "stop", false
+			w.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodPut && r.URL.Path == "/api/player/play":
 			if m.state != "play" {
 				m.state = "play"
@@ -134,25 +146,34 @@ func boundStateStatus(t *testing.T, base string) int {
 }
 
 // managerEndingSpotify is the radio's view of Spotify with the production
-// session end (managerSpotify.endSession on the primary room's runtime).
+// session end and after-radio handling (managerSpotify on the primary room).
 type managerEndingSpotify struct{ *fakeSpotify }
 
 func (s managerEndingSpotify) endSession() { s.fakeSpotify.endSession(); managerSpotify{}.endSession() }
+func (s managerEndingSpotify) afterRadio(takeover bool) {
+	s.fakeSpotify.afterRadio(takeover)
+	managerSpotify{}.afterRadio(takeover)
+}
 
 // radioOnSpotifyRoom plays Spotify in r0 on the modelled Spotify OwnTone,
-// then starts the radio there through the production hand-over.
-func radioOnSpotifyRoom(t *testing.T) (*radioPlayer, *fakeRadioPlayer, *spotifyOwnToneModel, string) {
+// then starts the radio there through the production hand-over. The radio
+// must start and play without Spotify's OwnTone being restarted (Green 29 Nov
+// 17:14, Speakers 0.26.109: the OwnTone restart stalled the radio's start).
+func radioOnSpotifyRoom(t *testing.T, refuseStop bool) (*radioPlayer, *fakeRadioPlayer, *spotifyOwnToneModel, string) {
 	t.Helper()
-	oldDir, oldStore, oldMgr, oldHook := dataDir, store, mgr, replaceEnginesHook
-	t.Cleanup(func() { dataDir, store, mgr, replaceEnginesHook = oldDir, oldStore, oldMgr, oldHook })
+	oldDir, oldStore, oldMgr, oldHook, oldBase := dataDir, store, mgr, replaceEnginesHook, spotifyOwnToneBase
+	t.Cleanup(func() {
+		dataDir, store, mgr, replaceEnginesHook, spotifyOwnToneBase = oldDir, oldStore, oldMgr, oldHook, oldBase
+	})
 	setupAttentionRoom(t)
-	model := &spotifyOwnToneModel{state: "play", selected: true, session: true, volume: 30}
+	model := &spotifyOwnToneModel{state: "play", selected: true, session: true, volume: 30, refuseStop: refuseStop}
 	server := httptest.NewServer(model.handler(t))
 	t.Cleanup(server.Close)
-	replaced := make(chan struct{}, 4)
+	spotifyOwnToneBase = func(*Room) string { return server.URL }
+	replaced := make(chan bool, 4)
 	replaceEnginesHook = func(_ *roomRuntime, pair bool) bool {
 		ok := model.replace(pair)
-		replaced <- struct{}{}
+		replaced <- pair
 		return ok
 	}
 	p, radio, spotify := newTestRadio(t)
@@ -162,14 +183,54 @@ func radioOnSpotifyRoom(t *testing.T) (*radioPlayer, *fakeRadioPlayer, *spotifyO
 		t.Fatal(err)
 	}
 	select {
-	case <-replaced:
+	case pair := <-replaced:
+		if pair {
+			t.Fatal("radio start restarted Spotify's OwnTone")
+		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("radio start did not replace Spotify's engines")
+		t.Fatal("radio start did not give Spotify a fresh engine")
+	}
+	for deadline := time.Now().Add(2 * time.Second); ; {
+		model.mu.Lock()
+		attempted := model.stopAttempts > 0
+		model.mu.Unlock()
+		if attempted {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("radio hand-over did not stop Spotify's OwnTone player")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if s := p.snapshot(); s.State != "playing" || s.SourceKind != "radio" || s.TargetID != "r0" {
+		t.Fatalf("radio did not play on Spotify's speaker: %+v", s)
+	}
+	radio.mu.Lock()
+	queued := len(radio.queue) == 1 && radio.queue[0] == radioStreamURLs["p3"] && radio.state == "play"
+	radio.mu.Unlock()
+	if !queued {
+		t.Fatal("radio stream not playing on the radio player")
 	}
 	// The radio's AirPlay session takes the HomePod from Spotify's OwnTone
 	// ("Device 'Køkkenalrum HomePod' closed RTSP connection").
 	model.otherSenderTookHomePod()
 	return p, radio, model, server.URL
+}
+
+// Green 29 Nov 17:14 (Speakers 0.26.109): a radio start on Spotify's speaker
+// restarted Spotify's OwnTone, the radio's start timed out and nothing
+// played. Spotify → radio must play with no OwnTone restart; only Native is
+// fresh, and Spotify's OwnTone player is cleanly stopped.
+func TestRadioStartOnSpotifySpeakerPlaysWithoutOwnToneRestart(t *testing.T) {
+	_, _, model, _ := radioOnSpotifyRoom(t, false)
+	model.mu.Lock()
+	defer model.mu.Unlock()
+	if model.pairRestarts != 0 || model.nativeOnlyRestarts != 1 {
+		t.Fatalf("restarts: OwnTone pair=%d native-only=%d", model.pairRestarts, model.nativeOnlyRestarts)
+	}
+	if model.state != "stop" {
+		t.Fatalf("Spotify's OwnTone left %q after the radio took the speaker", model.state)
+	}
 }
 
 // Green 29 Nov 16:00–16:09: radio played in Køkkenalrum and was stopped; then
@@ -179,7 +240,7 @@ func radioOnSpotifyRoom(t *testing.T) (*radioPlayer, *fakeRadioPlayer, *spotifyO
 // started the new session. After radio play → stop, a Spotify start must
 // stream at once (no watchdog, no reset).
 func TestRadioStopThenSpotifyStartStreams(t *testing.T) {
-	p, radio, model, base := radioOnSpotifyRoom(t)
+	p, radio, model, base := radioOnSpotifyRoom(t, false)
 	if _, err := p.execute(context.Background(), radioCommand{ActionID: "a2", Action: "stop"}); err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +264,7 @@ func TestRadioStopThenSpotifyStartStreams(t *testing.T) {
 // Radio plays in Køkkenalrum and Spotify takes the speaker directly: the
 // radio yields and Spotify streams at once.
 func TestSpotifyTakeoverFromRadioStreams(t *testing.T) {
-	p, _, model, base := radioOnSpotifyRoom(t)
+	p, _, model, base := radioOnSpotifyRoom(t, false)
 	spotifyTakesOver(func(http.ResponseWriter, *http.Request) { model.engineAudio() })(httptest.NewRecorder(),
 		httptest.NewRequest(http.MethodPost, "/api/play?room=r0", strings.NewReader(`{"room_id":"r0"}`)))
 	if p.playingOn("r0") {
@@ -214,6 +275,78 @@ func TestSpotifyTakeoverFromRadioStreams(t *testing.T) {
 	}
 	if code := boundStateStatus(t, base); code != http.StatusOK {
 		t.Fatalf("bound-state answered %d after the takeover", code)
+	}
+}
+
+// OwnTone may refuse the hand-over's stop (a Native owner still holds the
+// transport) and then suspends when the radio takes the HomePod. Radio stop
+// then Spotify start must still stream: the Spotify start resumes the
+// suspended player at once instead of waiting for the watchdog.
+func TestRadioStopThenSpotifyStartResumesSuspendedOwnTone(t *testing.T) {
+	p, _, model, base := radioOnSpotifyRoom(t, true)
+	if _, err := p.execute(context.Background(), radioCommand{ActionID: "a2", Action: "stop"}); err != nil {
+		t.Fatal(err)
+	}
+	model.engineAudio() // ignored: the player is suspended on the pipe
+	if model.streaming() {
+		t.Fatal("model does not reproduce the suspended player")
+	}
+	if !resumeSuspendedSpotifyOwnTone(base, func() bool { return true }) {
+		t.Fatal("Spotify start did not resume the suspended OwnTone")
+	}
+	if !model.streaming() {
+		t.Fatal("Spotify start after radio stop does not stream")
+	}
+	if code := boundStateStatus(t, base); code != http.StatusOK {
+		t.Fatalf("bound-state answered %d after the Spotify start", code)
+	}
+	model.mu.Lock()
+	defer model.mu.Unlock()
+	if model.pairRestarts != 0 {
+		t.Fatal("Spotify's OwnTone was restarted")
+	}
+}
+
+// Same refused stop, Spotify takes over from the playing radio: the yield
+// resumes Spotify's suspended OwnTone, so Spotify streams with no restart.
+func TestSpotifyTakeoverFromRadioResumesSuspendedOwnTone(t *testing.T) {
+	p, _, model, base := radioOnSpotifyRoom(t, true)
+	spotifyTakesOver(func(http.ResponseWriter, *http.Request) { model.engineAudio() })(httptest.NewRecorder(),
+		httptest.NewRequest(http.MethodPost, "/api/play?room=r0", strings.NewReader(`{"room_id":"r0"}`)))
+	if p.playingOn("r0") {
+		t.Fatal("radio kept playing under Spotify")
+	}
+	if !model.streaming() {
+		t.Fatal("Spotify takeover from the radio does not stream")
+	}
+	if code := boundStateStatus(t, base); code != http.StatusOK {
+		t.Fatalf("bound-state answered %d after the takeover", code)
+	}
+	model.mu.Lock()
+	defer model.mu.Unlock()
+	if model.pairRestarts != 0 {
+		t.Fatal("Spotify's OwnTone was restarted")
+	}
+}
+
+// A playing or stopped OwnTone is never touched by the Spotify-start resume,
+// and a session that stopped playing meanwhile is not resumed.
+func TestSpotifyStartResumeOnlyTouchesSuspendedPlayer(t *testing.T) {
+	for _, tc := range []struct {
+		state   string
+		playing bool
+	}{{"play", true}, {"stop", true}, {"pause", false}} {
+		model := &spotifyOwnToneModel{state: tc.state, selected: true}
+		server := httptest.NewServer(model.handler(t))
+		if resumeSuspendedSpotifyOwnTone(server.URL, func() bool { return tc.playing }) {
+			t.Errorf("state %s playing=%t: resumed", tc.state, tc.playing)
+		}
+		model.mu.Lock()
+		if model.state != tc.state {
+			t.Errorf("state %s changed to %s", tc.state, model.state)
+		}
+		model.mu.Unlock()
+		server.Close()
 	}
 }
 

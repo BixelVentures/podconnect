@@ -1,3 +1,8 @@
+## Speakers 0.26.110 — radioen spiller igen på Spotifys højttaler
+
+- Radio startet i et rum, hvor Spotify lige spillede, spiller nu igen. 0.26.109 genstartede Spotifys OwnTone sammen med go-librespot, når radioen tog højttaleren, og genstarten midt i radioens start fik radioen til at give op (Green 29/11 17:14: »context deadline exceeded«, ingen lyd, og den efterfølgende pause fra Home Assistant gav 500). Nu genstartes kun go-librespot; Spotifys OwnTone genstartes aldrig af en radiostart.
+- Spotify starter stadig med lyd efter radioen, uden genstart: Spotifys OwnTone stoppes rent, når radioen tager højttaleren, så den næste Spotify-session starter den selv. Hænger den alligevel på pause, genoptages den, når Spotify overtager fra radioen, og ellers 1,5 s efter Spotify begynder at spille, i stedet for først efter ~12 s via watchdog'en. Watchdog'ens genoptagelse og musikken efter en nulstilling (0.26.109) er uændrede.
+
 ## Speakers 0.26.109 — Spotify spiller igen efter radioen, og en nulstilling tager ikke musikken
 
 - Spotify starter nu med lyd efter radio i samme rum, både når radioen er stoppet først, og når Spotify overtager direkte. Når radioen tog HomePod'en, mistede Spotifys OwnTone sin AirPlay-forbindelse og blev hængende på pause med Spotify-røret som aktuelt nummer; den næste Spotify-session blev derfor aldrig startet, og OwnTone svarede 409 på `bound-state` hvert 2. sekund (Green 29/11 16:09, »Last Christmas« uden lyd). Radioens start giver nu Spotify et helt frisk motorpar (go-librespot og Spotifys OwnTone), så den næste start er en ren koldstart.

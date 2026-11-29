@@ -940,6 +940,7 @@ func roomBridge(room *Room, tone *boolFlag, live *glLive, att *attention) {
 	trans := transState{canon: -1, otTarget: -1}
 	var transIntent glTransportIntent
 	prevActive := false      // edge-detect a NEW session (inactive->active) for the one-shot never-loud cap
+	prevPlaying := false     // edge-detect Spotify starting to play (suspended-OwnTone resume)
 	capped := false          // this session's fresh-cap already handled (volume settled <= ceiling)
 	prearmNext := time.Now() // throttle for the idle "hold the HomePod output low" safety guard
 	for {
@@ -1062,6 +1063,19 @@ func roomBridge(room *Room, tone *boolFlag, live *glLive, att *attention) {
 
 			playing := gl.Active && !gl.Paused && !gl.Stopped
 			released := fileExists(releasedPath(room))
+			// A Spotify start on an OwnTone still suspended on the pipe (it lost
+			// the HomePod to another sender, e.g. the radio) would stay silent:
+			// resume it right after the start (the grace lets an ordinary
+			// Native resume land first).
+			if room.Idx == 0 && playing && !prevPlaying && !released {
+				go func(base string) {
+					time.Sleep(spotifyStartResumeGrace)
+					if resumeSuspendedSpotifyOwnTone(base, func() bool { g := live.Get(); return g.Active && !g.Paused && !g.Stopped }) {
+						log.Printf("rooms[%s]: Spotify start resumed a suspended OwnTone", room.ID)
+					}
+				}(room.OwnTone)
+			}
+			prevPlaying = playing
 			// Spotify audio on a speaker wins over radio there (last command wins).
 			if room.Idx == 0 && playing && radioOwner.playingOn("") {
 				radioOwner.spotifyPlaying(spotifyRouteRoomID(gl, loadRooms()))
