@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -134,15 +133,15 @@ const roomControlPausePoll = 1500 * time.Millisecond
 // asks OwnTone to pause the HomePod while OwnTone still plays it (an ordinary
 // route keeps playing the AirPlay buffer otherwise). A HomePod that does not
 // play is never sent one. While a Native START or custody owns the output,
-// OwnTone keeps reporting "play" after the engine's own pause, and refuses the
-// plain pause as owned: with 409 and no log (the patched OwnTone), where it
-// answered 500 and logged »web: Error pausing playback« (Green check 29 Nov,
-// Speakers 0.26.106). That refusal is expected and not logged here either. The
+// OwnTone keeps reporting "play" after the engine's own pause; the patched
+// OwnTone answers that plain pause with 204 and no log, because the room is
+// already paused by its owner (Green check 29 Nov: 500 + »Error pausing
+// playback« in 0.26.106, 409 + »JSON api request failed« in 0.26.107). The
 // engine's reported pause decides the outcome.
 func roomControlPause(primary *Room) error {
 	engineErr := librespotTransport(primary.Librespot, "pause")
 	if owntonePlayerState(primary.OwnTone) == "play" {
-		if err := owntoneTransport(primary.OwnTone, "pause"); err != nil && !errors.Is(err, errOwnToneTransportOwned) {
+		if err := owntoneTransport(primary.OwnTone, "pause"); err != nil {
 			log.Printf("room-control: HomePod pause not acknowledged (engine decides): %v", err)
 		}
 	}

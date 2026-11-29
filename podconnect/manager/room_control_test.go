@@ -30,12 +30,16 @@ type controlFixture struct {
 	// which OwnTone refuses a plain pause as busy.
 	enginePausesHomePod bool
 	// A Native START or custody owns OwnTone's output transport: OwnTone keeps
-	// reporting "play" after the engine's pause and refuses a plain pause with
+	// reporting "play" after the engine's pause and answers a plain pause with
 	// ownedPauseStatus (500 + »Error pausing playback« before
-	// plain-pause-idempotent-owntone.patch, 409 without a log after it).
+	// plain-pause-idempotent-owntone.patch, then 409, now 204: the room is
+	// already paused by its owner).
 	transportOwned   bool
 	ownedPauseStatus int
 	engineStopped    bool
+	// OwnTone's LOG-level web lines: jsonapi_request logs »JSON api request
+	// failed with error code N« for every JSON API reply >= 400.
+	ownToneLog []string
 	// Each HomePod output's own volume, as OwnTone reports it: the room's start level source.
 	volumes       map[string]int
 	volumeRefused bool
@@ -90,6 +94,12 @@ func newControlFixture(t *testing.T) *controlFixture {
 			}
 			f.writes = append(f.writes, strings.TrimSpace(r.Method+" "+target+" "+sent))
 			status = f.apply(r.Method, r.URL.Path)
+			defer func() {
+				if strings.HasPrefix(r.URL.Path, "/api/") && status >= 400 {
+					f.ownToneLog = append(f.ownToneLog, fmt.Sprintf(
+						"web: JSON api request failed with error code %d (%s)", status, r.URL.Path))
+				}
+			}()
 			if r.Method == http.MethodPut && r.URL.Path == "/api/outputs/set" {
 				for id, level := range f.selectRaises {
 					f.volumes[id] = level
@@ -223,13 +233,14 @@ func TestRoomControlPauseNeverSendsAQuietHomePodAPause(t *testing.T) {
 // Green check 29 Nov (Speakers 0.26.106): every pause from PodView still logged
 // »rooms[r0/owntone] web: Error pausing playback«. The room plays through a
 // Native START, which owns OwnTone's output transport: after the engine's own
-// pause OwnTone still reports "play", so the plain pause is sent and refused as
-// busy. The patched OwnTone answers that refusal with 409 and no log; Speakers
-// takes it as the expected no-effect answer, on room-control and on /api/stop,
-// and the engine's pause decides.
+// pause OwnTone still reports "play", so the plain pause is sent. 0.26.107
+// answered 409, which OwnTone's web layer still logged at LOG level as »JSON
+// api request failed with error code 409«. The room is already paused by its
+// owner, so the plain pause is a successful no-op: 204, nothing logged by
+// OwnTone or Speakers, on room-control and on /api/stop.
 func TestPauseOnANativeOwnedTransportLogsNothing(t *testing.T) {
 	f := newControlFixture(t)
-	f.transportOwned, f.ownedPauseStatus = true, http.StatusConflict
+	f.transportOwned, f.ownedPauseStatus = true, http.StatusNoContent
 	var out strings.Builder
 	previous := log.Writer()
 	log.SetOutput(&out)
@@ -247,8 +258,8 @@ func TestPauseOnANativeOwnedTransportLogsNothing(t *testing.T) {
 	if rec.Code != 200 || !f.enginePaused {
 		t.Fatalf("/api/stop on an owned transport: %d %q", rec.Code, rec.Body.String())
 	}
-	if out.Len() != 0 {
-		t.Fatalf("an owned-transport pause logged %q", out.String())
+	if out.Len() != 0 || len(f.ownToneLog) != 0 {
+		t.Fatalf("an owned-transport pause logged %q, OwnTone %q", out.String(), f.ownToneLog)
 	}
 	// A real OwnTone failure is still logged and still fails /api/stop.
 	f.ownedPauseStatus = http.StatusInternalServerError

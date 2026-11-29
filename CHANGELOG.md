@@ -1,3 +1,7 @@
+## Speakers 0.26.108 — en pause skriver slet intet i loggen
+
+- En pause fra PodView, mens musikken spiller gennem Spotify-motorens egen start, giver nu ingen linje i loggen. 0.26.107 svarede »optaget« (409), og OwnTones web-lag skrev stadig »JSON api request failed with error code 409« for hver pause (Green 29/11). Rummet er allerede sat på pause af motoren, så OwnTone svarer nu »udført« (204) ligesom ved en allerede stoppet afspilning. En reel fejl i OwnTones pause logges og meldes stadig som før.
+
 ## Speakers 0.26.107 — en pause giver ikke længere fejl i loggen
 
 - En pause fra PodView logger ikke længere »web: Error pausing playback«. Når musikken spiller gennem Spotify-motorens egen start, ejer motoren HomePod'ens afspilning: OwnTone melder stadig »spiller« efter motorens pause og afviste derfor Speakers' ekstra pause som en fejl (500), selv om rummet var sat på pause (Green 29/11, også efter 0.26.106). Nu svarer OwnTone »optaget« (409) uden fejl i loggen, og Speakers regner det som det forventede svar: motorens pause afgør, og `/api/stop` melder ikke længere fejl af den grund.

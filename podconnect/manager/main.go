@@ -456,13 +456,9 @@ func owntonePlayerState(base string) string {
 	return p.State
 }
 
-// errOwnToneTransportOwned: the patched OwnTone refused a plain transport command
-// with 409 because another owner holds the output transport (a Native START or
-// custody, a pin, a starting writer). The command changed nothing; the Native
-// owner's own command decides (plain-pause-idempotent-owntone.patch).
-var errOwnToneTransportOwned = errors.New("owntone transport owned by another owner")
-
-// owntoneTransport issues a player transport command ("play" or "pause").
+// owntoneTransport issues a player transport command ("play" or "pause"). A plain
+// pause while a Native owner holds the output transport answers 204: the room is
+// already paused by its owner (plain-pause-idempotent-owntone.patch).
 func owntoneTransport(base, action string) error {
 	cl := &http.Client{Timeout: 3 * time.Second}
 	req, err := http.NewRequest(http.MethodPut, base+"/api/player/"+action, nil)
@@ -474,9 +470,6 @@ func owntoneTransport(base, action string) error {
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusConflict {
-		return fmt.Errorf("owntone %s: %w", action, errOwnToneTransportOwned)
-	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("owntone %s returned HTTP %d", action, resp.StatusCode)
 	}
@@ -518,8 +511,7 @@ func transportRooms(w http.ResponseWriter, rooms []*Room, action string) {
 		err := librespotTransport(rm.Librespot, action)
 		if action == "pause" {
 			// Silence AirPlay even if Spotify is unavailable; either failure matters.
-			// An owned transport is paused by its Native owner: no failure.
-			if airplayErr := owntoneTransport(rm.OwnTone, "pause"); airplayErr != nil && !errors.Is(airplayErr, errOwnToneTransportOwned) {
+			if airplayErr := owntoneTransport(rm.OwnTone, "pause"); airplayErr != nil {
 				log.Printf("rooms[%s]: AirPlay pause failed: %v", rm.ID, airplayErr)
 				if err == nil {
 					err = airplayErr
