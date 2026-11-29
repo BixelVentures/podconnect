@@ -162,6 +162,8 @@ COPY patches/start-journal-diagnostics-owntone.patch /patches/start-journal-diag
 COPY patches/start-journal-diagnostics-owntone.sha256 /patches/start-journal-diagnostics-owntone.sha256
 COPY patches/room-start-level-owntone.patch /patches/room-start-level-owntone.patch
 COPY patches/room-start-level-owntone.sha256 /patches/room-start-level-owntone.sha256
+COPY patches/plain-pause-idempotent-owntone.patch /patches/plain-pause-idempotent-owntone.patch
+COPY patches/plain-pause-idempotent-owntone.sha256 /patches/plain-pause-idempotent-owntone.sha256
 COPY patches/native-attention-fa607.patch /patches/native-attention-fa607.patch
 COPY patches/room-transport-owntone.patch /patches/room-transport-owntone.patch
 COPY patches/room-volume-owntone.patch /patches/room-volume-owntone.patch
@@ -323,6 +325,9 @@ RUN git clone --depth 1 --branch "${OWNTONE_REF}" https://github.com/owntone/own
   && sha256sum -c /patches/room-start-level-owntone.sha256 \
   && git apply --check /patches/room-start-level-owntone.patch \
   && git apply /patches/room-start-level-owntone.patch \
+  && sha256sum -c /patches/plain-pause-idempotent-owntone.sha256 \
+  && git apply --check /patches/plain-pause-idempotent-owntone.patch \
+  && git apply /patches/plain-pause-idempotent-owntone.patch \
   && autoreconf -fi \
   && ./configure --prefix=/usr --sysconfdir=/etc --localstatedir=/var \
        --disable-install_systemd --disable-install_user \

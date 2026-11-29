@@ -29,7 +29,13 @@ type controlFixture struct {
 	// A bound Native route: the engine's own pause also pauses OwnTone's output (C custody), after
 	// which OwnTone refuses a plain pause as busy.
 	enginePausesHomePod bool
-	engineStopped       bool
+	// A Native START or custody owns OwnTone's output transport: OwnTone keeps
+	// reporting "play" after the engine's pause and refuses a plain pause with
+	// ownedPauseStatus (500 + »Error pausing playback« before
+	// plain-pause-idempotent-owntone.patch, 409 without a log after it).
+	transportOwned   bool
+	ownedPauseStatus int
+	engineStopped    bool
 	// Each HomePod output's own volume, as OwnTone reports it: the room's start level source.
 	volumes       map[string]int
 	volumeRefused bool
@@ -117,6 +123,9 @@ func (f *controlFixture) apply(method, path string) int {
 			f.ownTone, f.ownTonePauseRefused = "pause", true
 		}
 	case method == http.MethodPut && path == "/api/player/pause":
+		if f.transportOwned {
+			return f.ownedPauseStatus
+		}
 		if f.ownTone == "stop" || f.ownTonePauseRefused {
 			return 500
 		}
@@ -208,6 +217,45 @@ func TestRoomControlPauseNeverSendsAQuietHomePodAPause(t *testing.T) {
 		if got := f.sent(); strings.Join(got, "|") != "POST localhost:3678/player/pause" {
 			t.Fatalf("%s: sent %q, want only the engine's pause", quiet, got)
 		}
+	}
+}
+
+// Green check 29 Nov (Speakers 0.26.106): every pause from PodView still logged
+// »rooms[r0/owntone] web: Error pausing playback«. The room plays through a
+// Native START, which owns OwnTone's output transport: after the engine's own
+// pause OwnTone still reports "play", so the plain pause is sent and refused as
+// busy. The patched OwnTone answers that refusal with 409 and no log; Speakers
+// takes it as the expected no-effect answer, on room-control and on /api/stop,
+// and the engine's pause decides.
+func TestPauseOnANativeOwnedTransportLogsNothing(t *testing.T) {
+	f := newControlFixture(t)
+	f.transportOwned, f.ownedPauseStatus = true, http.StatusConflict
+	var out strings.Builder
+	previous := log.Writer()
+	log.SetOutput(&out)
+	t.Cleanup(func() { log.SetOutput(previous) })
+	if code, reply := roomControl(t, `{"room_id":"r7","action":"pause"}`); code != 200 || !reply.OK {
+		t.Fatalf("%d %+v", code, reply)
+	}
+	want := "POST localhost:3678/player/pause|PUT localhost:3689/api/player/pause"
+	if got := strings.Join(f.sent(), "|"); got != want {
+		t.Fatalf("sent %q, want %q", got, want)
+	}
+	f.enginePaused = false
+	rec := httptest.NewRecorder()
+	transportRooms(rec, []*Room{primaryRoom()}, "pause")
+	if rec.Code != 200 || !f.enginePaused {
+		t.Fatalf("/api/stop on an owned transport: %d %q", rec.Code, rec.Body.String())
+	}
+	if out.Len() != 0 {
+		t.Fatalf("an owned-transport pause logged %q", out.String())
+	}
+	// A real OwnTone failure is still logged and still fails /api/stop.
+	f.ownedPauseStatus = http.StatusInternalServerError
+	rec = httptest.NewRecorder()
+	transportRooms(rec, []*Room{primaryRoom()}, "pause")
+	if rec.Code != http.StatusBadGateway || !strings.Contains(out.String(), "AirPlay pause failed") {
+		t.Fatalf("a failed AirPlay pause was hidden: %d %q", rec.Code, out.String())
 	}
 }
 
