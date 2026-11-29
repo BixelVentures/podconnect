@@ -37,6 +37,15 @@ type controlFixture struct {
 	transportOwned   bool
 	ownedPauseStatus int
 	engineStopped    bool
+	// The engine's current track and position (for a reload at the position).
+	track      string
+	positionMS int64
+	// PCM the engine has written into OwnTone's FIFO, and whether its current
+	// stream is stale (Green 29 Nov 18:27: a resume after a long pause wrote
+	// nothing). A reload (/player/play) opens a fresh stream.
+	pcmBytes           uint64
+	staleStream        bool
+	ownToneStopRefused bool
 	// OwnTone's LOG-level web lines: jsonapi_request logs »JSON api request
 	// failed with error code N« for every JSON API reply >= 400.
 	ownToneLog []string
@@ -73,8 +82,12 @@ func newControlFixture(t *testing.T) *controlFixture {
 				f.enginePauseLag--
 				reported = false
 			}
+			track := ""
+			if f.track != "" {
+				track = fmt.Sprintf(`"track":{"uri":%q,"position":%d},`, f.track, f.positionMS)
+			}
 			body = fmt.Sprintf(`{"username":"u","volume":40,"volume_steps":100,"paused":%t,"stopped":%t,`+
-				`"selected_alias_id":3}`, reported, f.engineStopped)
+				`%s"selected_alias_id":3}`, reported, f.engineStopped, track)
 		case r.Method == http.MethodGet && r.URL.Path == "/api/player":
 			body = `{"state":"` + f.ownTone + `"}`
 		case r.Method == http.MethodGet && r.URL.Path == "/api/outputs":
@@ -94,6 +107,24 @@ func newControlFixture(t *testing.T) *controlFixture {
 			}
 			f.writes = append(f.writes, strings.TrimSpace(r.Method+" "+target+" "+sent))
 			status = f.apply(r.Method, r.URL.Path)
+			if r.Method == http.MethodPost && r.URL.Path == "/player/play" {
+				var play struct {
+					URI    string `json:"uri"`
+					Paused bool   `json:"paused"`
+				}
+				_ = json.Unmarshal([]byte(sent), &play)
+				f.enginePaused, f.staleStream, f.positionMS = play.Paused, false, 0
+				if !play.Paused {
+					f.pcmBytes += 64 * 1024
+				}
+			}
+			if r.Method == http.MethodPost && r.URL.Path == "/player/seek" {
+				var seek struct {
+					Position int64 `json:"position"`
+				}
+				_ = json.Unmarshal([]byte(sent), &seek)
+				f.positionMS = seek.Position
+			}
 			defer func() {
 				if strings.HasPrefix(r.URL.Path, "/api/") && status >= 400 {
 					f.ownToneLog = append(f.ownToneLog, fmt.Sprintf(
@@ -129,6 +160,9 @@ func (f *controlFixture) apply(method, path string) int {
 			return 500
 		}
 		f.enginePaused = action == "pause"
+		if action == "resume" && !f.staleStream {
+			f.pcmBytes += 64 * 1024 // a live stream fills the FIFO at once
+		}
 		if f.enginePausesHomePod && action == "pause" {
 			f.ownTone, f.ownTonePauseRefused = "pause", true
 		}
@@ -142,6 +176,11 @@ func (f *controlFixture) apply(method, path string) int {
 		f.ownTone = "pause"
 	case method == http.MethodPut && path == "/api/player/play":
 		f.ownTone = "play"
+	case method == http.MethodPut && path == "/api/player/stop":
+		if f.transportOwned || f.ownToneStopRefused {
+			return 500
+		}
+		f.ownTone = "stop"
 	}
 	return 200
 }
@@ -184,12 +223,14 @@ func TestRoomControlSendsOneDirectCommandToTheEngine(t *testing.T) {
 }
 
 // A pause also silences the HomePod, even if the engine is slow to follow.
+// Since 0.26.111 (R2) OwnTone is then stopped, never left suspended on the
+// pipe: a stopped OwnTone starts cleanly again on resume.
 func TestRoomControlPauseAlsoPausesTheHomePod(t *testing.T) {
 	f := newControlFixture(t)
 	if code, reply := roomControl(t, `{"room_id":"r7","action":"pause"}`); code != 200 || !reply.OK {
 		t.Fatalf("%d %+v", code, reply)
 	}
-	want := []string{"POST localhost:3678/player/pause", "PUT localhost:3689/api/player/pause"}
+	want := []string{"POST localhost:3678/player/pause", "PUT localhost:3689/api/player/pause", "PUT localhost:3689/api/player/stop"}
 	if got := f.sent(); strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("sent %q", got)
 	}
@@ -224,8 +265,14 @@ func TestRoomControlPauseNeverSendsAQuietHomePodAPause(t *testing.T) {
 		if code, reply := roomControl(t, `{"room_id":"r7","action":"pause"}`); code != 200 || !reply.OK {
 			t.Fatalf("%s: %d %+v", quiet, code, reply)
 		}
-		if got := f.sent(); strings.Join(got, "|") != "POST localhost:3678/player/pause" {
-			t.Fatalf("%s: sent %q, want only the engine's pause", quiet, got)
+		// R2 (0.26.111): a HomePod suspended on the pipe ("pause") is stopped,
+		// so it can start cleanly again; a stopped one gets nothing.
+		want := "POST localhost:3678/player/pause|PUT localhost:3689/api/player/stop"
+		if quiet == "stop" {
+			want = "POST localhost:3678/player/pause"
+		}
+		if got := f.sent(); strings.Join(got, "|") != want {
+			t.Fatalf("%s: sent %q, want %q", quiet, got, want)
 		}
 	}
 }
