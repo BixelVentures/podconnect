@@ -1,0 +1,299 @@
+package main
+
+// Room watchdog: the manager's self-heal for a Spotify room that "plays"
+// without sound.
+//
+// Invariant, checked every watchdogTick for the primary (Spotify) room:
+//
+//	engine reports playing ⇒ the room's saved HomePod output is selected on
+//	Spotify's OwnTone, OwnTone plays and its progress advances, and the
+//	output's bound-state is not answering 409 (transport busy).
+//
+// Escalation while the invariant stays violated (one log line per action):
+//
+//	> watchdogSelectAfter  the selection tick re-selects the room's saved output
+//	> watchdogRebindAfter  re-select and re-bind the room route
+//	> watchdogResetAfter   reset the room's engines (go-librespot + OwnTone),
+//	                       at most once per watchdogResetEvery
+//
+// It never starts audio: it acts only while the engine already reports
+// playing, and a reset leaves a fresh, idle engine pair. A paused or idle
+// session is never touched. It stands aside
+// while the room is released, a test tone or a voice duck holds it, or radio
+// plays on it.
+import (
+	"encoding/json"
+	"net/http"
+	"sync"
+	"time"
+)
+
+const (
+	watchdogTick        = 2 * time.Second
+	watchdogSelectAfter = 2 * time.Second
+	watchdogRebindAfter = 10 * time.Second
+	watchdogResetAfter  = 30 * time.Second
+	watchdogResetEvery  = 5 * time.Minute
+	// A bound-state 409 counts as persisting only while new 409s keep coming.
+	watchdogBusyFresh = 6 * time.Second
+	// OwnTone progress that stands still this long while "play" is a starve.
+	watchdogFrozenAfter = 4 * time.Second
+)
+
+// watchdogObservation is one read of the room's actual state.
+type watchdogObservation struct {
+	Active     bool   // a Spotify session is present
+	Playing    bool   // the engine reports playing
+	Excluded   bool   // released, tone, voice duck or radio: the watchdog stands aside
+	OutputID   string // the playing room's saved HomePod output
+	Known      bool   // the outputs could be read
+	Selected   bool   // OutputID is selected on Spotify's OwnTone
+	State      string // OwnTone player state ("play", "pause", "stop", "" unknown)
+	ProgressMS int64  // OwnTone item progress
+	Busy       bool   // bound-state answers 409 and keeps doing so
+}
+
+// watchdogActions are the effects the watchdog may take. Replaced in tests.
+type watchdogActions struct {
+	observe  func() watchdogObservation
+	reselect func(obs watchdogObservation) bool // prime start volume + select saved output
+	rebind   func(obs watchdogObservation) bool // re-route the room alias/binding
+	reset    func()                             // fresh go-librespot + OwnTone for the room
+	now      func() time.Time
+	logf     func(format string, args ...any)
+}
+
+type roomWatchdog struct {
+	roomID string
+	act    watchdogActions
+
+	since        time.Time // start of the current violation (zero = invariant holds)
+	selected     bool      // this violation already ran the selection tick
+	rebound      bool      // this violation already re-selected and re-bound
+	resetDone    bool      // this violation already reset the engines
+	lastReset    time.Time
+	lastProgress int64
+	lastState    string
+	progressAt   time.Time // last time OwnTone's progress advanced
+}
+
+func newRoomWatchdog(roomID string, act watchdogActions) *roomWatchdog {
+	if act.now == nil {
+		act.now = time.Now
+	}
+	if act.logf == nil {
+		act.logf = log.Printf
+	}
+	return &roomWatchdog{roomID: roomID, act: act, lastProgress: -1}
+}
+
+// violation names the broken part of the invariant, or "" when it holds.
+func (w *roomWatchdog) violation(obs watchdogObservation, now time.Time) string {
+	// Only a playing engine counts: a paused or idle session is never reset.
+	if obs.Excluded || !obs.Active || !obs.Playing {
+		return ""
+	}
+	if obs.Busy {
+		return "transport_busy"
+	}
+	if obs.OutputID == "" || !obs.Known {
+		return ""
+	}
+	if !obs.Selected {
+		return "output_not_selected"
+	}
+	if obs.State != "play" {
+		return "output_not_streaming"
+	}
+	if now.Sub(w.progressAt) > watchdogFrozenAfter {
+		return "output_not_streaming"
+	}
+	return ""
+}
+
+func (w *roomWatchdog) trackProgress(obs watchdogObservation, now time.Time) {
+	if obs.State != w.lastState || obs.ProgressMS != w.lastProgress || w.progressAt.IsZero() {
+		w.progressAt = now
+	}
+	w.lastState, w.lastProgress = obs.State, obs.ProgressMS
+}
+
+// tick runs one observation and at most one action.
+func (w *roomWatchdog) tick() {
+	now := w.act.now()
+	obs := w.act.observe()
+	w.trackProgress(obs, now)
+	reason := w.violation(obs, now)
+	if reason == "" {
+		w.since, w.selected, w.rebound, w.resetDone = time.Time{}, false, false, false
+		return
+	}
+	if w.since.IsZero() {
+		w.since = now
+	}
+	held := now.Sub(w.since)
+	switch {
+	case held >= watchdogResetAfter && !w.resetDone:
+		w.resetDone = true
+		if !w.lastReset.IsZero() && now.Sub(w.lastReset) < watchdogResetEvery {
+			w.act.logf("watchdog[%s]: %s for %ds; engine reset skipped (last reset %ds ago)", w.roomID, reason, int(held.Seconds()), int(now.Sub(w.lastReset).Seconds()))
+			return
+		}
+		w.lastReset = now
+		w.act.logf("watchdog[%s]: %s for %ds; resetting the room's engines", w.roomID, reason, int(held.Seconds()))
+		w.act.reset()
+	case held >= watchdogRebindAfter && !w.rebound:
+		w.rebound = true
+		selected := obs.OutputID != "" && w.act.reselect(obs)
+		bound := w.act.rebind(obs)
+		w.act.logf("watchdog[%s]: %s for %ds; re-selected=%t re-bound=%t", w.roomID, reason, int(held.Seconds()), selected, bound)
+	case held >= watchdogSelectAfter && !w.selected && reason == "output_not_selected":
+		w.selected = true
+		ok := w.act.reselect(obs)
+		w.act.logf("watchdog[%s]: room plays but its output is not selected; selection tick re-selected=%t", w.roomID, ok)
+	}
+}
+
+func (w *roomWatchdog) run(stop <-chan struct{}) {
+	t := time.NewTicker(watchdogTick)
+	defer t.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+			w.tick()
+		}
+	}
+}
+
+// --- bound-state 409 signal --------------------------------------------------
+
+// boundStateSignal remembers whether OwnTone's output bound-state keeps
+// answering 409. Any 2xx clears it.
+type boundStateSignal struct {
+	mu        sync.Mutex
+	busySince time.Time
+	lastBusy  time.Time
+}
+
+var boundStateBusy boundStateSignal
+
+func (s *boundStateSignal) observe(status int, now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case status == http.StatusConflict:
+		if s.busySince.IsZero() {
+			s.busySince = now
+		}
+		s.lastBusy = now
+	case status >= 200 && status < 300:
+		s.busySince, s.lastBusy = time.Time{}, time.Time{}
+	}
+}
+
+// busy reports a 409 run that is still fresh.
+func (s *boundStateSignal) busy(now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.busySince.IsZero() && now.Sub(s.lastBusy) <= watchdogBusyFresh
+}
+
+// --- production wiring ---------------------------------------------------------
+
+// startRoomWatchdog runs the watchdog for the primary room's runtime.
+func startRoomWatchdog(rt *roomRuntime) {
+	if rt == nil || rt.room == nil || rt.room.Idx != 0 {
+		return
+	}
+	w := newRoomWatchdog(rt.room.ID, productionWatchdogActions(rt))
+	go w.run(rt.stop)
+}
+
+func productionWatchdogActions(rt *roomRuntime) watchdogActions {
+	primary := rt.room
+	return watchdogActions{
+		observe:  func() watchdogObservation { return observeRoomWatchdog(rt) },
+		reselect: func(obs watchdogObservation) bool { return watchdogReselect(primary.OwnTone, obs.OutputID) },
+		rebind: func(watchdogObservation) bool {
+			gl, intent := rt.live.transportSnapshot()
+			if gl.SelAlias <= 0 {
+				return false
+			}
+			accepted, _ := routeAliasOutputForAttentionIntent(primary.OwnTone, gl.SelAlias, &rt.live, intent.aliasRevision, &rt.att, true)
+			return accepted
+		},
+		reset: func() {
+			go func() {
+				if !rt.restartOT() {
+					log.Printf("watchdog[%s]: engine reset incomplete or superseded", primary.ID)
+				}
+			}()
+		},
+	}
+}
+
+// watchdogReselect seats the output's start level, then selects the room's
+// saved output on Spotify's OwnTone (never loud, never another output).
+func watchdogReselect(base, outputID string) bool {
+	if outputID == "" || !primeConfiguredStartVolume(base, outputID, false) {
+		return false
+	}
+	return selectOnOwntoneAt(base, outputID)
+}
+
+func observeRoomWatchdog(rt *roomRuntime) watchdogObservation {
+	primary := rt.room
+	gl, _ := rt.live.transportSnapshot()
+	obs := watchdogObservation{Active: gl.Active, Playing: gl.Active && !gl.Paused && !gl.Stopped}
+	if !obs.Active {
+		return obs
+	}
+	now := time.Now()
+	roomID := spotifyRouteRoomID(gl, loadRooms())
+	if roomID == "" {
+		roomID = primary.ID
+	}
+	obs.Busy = boundStateBusy.busy(now)
+	if fileExists(releasedPath(primary)) || rt.tonePlaying.Load() || rt.att.snapshot(now).Active || radioOwner.playingOn(roomID) {
+		obs.Excluded = true
+		return obs
+	}
+	if !obs.Playing {
+		return obs
+	}
+	room := roomByID(roomID)
+	if room == nil || room.HomepodID == "" {
+		return obs
+	}
+	obs.OutputID = room.HomepodID
+	if devs, ok := fetchOutputsFrom(primary.OwnTone); ok && len(devs) > 0 {
+		obs.Known = true
+		for _, d := range devs {
+			if d.ID == obs.OutputID && d.Selected {
+				obs.Selected = true
+			}
+		}
+	}
+	obs.State, obs.ProgressMS = owntonePlayerProgress(primary.OwnTone)
+	return obs
+}
+
+// owntonePlayerProgress reads OwnTone's player state and item progress.
+func owntonePlayerProgress(base string) (string, int64) {
+	cl := &http.Client{Timeout: 3 * time.Second}
+	resp, err := cl.Get(base + "/api/player")
+	if err != nil {
+		return "", -1
+	}
+	defer resp.Body.Close()
+	var p struct {
+		State    string `json:"state"`
+		Progress int64  `json:"item_progress_ms"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&p) != nil {
+		return "", -1
+	}
+	return p.State, p.Progress
+}

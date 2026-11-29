@@ -626,3 +626,44 @@ func TestRoomQueueReadStillBusyWhenAdmissionStaysHeld(t *testing.T) {
 		t.Fatalf("read waited %s, beyond its bound", waited)
 	}
 }
+
+// Green 2026-11-27 14:42: a tap on a queue row hit an immediate busy 409
+// while a queue read held the admission, and the tap fell back to a Web API
+// start whose "spotify:webapi:" context later stopped playback. A tap now
+// waits briefly for the concurrent read instead of failing as busy.
+func TestRoomQueuePrepareWaitsForConcurrentReadInsteadOfBusy(t *testing.T) {
+	f := newRoomQueueFixture(t)
+	if f.read(t).Code != 200 {
+		t.Fatal("read failed")
+	}
+	if !acquireRoomQueue() {
+		t.Fatal("fixture admission unavailable")
+	}
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		releaseRoomQueue()
+	}()
+	if stage := f.prepare(t, strings.Repeat("2", 24)); stage.Code != 200 {
+		t.Fatalf("queue tap failed as busy instead of waiting: %d %s", stage.Code, stage.Body.String())
+	}
+}
+
+// The user's latest start wins: an unconsumed queue preparation can never
+// block or later replay over a newer start.
+func TestNewStartSupersedesUnconsumedQueuePreparation(t *testing.T) {
+	f := newRoomQueueFixture(t)
+	if f.read(t).Code != 200 || f.prepare(t, strings.Repeat("2", 24)).Code != 200 {
+		t.Fatal("fixture preparation failed")
+	}
+	start := httptest.NewRecorder()
+	startRequest(start, httptest.NewRequest(http.MethodPost, "/api/start-volume", strings.NewReader(`{"room_id":"r0","target_id":"x","policy_revision":"p","alias_incarnation":"i"}`)))
+	roomQueueStore.Lock()
+	prepared, read := roomQueueStore.Prepared, roomQueueStore.Read
+	roomQueueStore.Unlock()
+	if prepared != nil || read != nil {
+		t.Fatal("a newer start left the older queue preparation in place")
+	}
+	if commit := roomQueueCommit(t); commit.Code != 409 {
+		t.Fatalf("superseded queue tap still committed: %d", commit.Code)
+	}
+}
