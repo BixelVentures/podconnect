@@ -28,6 +28,7 @@ class RoomQueueFrameworkTests(RoomTransportFrameworkTests):
         self.queue_corrupt_state = None
         self.queue_corrupt_prepare = None
         self.queue_corrupt_ack = None
+        self.queue_prepare_refused = False
         self.queue_state_hold = False
         self.queue_state_entered = asyncio.Event()
         self.queue_state_release = asyncio.Event()
@@ -104,6 +105,11 @@ class RoomQueueFrameworkTests(RoomTransportFrameworkTests):
                 self.queue_entered.set()
                 if self.queue_hold:
                     await self.queue_release.wait()
+                if self.queue_prepare_refused:
+                    self.queue_prepare_refused = False
+                    return web.json_response(
+                        {"error": "native queue preparation unavailable"}, status=409
+                    )
                 value = {
                     "schema": "podconnect.room_queue_prepare.v1",
                     "ok": True,
@@ -482,6 +488,26 @@ class RoomQueueFrameworkTests(RoomTransportFrameworkTests):
         self.assertIn("room_queue_prepare event=rejected reason=", joined)
         self.assertNotIn("session-a", joined)
         self.assertNotIn("account-alpha", joined)
+
+    async def test_queue_prepare_refused_by_speakers_is_not_a_warning(self):
+        # Green check 29 Nov: a queue tap while the room was paused at the same
+        # moment; Speakers refused the first preparation (its engine was busy with
+        # the pause), PodVoice prepared again and the jump went through. Speakers
+        # logs its own reason; for Control a refused preparation has no effect and
+        # the caller decides, so it is information, not a warning in HA's log.
+        await self.queue_read()
+        self.queue_prepare_refused = True
+        with self.assertLogs("custom_components.podconnect", "INFO") as logs:
+            result = await self.queue_call("prepare_room_queue", self.queue_request())
+        self.assertFalse(result["ok"])
+        self.assertFalse(self.entries[0].runtime_data.commands.busy)
+        self.assertEqual(self.entries[0].runtime_data.commands.command_sequence, 0)
+        joined = "\n".join(logs.output)
+        self.assertIn("room_queue_prepare event=rejected reason=speakers_prepare:", joined)
+        self.assertFalse([line for line in logs.output if line.startswith(("WARNING", "ERROR"))])
+        await self.queue_read()
+        prepared = await self.queue_call("prepare_room_queue", self.queue_request())
+        self.assertTrue(prepared["ok"])
 
     async def test_queue_cancel_stage_no_effect_no_ledger_and_no_restage(self):
         self.queue_hold = True

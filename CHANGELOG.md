@@ -1,3 +1,13 @@
+## Speakers 0.26.106 — den lydstyrke, I sidst valgte, gælder
+
+- En lydstyrke sat på et stille rum er nu rummets lydstyrke ved næste start, også inden for de 15 minutter, hvor rummet ellers beholder den lydstyrke, det sidst spillede med (stadig højst 35 %). Før kunne en start komme op på familiens tidligere niveau, selv om rummet lige var sat lavere.
+- Når Speakers vælger et rums HomePod igen under afspilning (watchdog'en), bliver den aldrig højere end rummets lydstyrke: kommer HomePod'en tilbage på sit eget tidligere, højere niveau, sættes den ned igen med det samme (Green 29/11: 8 % blev til 19 % 1,3 s efter et genvalg).
+- En pause sender kun OwnToneʼs egen pause, mens OwnTone stadig spiller HomePodʼen. Er HomePodʼen allerede stille (motorens egen pause har sat den på pause, eller OwnTone er stoppet), sendes intet, så loggen ikke længere får »web: Error pausing playback« ved en almindelig pause.
+
+## Control 0.10.54 — ingen advarsel, når Speakers siger »ikke lige nu« til en kø-række
+
+- Når Speakers afviser at forberede et tryk på en kø-række (fx fordi rummet samtidig sættes på pause), logges det nu som information, ikke som advarsel i Home Assistants log. Forberedelsen har ingen virkning, Speakers logger selv sin grund, og PodVoice forbereder igen eller viser, at rækken ikke blev spillet.
+
 ## Speakers 0.26.105 — lydstyrken holder, så længe I lytter
 
 - Startlydstyrken på 35 % gælder nu kun, når et rum starter efter mindst 15 minutters stilhed. Skifter I sang, playliste eller radiokanal, mens der lyttes (eller under 15 minutter efter stop), beholder rummet den lydstyrke, I har valgt. Før skruede hver start ned til 35 %, også et kanalskift midt i radioen.

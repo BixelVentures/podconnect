@@ -66,6 +66,21 @@ func markRoomAudible(roomID string, level int) {
 	roomSessions.rooms[roomID] = session
 }
 
+// setRoomSessionLevel records an explicit volume set on a quiet room: within a
+// session it is the room's level for the next start (the latest explicit wish
+// wins over the level the room last played at), never above the start ceiling.
+// A room without a session needs nothing: its output volume is the level.
+func setRoomSessionLevel(roomID string, pct int) {
+	roomSessions.Lock()
+	defer roomSessions.Unlock()
+	session, ok := roomSessions.rooms[roomID]
+	if !ok || sessionClock().Sub(session.lastAudible) >= sessionQuietAfter {
+		return
+	}
+	session.level = startLevelFor(pct)
+	roomSessions.rooms[roomID] = session
+}
+
 // roomSessionLevel is the level of the room's current session: ok when the room
 // played less than sessionQuietAfter ago (level -1 when its level is unknown).
 func roomSessionLevel(roomID string) (level int, ok bool) {
