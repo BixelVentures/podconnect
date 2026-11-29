@@ -27,6 +27,7 @@ type glLive struct {
 	mu                   sync.Mutex
 	st                   glStatus
 	trackURI             string
+	contextURI           string // the playing context, from the engine's own playback events
 	trackChangeSeq       uint64 // bumped whenever metadata.uri changes
 	playbackRevisionWake chan struct{}
 	playbackRevision     uint64
@@ -45,6 +46,13 @@ type glLive struct {
 	manualIncarnation    string
 	manualAction         *nativeManualAction
 	manualObservation    *nativeManualObservation
+}
+
+// playbackContext is the context the engine last reported playing (or "").
+func (l *glLive) playbackContext() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.contextURI
 }
 
 // Get returns a copy of the latest glStatus (safe to use without holding the lock).
@@ -181,6 +189,7 @@ func (l *glLive) beginRun(stop <-chan struct{}) glSource {
 	l.phaseEpoch++
 	l.acceptedRequest = 0
 	l.aliasRevision++
+	l.contextURI = ""
 	l.sourceStop = stop
 	l.sourceRetired = false
 	l.playbackItem = playbackRevisionItem{}
@@ -421,6 +430,12 @@ func (l *glLive) applyEventLocked(typ string, data map[string]any) {
 	l.trackURI = nextURI
 	if changed {
 		l.trackChangeSeq++
+	}
+	switch typ {
+	case "playing", "paused", "will_play", "seek":
+		if s, ok := data["context_uri"].(string); ok && s != "" {
+			l.contextURI = s
+		}
 	}
 	l.observePlaybackRevisionEventLocked(typ, data)
 	switch typ {

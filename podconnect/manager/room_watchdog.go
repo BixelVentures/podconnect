@@ -12,13 +12,19 @@ package main
 // Escalation while the invariant stays violated (one log line per action):
 //
 //	> watchdogSelectAfter  the selection tick re-selects the room's saved output
-//	> watchdogRebindAfter  re-select and re-bind the room route
+//	> watchdogRebindAfter  re-select and re-bind the room route, and resume a
+//	                       suspended OwnTone player (state "pause" while the
+//	                       engine plays: OwnTone lost its AirPlay session and
+//	                       never restarts by itself, so bound-state answers 409)
 //	> watchdogResetAfter   reset the room's engines (go-librespot + OwnTone),
-//	                       at most once per watchdogResetEvery
+//	                       at most once per watchdogResetEvery, then resume
+//	                       the same Spotify playback (track and position) on
+//	                       the fresh pair; only if that fails is the room
+//	                       stopped and reported as such (/api/state recovery)
 //
-// It never starts audio: it acts only while the engine already reports
-// playing, and a reset leaves a fresh, idle engine pair. A paused or idle
-// session is never touched. It stands aside
+// It never starts new audio: it acts only while the engine already reports
+// playing, and only ever continues that playback. A paused or idle session is
+// never touched. It stands aside
 // while the room is released, a test tone or a voice duck holds it, or radio
 // plays on it.
 import (
@@ -58,7 +64,8 @@ type watchdogActions struct {
 	observe  func() watchdogObservation
 	reselect func(obs watchdogObservation) bool // prime start volume + select saved output
 	rebind   func(obs watchdogObservation) bool // re-route the room alias/binding
-	reset    func()                             // fresh go-librespot + OwnTone for the room
+	resume   func(obs watchdogObservation) bool // restart a suspended OwnTone player (nil = none)
+	reset    func()                             // fresh go-librespot + OwnTone, then resume the playback
 	now      func() time.Time
 	logf     func(format string, args ...any)
 }
@@ -146,7 +153,14 @@ func (w *roomWatchdog) tick() {
 		w.rebound = true
 		selected := obs.OutputID != "" && w.act.reselect(obs)
 		bound := w.act.rebind(obs)
-		w.act.logf("watchdog[%s]: %s for %ds; re-selected=%t re-bound=%t", w.roomID, reason, int(held.Seconds()), selected, bound)
+		// The stale owner of a 409 bound-state is OwnTone's suspended player:
+		// it holds the pipe in "pause" with no output session. Selecting only
+		// probes a paused player, so restart it; it then opens the session.
+		resumed := false
+		if w.act.resume != nil && obs.State != "play" && obs.OutputID != "" {
+			resumed = w.act.resume(obs)
+		}
+		w.act.logf("watchdog[%s]: %s for %ds; re-selected=%t re-bound=%t resumed=%t", w.roomID, reason, int(held.Seconds()), selected, bound, resumed)
 	case held >= watchdogSelectAfter && !w.selected && reason == "output_not_selected":
 		w.selected = true
 		ok := w.act.reselect(obs)
@@ -224,14 +238,40 @@ func productionWatchdogActions(rt *roomRuntime) watchdogActions {
 			accepted, _ := routeAliasOutputForAttentionIntent(primary.OwnTone, gl.SelAlias, &rt.live, intent.aliasRevision, &rt.att, true)
 			return accepted
 		},
+		resume: func(obs watchdogObservation) bool { return watchdogResumeOwnTone(primary.OwnTone, obs.State) },
 		reset: func() {
+			snapshot, ok := capturePlaybackSnapshot(primary.Librespot, &rt.live, spotifyRouteRoomID(rt.live.Get(), loadRooms()))
 			go func() {
 				if !rt.restartOT() {
 					log.Printf("watchdog[%s]: engine reset incomplete or superseded", primary.ID)
+					recordRoomRecovery(primary.ID, recoveryStopped, "engine_reset_incomplete")
+					return
+				}
+				if !ok {
+					log.Printf("watchdog[%s]: engine reset; no playback to resume could be read", primary.ID)
+					recordRoomRecovery(primary.ID, recoveryStopped, "playback_unreadable")
+					return
+				}
+				outcome := resumePlaybackAfterReset(primary.Librespot, snapshot)
+				log.Printf("watchdog[%s]: engine reset; playback %s", primary.ID, outcome)
+				if outcome == recoveryResumed {
+					recordRoomRecovery(primary.ID, recoveryResumed, "")
+				} else {
+					recordRoomRecovery(primary.ID, recoveryStopped, "resume_failed")
 				}
 			}()
 		},
 	}
+}
+
+// watchdogResumeOwnTone restarts Spotify's OwnTone player when it is suspended
+// ("pause") or stopped while the engine plays. OwnTone admits a plain resume
+// of its current pipe item even while a native owner holds the transport.
+func watchdogResumeOwnTone(base, state string) bool {
+	if state != "pause" && state != "stop" {
+		return false
+	}
+	return owntoneTransport(base, "play") == nil
 }
 
 // watchdogReselect seats the output's start level, then selects the room's
