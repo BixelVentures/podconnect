@@ -1,0 +1,182 @@
+{
+  "get_playback_snapshot": {
+    "config_entry_id": "account-alpha",
+    "observation": {
+      "age_ms": "int",
+      "max_age_ms": 15000,
+      "observed_at": "str",
+      "source": "spotify_web_api",
+      "status": "fresh"
+    },
+    "ok": true,
+    "output": {
+      "binding": {
+        "binding_id": "str",
+        "homepod_id": "123",
+        "native_room_id": "room-alpha",
+        "target_id": "spotify-one",
+        "valid_until": "float"
+      },
+      "reason": null,
+      "status": "observed"
+    },
+    "owner_epoch": "str",
+    "physical_result_verified": false,
+    "playback": {
+      "item": null,
+      "progress_ms": 0,
+      "provider_changed_at_ms": null,
+      "repeat": "off",
+      "shuffle": false,
+      "state": "paused",
+      "target": {
+        "kind": "spotify_device",
+        "name": "Actual source",
+        "target_id": "spotify-one"
+      }
+    },
+    "poll_sequence": 1,
+    "schema": "podconnect.playback.v2"
+  },
+  "get_room_queue_controls": {
+    "actions": [
+      "play_queue_occurrence"
+    ],
+    "autoplay": {
+      "display_ids": {
+        "000000000000000000000001": "display-000000000000000000000001",
+        "000000000000000000000002": "display-000000000000000000000002"
+      },
+      "kind": "preview"
+    },
+    "config_entry_id": "account-alpha",
+    "items": [
+      {
+        "artist": "Bon Iver",
+        "artwork": "https://i.scdn.co/image/ab67616d0000b273000000000000000000000001",
+        "index": 0,
+        "metadata_known": true,
+        "name": "Holocene",
+        "option_id": "000000000000000000000001",
+        "uri": "spotify:track:0000000000000000000001"
+      },
+      {
+        "artist": "Bon Iver",
+        "artwork": "https://i.scdn.co/image/ab67616d0000b273000000000000000000000002",
+        "index": 1,
+        "metadata_known": true,
+        "name": "Re: Stacks",
+        "option_id": "000000000000000000000002",
+        "uri": "spotify:track:0000000000000000000002"
+      }
+    ],
+    "native": {
+      "account_user_id": "account-alpha",
+      "alias_incarnation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "alias_registry": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "alias_revision": 7,
+      "connection_id": "connection-a",
+      "homepod_id": "123",
+      "room_id": "room-alpha",
+      "session_id": "session-a",
+      "target_id": "spotify-one"
+    },
+    "next_command_sequence": 1,
+    "observation": {
+      "age_ms": "int",
+      "max_age_ms": 15000,
+      "observed_at": "str",
+      "source": "spotify_web_api",
+      "status": "fresh"
+    },
+    "ok": true,
+    "owner_epoch": "str",
+    "physical_result_verified": false,
+    "poll_sequence": 1,
+    "purpose": "queue_occurrence_v1",
+    "queue": {
+      "expires_in_ms": "int",
+      "observation_id": "cccccccccccccccccccccccccccccccc",
+      "queue_revision": 12,
+      "session_id": "session-a"
+    },
+    "returned_count": 2,
+    "route": {
+      "device_id": "123",
+      "device_incarnation": "1",
+      "input_generation": "5",
+      "input_item_id": "6",
+      "input_path_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "process": "12345678-1234-4234-8234-123456789abc",
+      "route_revision": "3",
+      "selection_revision": "4",
+      "session_epoch": "2"
+    },
+    "schema": "podconnect.room_queue_controls.v1",
+    "target": {
+      "kind": "spotify_device",
+      "name": "Actual source",
+      "target_id": "spotify-one"
+    },
+    "truncated": false,
+    "valid_until": "float"
+  },
+  "get_room_queue_controls_pending": {
+    "actions": [],
+    "autoplay": {
+      "kind": "pending"
+    },
+    "config_entry_id": "account-alpha",
+    "items": [],
+    "native": {
+      "account_user_id": "account-alpha",
+      "alias_incarnation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "alias_registry": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "alias_revision": 7,
+      "connection_id": "connection-a",
+      "homepod_id": "123",
+      "room_id": "room-alpha",
+      "session_id": "session-a",
+      "target_id": "spotify-one"
+    },
+    "next_command_sequence": 1,
+    "observation": {
+      "age_ms": "int",
+      "max_age_ms": 15000,
+      "observed_at": "str",
+      "source": "spotify_web_api",
+      "status": "fresh"
+    },
+    "ok": true,
+    "owner_epoch": "str",
+    "physical_result_verified": false,
+    "poll_sequence": 1,
+    "purpose": "queue_occurrence_v1",
+    "queue": {
+      "expires_in_ms": "int",
+      "observation_id": "cccccccccccccccccccccccccccccccc",
+      "queue_revision": 12,
+      "session_id": "session-a"
+    },
+    "returned_count": 0,
+    "route": {
+      "device_id": "123",
+      "device_incarnation": "1",
+      "input_generation": "5",
+      "input_item_id": "6",
+      "input_path_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "process": "12345678-1234-4234-8234-123456789abc",
+      "route_revision": "3",
+      "selection_revision": "4",
+      "session_epoch": "2"
+    },
+    "schema": "podconnect.room_queue_controls.v1",
+    "target": {
+      "kind": "spotify_device",
+      "name": "Actual source",
+      "target_id": "spotify-one"
+    },
+    "truncated": false,
+    "valid_until": "float"
+  }
+}

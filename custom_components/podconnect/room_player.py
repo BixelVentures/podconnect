@@ -30,6 +30,9 @@ from .speaker_rules import enforce, room_account
 from .speakers import SpeakersError
 
 ROOM_POLL = timedelta(seconds=2)
+# A playing room's reported position within this of where its last anchor counted to is the same clock (read
+# jitter); only a real jump (seek, new track, pause, resume) moves media_position_updated_at.
+POSITION_JITTER_S = 1.5
 
 _STATES = {
     "playing": MediaPlayerState.PLAYING,
@@ -68,6 +71,7 @@ class RoomStatus(DataUpdateCoordinator[dict[str, dict]]):
         )
         self.speakers = speakers
         self.read_at: datetime | None = None
+        self._spotify: dict[str, tuple] | None = None
 
     async def _async_update_data(self) -> dict[str, dict]:
         try:
@@ -75,7 +79,28 @@ class RoomStatus(DataUpdateCoordinator[dict[str, dict]]):
         except SpeakersError as err:
             raise UpdateFailed(str(err)) from err
         self.read_at = dt_util.utcnow()
+        self._follow_account(rows)
         return {row["id"]: row for row in rows}
+
+    def _follow_account(self, rows: list[dict]) -> None:
+        """A room's Spotify music changed (a start, a new track, pause or stop): read the account now.
+
+        The account observation (Spotify Web API, read every 10 s while idle) fences the queue, transport and moves.
+        Without this a start from idle is unknown to it for up to 10 s, and every queue read meanwhile fails (the
+        panel showed an empty queue for the whole song). The account coordinator debounces the requests.
+        """
+        seen = {
+            row["id"]: (row.get("state"), (row.get("track") or {}).get("uri"))
+            for row in rows
+            if isinstance(row, dict) and row.get("source") == "spotify"
+        }
+        before, self._spotify = self._spotify, seen
+        if before is None or before == seen:
+            return
+        data = getattr(self.config_entry, "runtime_data", None)
+        account = getattr(data, "coordinator", None)
+        if account is not None:
+            self.hass.async_create_task(account.async_request_refresh(), eager_start=False)
 
 
 async def async_setup_rooms(hass, entry, async_add_entities) -> None:
@@ -121,6 +146,8 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
         super().__init__(status)
         self._entry = entry
         self.room_id = room_id
+        # Where the room's clock counts from: (track and state, position in s, when it was read).
+        self._anchor: tuple[tuple, float, datetime] | None = None
         self._attr_unique_id = room_unique_id(entry.entry_id, room_id)
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, room_device_key(room_id))},
@@ -193,14 +220,44 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
         duration = self._track.get("duration_ms")
         return duration / 1000 if isinstance(duration, int) and duration > 0 else None
 
+    def _position_anchor(self) -> tuple[tuple, float, datetime] | None:
+        """The room's position as one anchor that moves only when the position jumps (HA's media_position rule).
+
+        Speakers is read every 2 s; a new anchor on every read made the state change every 2 s and, read a little
+        late each time, put the clock a fraction of a second back each time (the panel's timeline stalled).
+        """
+        position = self._track.get("position_ms")
+        read_at = self.coordinator.read_at
+        if not isinstance(position, int) or position < 0 or read_at is None:
+            self._anchor = None
+            return None
+        state = (self._row or {}).get("state")
+        key = (self._track.get("uri"), state)
+        seconds = position / 1000
+        anchor = self._anchor
+        if anchor is not None and anchor[0] == key:
+            counted = anchor[1] + (
+                (read_at - anchor[2]).total_seconds() if state == "playing" else 0
+            )
+            if abs(counted - seconds) < POSITION_JITTER_S:
+                return anchor
+        self._anchor = (key, seconds, read_at)
+        return self._anchor
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        self._position_anchor()
+        super()._handle_coordinator_update()
+
     @property
     def media_position(self) -> float | None:
-        position = self._track.get("position_ms")
-        return position / 1000 if isinstance(position, int) and position >= 0 else None
+        anchor = self._anchor or self._position_anchor()
+        return anchor[1] if anchor is not None else None
 
     @property
     def media_position_updated_at(self) -> datetime | None:
-        return self.coordinator.read_at if self.media_position is not None else None
+        anchor = self._anchor or self._position_anchor()
+        return anchor[2] if anchor is not None else None
 
     @property
     def extra_state_attributes(self) -> dict:
@@ -271,6 +328,9 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
             raise HomeAssistantError(f"{self.name or self.room_id}: start failed") from err
         finally:
             await self.coordinator.async_refresh()
+            # The account observation follows the start now, not at its next 10 s poll (queue, transport).
+            if data.coordinator is not None:
+                await data.coordinator.async_request_refresh()
 
     async def async_play_from_library(self, source: str, shuffle: bool = False) -> None:
         raise HomeAssistantError("Library starts run through play_media on a room")
