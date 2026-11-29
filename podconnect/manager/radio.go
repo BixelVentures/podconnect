@@ -778,8 +778,11 @@ func (p *radioPlayer) apply(ctx context.Context, q radioCommand, room *Room, bef
 		station = before.StationID
 	}
 	// Last command wins: Spotify on this speaker is paused and its Connect
-	// session ends, the same way choosing another AirPlay source takes the
-	// speaker from Spotify. Without ending the session, the radio's AirPlay
+	// session ends with a fresh Spotify engine pair (Native and Spotify's
+	// OwnTone), the same way choosing another AirPlay source takes the
+	// speaker from Spotify. A fresh OwnTone matters: the one that lost the
+	// HomePod to the radio stays suspended and never starts the next
+	// Spotify session. Without ending the session, the radio's AirPlay
 	// connection replaced Spotify's HomePod session underneath Spotify's
 	// OwnTone, and Spotify's engine then refused every later transfer from the
 	// phone ("alias registry unavailable") until the add-on restarted.
@@ -928,7 +931,7 @@ func (managerSpotify) endSession() {
 		return
 	}
 	if rt := mgr.runtime(room.ID); rt != nil {
-		rt.freshNative("radio took the speaker")
+		rt.freshEngines("radio took the speaker")
 	}
 }
 

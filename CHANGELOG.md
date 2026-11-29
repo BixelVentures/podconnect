@@ -1,3 +1,9 @@
+## Speakers 0.26.109 — Spotify spiller igen efter radioen, og en nulstilling tager ikke musikken
+
+- Spotify starter nu med lyd efter radio i samme rum, både når radioen er stoppet først, og når Spotify overtager direkte. Når radioen tog HomePod'en, mistede Spotifys OwnTone sin AirPlay-forbindelse og blev hængende på pause med Spotify-røret som aktuelt nummer; den næste Spotify-session blev derfor aldrig startet, og OwnTone svarede 409 på `bound-state` hvert 2. sekund (Green 29/11 16:09, »Last Christmas« uden lyd). Radioens start giver nu Spotify et helt frisk motorpar (go-librespot og Spotifys OwnTone), så den næste start er en ren koldstart.
+- Watchdog'en heler en OwnTone, der hænger på pause, mens Spotify spiller: efter ~10 s vælger den HomePod'en igen og genstarter OwnTones afspilning, så de fleste tilfælde heles uden nulstilling. Før valgte den kun HomePod'en, og det ændrede intet.
+- Må watchdog'en alligevel nulstille rummets motorer, fortsætter den samme musik bagefter: samme rum, samme playliste eller album, samme sang og samme sted i sangen. Kan det ikke lade sig gøre, stoppes rummet, og `/api/state` melder `recovery.state: "stopped"`, så panelet kan vise det ærligt (`"resumed"`, når musikken fortsatte). Loggen nævner kun udfaldet, aldrig sang eller konto.
+
 ## Speakers 0.26.108 — en pause skriver slet intet i loggen
 
 - En pause fra PodView, mens musikken spiller gennem Spotify-motorens egen start, giver nu ingen linje i loggen. 0.26.107 svarede »optaget« (409), og OwnTones web-lag skrev stadig »JSON api request failed with error code 409« for hver pause (Green 29/11). Rummet er allerede sat på pause af motoren, så OwnTone svarer nu »udført« (204) ligesom ved en allerede stoppet afspilning. En reel fejl i OwnTones pause logges og meldes stadig som før.
