@@ -38,7 +38,7 @@ type nativeRoomContentControls struct {
 }
 
 func validRoomContentOffer(offer roomContentOffer) bool {
-	return offer.Schema == "podconnect.room_content_offer.v1" && queueObservationPattern.MatchString(offer.ID) && transportDigest.MatchString(offer.Binding) && queueObservationPattern.MatchString(offer.Incarnation) && offer.Policy == roomContentPolicy && offer.Percent >= 0 && offer.Percent <= startVolumePercent && offer.Expires >= 1 && offer.Expires <= 5000
+	return offer.Schema == "podconnect.room_content_offer.v1" && queueObservationPattern.MatchString(offer.ID) && transportDigest.MatchString(offer.Binding) && queueObservationPattern.MatchString(offer.Incarnation) && offer.Policy == roomContentPolicy && offer.Percent >= 0 && offer.Percent <= 100 && offer.Expires >= 1 && offer.Expires <= 5000
 }
 
 func validRoomContentActions(actions []string) bool {

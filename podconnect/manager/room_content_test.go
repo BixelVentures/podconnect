@@ -176,15 +176,17 @@ func TestContentStateFailureStagesPreserveReadOnlyContractAndPrivateData(t *test
 // Green 13 Nov 14:56: Køkkenalrum set to 8 % while quiet, then started from the
 // queue and from Find musik: it played at 35 %. Queue, Find musik and play_media
 // all start through this offer. Policy v2: the offer carries the room's own
-// level (0-35, as OwnTone reports it), and the result must report that level.
-func TestRoomContentStartCarriesTheRoomsOwnLevelNeverAbove35(t *testing.T) {
+// level as OwnTone reports it, and the result must report that level. Session
+// volume (27 Nov): within a session that level is the room's current volume
+// (up to 100 %); the 35 % ceiling is put on the output after 15 min of silence.
+func TestRoomContentStartCarriesTheRoomsOwnLevel(t *testing.T) {
 	offer := func(percent int) roomContentOffer {
 		return roomContentOffer{"podconnect.room_content_offer.v1", strings.Repeat("b", 32), strings.Repeat("c", 64), strings.Repeat("d", 32), roomContentPolicy, percent, 5000}
 	}
 	for _, tc := range []struct {
 		percent int
 		ok      bool
-	}{{8, true}, {0, true}, {35, true}, {36, false}, {-1, false}} {
+	}{{8, true}, {0, true}, {35, true}, {60, true}, {100, true}, {101, false}, {-1, false}} {
 		if got := validRoomContentOffer(offer(tc.percent)); got != tc.ok {
 			t.Fatalf("offer at %d%% valid=%t, want %t", tc.percent, got, tc.ok)
 		}

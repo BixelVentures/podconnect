@@ -54,8 +54,12 @@ _EPISODE = re.compile(r"spotify:episode:[A-Za-z0-9]{22}")
 _CONTEXT = re.compile(r"spotify:(?:playlist|album|artist|show):[A-Za-z0-9]{22}")
 
 
-# A start plays at the room's own output level, never above this (policy v2).
-START_LEVEL_MAX = 35
+# A start plays at the room's own output level (policy v2). Session volume: the
+# Speakers manager seats 35 % on an output that has been quiet for 15 minutes, so
+# a start after silence is at most 35 %; within a session it keeps the room's
+# current volume; a start never plays above the caller's max_volume (it starts at
+# max_volume, never a refusal).
+START_LEVEL_MAX = 100
 
 
 def _text(value, limit=1024):
@@ -285,8 +289,11 @@ class RoomContent:
         )
 
     def expected_volume(self, request):
-        # The room's own start level, as PodConnect offered it (at most 35 %).
-        return request["start_offer"]["start_volume_percent"]
+        # The room's own start level, as PodConnect offered it, never above the
+        # caller's ceiling: a level above max_volume starts at max_volume.
+        return min(
+            request["start_offer"]["start_volume_percent"], request["args"]["max_volume"]
+        )
 
     def client_method(self, client, purpose):
         method = (

@@ -434,8 +434,9 @@ func (p *radioPlayer) play(ctx context.Context, station string, room *Room) (lev
 	p.outputs = map[string]string{room.ID: output.ID}
 	p.mu.Unlock()
 	// Every new start uses the room's start level, the same single rule as
-	// Spotify: the output's own volume, never above 35 %.
-	level = startLevelFor(output.Volume)
+	// Spotify: the output's own volume; above 35 % only within a session (a
+	// station change while the room plays keeps the room's level).
+	level = startLevelForRoomVolume(room.ID, output.Volume)
 	if err := p.setVolume(ctx, output.ID, level); err != nil {
 		return 0, err
 	}
@@ -808,6 +809,12 @@ func (p *radioPlayer) apply(ctx context.Context, q radioCommand, room *Room, bef
 		case <-time.After(radioYieldTimeout):
 		}
 	}()
+	// A station change on the room the radio plays on keeps its current level
+	// (the session's level, read by the start below).
+	if before.State == "playing" && before.SourceKind == "radio" && before.TargetID == room.ID &&
+		before.VolumePercent != nil {
+		markRoomAudible(room.ID, *before.VolumePercent)
+	}
 	level, err := p.play(ctx, station, room)
 	if err != nil {
 		// A failed start leaves nothing behind: no selected speaker, no queue.
@@ -853,6 +860,20 @@ func (p *radioPlayer) yield(ctx context.Context, roomID string) bool {
 	p.setStopped("")
 	log.Printf("radio: stopped because Spotify took the speaker")
 	return true
+}
+
+// playingLevel reports whether the radio plays on roomID and at what level
+// (-1 when unknown). The session-volume keeper reads it.
+func (p *radioPlayer) playingLevel(roomID string) (bool, int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.state.SourceKind != "radio" || p.state.State != "playing" || p.state.TargetID != roomID {
+		return false, -1
+	}
+	if p.state.VolumePercent == nil {
+		return true, -1
+	}
+	return true, *p.state.VolumePercent
 }
 
 func (p *radioPlayer) playingOn(roomID string) bool {

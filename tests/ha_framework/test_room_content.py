@@ -262,11 +262,16 @@ class RoomContentFrameworkTests(RoomVolumeFrameworkTests):
             "state": state,
             "accepted_selected_content": complete,
             "start_operation_id": self.content_offer_id,
-            "start_volume_percent": self.content_level,
+            # Speakers starts at the room's level, never above the prepared ceiling.
+            "start_volume_percent": min(self.content_level, self.content_ceiling()),
             "room_id": "room-beta",
             "homepod_id": "456",
             "physical_result_verified": False,
         }
+
+    def content_ceiling(self):
+        prepared = [body for path, body in self.content_posts if path.endswith("prepare")]
+        return prepared[-1]["args"]["max_volume"] if prepared else 100
 
     async def _backend(self, request):
         if request.path == "/api/room-content/state":
@@ -405,6 +410,27 @@ class RoomContentFrameworkTests(RoomVolumeFrameworkTests):
         result = await self.content_invoke("start_room_selected_content", request)
         self.assertTrue(result["accepted_selected_content"])
         self.assertEqual(result["start_volume_percent"], 8)
+
+    async def test_content_start_within_a_session_keeps_the_rooms_current_volume(self):
+        # Owner, 27 Nov (session volume): a new song or playlist while the room
+        # plays at 60 % keeps 60 %; it is no longer turned down to 35 %.
+        self.content_level = 60
+        request = self.content_request(context=True)
+        request["args"]["max_volume"] = 100
+        await self.content_invoke("prepare_room_selected_content", request)
+        result = await self.content_invoke("start_room_selected_content", request)
+        self.assertTrue(result["accepted_selected_content"])
+        self.assertEqual(result["start_volume_percent"], 60)
+
+    async def test_content_start_above_the_callers_ceiling_starts_at_the_ceiling(self):
+        # Lead decision: never refused because of the level; it starts at max_volume.
+        self.content_level = 60
+        request = self.content_request(context=True)  # max_volume 35
+        staged = await self.content_invoke("prepare_room_selected_content", request)
+        self.assertEqual(staged["state"], "staged")
+        result = await self.content_invoke("start_room_selected_content", request)
+        self.assertTrue(result["accepted_selected_content"])
+        self.assertEqual(result["start_volume_percent"], 35)
 
     async def test_content_stage_returns_to_caller_before_explicit_same_request_start(
         self,

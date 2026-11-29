@@ -1,3 +1,13 @@
+## Speakers 0.26.105 — lydstyrken holder, så længe I lytter
+
+- Startlydstyrken på 35 % gælder nu kun, når et rum starter efter mindst 15 minutters stilhed. Skifter I sang, playliste eller radiokanal, mens der lyttes (eller under 15 minutter efter stop), beholder rummet den lydstyrke, I har valgt. Før skruede hver start ned til 35 %, også et kanalskift midt i radioen.
+- Når et rum har været stille i 15 minutter, sætter Speakers rummets HomePod tilbage til 35 % (aldrig op, aldrig mens der spilles), så næste start efter en pause er stille igen. Efter en genstart af add-on'et regnes alle rum som stille.
+- En start spiller aldrig over kalderens loft (`max_volume`): ligger rummet højere, starter den på loftet. Den afvises aldrig på grund af lydstyrken.
+
+## Control 0.10.53 — en start beholder rummets lydstyrke
+
+- En start (PodView, køen, Find musik, `play_media`) accepterer nu rummets egen lydstyrke op til 100 % fra Speakers 0.26.105 i stedet for højst 35 %, og forventer, at Speakers starter på `min(rummets lydstyrke, max_volume)`. Brug den sammen med Speakers 0.26.105.
+
 ## Control 0.10.52 — én fast Spotify-kvote, og køen virker, mens Spotify siger vent
 
 - Alle kald til Spotifys Web API går nu gennem én fælles kvote pr. konto: 30 kald i minuttet i jævn takt og højst 30 i et ryk, langt under Spotifys egen grænse. Baggrundslæsninger (afspilning, enheder, kølabels) lader altid de sidste 10 stå til tryk (afspil, søg, Find musik); er der ikke plads, sendes intet, og den sidste tilstand bliver stående. To ens læsninger på samme tid bliver til ét kald.

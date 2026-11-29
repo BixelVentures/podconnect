@@ -12,7 +12,7 @@ index dc71041..99f02f1 100644
  	}
  	return nil
 diff --git a/daemon/room_content.go b/daemon/room_content.go
-index 189d32c..68a0679 100644
+index 189d32c..d87ee16 100644
 --- a/daemon/room_content.go
 +++ b/daemon/room_content.go
 @@ -25,7 +25,13 @@ import (
@@ -21,9 +21,9 @@ index 189d32c..68a0679 100644
  
 -const start35Policy = "7fc3239b1c5e65cdb49cca308ad9368c50ef0a90d4cd5fd537a9f97de488625d"
 +// start35Policy v2: a start plays at the room's HomePod output level as C
-+// reports it, never above startLevelMax (the room's own volume, at most 35 %).
++// reports it (the room's own volume; the manager seats 35 % after 15 min quiet).
 +const start35Policy = "7e366aa677fbbb1c47ff92edf6b11cc95647ba9f349f112bc1bc960066dbcfee"
-+const startLevelMax = 35
++const startLevelMax = 100
 +
 +func validStartLevel(percent int) bool { return percent >= 0 && percent <= startLevelMax }
 +
@@ -65,7 +65,29 @@ index 189d32c..68a0679 100644
  	return op, nil
  }
  
-@@ -643,7 +650,7 @@ func (p *AppPlayer) startPreparedDealerTransfer(ctx context.Context, paused bool
+@@ -340,6 +347,11 @@ func validContentEpisodeURI(uri string) bool {
+ 	_, ok := id.SetString(uri[len("spotify:episode:"):], 62)
+ 	return ok && id.BitLen() <= 128
+ }
++
++// contentStartLevel is the level a claimed start plays at: the room's offered
++// level, never above the caller's max_volume.
++func contentStartLevel(offered, maxVolume int) int { return min(offered, maxVolume) }
++
+ func validContentRequest(request contentPrepareRequest) bool {
+ 	a := request.Args
+ 	if a.MaxVolume < 35 || a.MaxVolume > 100 {
+@@ -406,6 +418,9 @@ func (p *AppPlayer) claimContent(request contentActorRequest) (any, error) {
+ 	op.Claimed = true
+ 	op.Action = request.Request.Action
+ 	op.Args = request.Request.Args
++	// Session volume: a start never plays above the caller's ceiling; the room's
++	// level above it starts at the ceiling (never a refusal because of the level).
++	op.Offer.StartVolumePercent = contentStartLevel(op.Offer.StartVolumePercent, op.Args.MaxVolume)
+ 	op.Args.TrackURIs = append([]string(nil), op.Args.TrackURIs...)
+ 	if op.Args.Shuffle != nil {
+ 		value := *op.Args.Shuffle
+@@ -643,7 +658,7 @@ func (p *AppPlayer) startPreparedDealerTransfer(ctx context.Context, paused bool
  	if err != nil {
  		return nil, err
  	}
@@ -132,10 +154,10 @@ index f9f05ac..1ed34f4 100644
  		s.log.Warnf("content_read_failed stage=offer_unavailable")
  		roomTransportResponse(w, nil, err)
 diff --git a/daemon/room_content_test.go b/daemon/room_content_test.go
-index 50d489c..2fcfd36 100644
+index f769f6a..6ffbb84 100644
 --- a/daemon/room_content_test.go
 +++ b/daemon/room_content_test.go
-@@ -1314,7 +1314,7 @@ func testSelectedContentCommitActualCOnServer(t *testing.T, p *AppPlayer, worker
+@@ -1310,7 +1310,7 @@ func testSelectedContentCommitActualCOnServer(t *testing.T, p *AppPlayer, worker
  	if err != nil {
  		t.Fatal("actual C state", err)
  	}
@@ -144,7 +166,7 @@ index 50d489c..2fcfd36 100644
  	if err != nil {
  		t.Fatal("offer", err)
  	}
-@@ -1826,7 +1826,7 @@ func testSelectedStageSustainedPCM(t *testing.T, p *AppPlayer, worker *player.Pl
+@@ -1801,7 +1801,7 @@ func testSelectedStageSustainedPCM(t *testing.T, p *AppPlayer, worker *player.Pl
  	if err != nil {
  		t.Fatal("protocol state adapter", err)
  	}
@@ -153,7 +175,7 @@ index 50d489c..2fcfd36 100644
  	if err != nil {
  		t.Fatal(err)
  	}
-@@ -2019,7 +2019,7 @@ func testSelectedEpisodeStage(t *testing.T, p *AppPlayer, worker *player.Player,
+@@ -1994,7 +1994,7 @@ func testSelectedEpisodeStage(t *testing.T, p *AppPlayer, worker *player.Player,
  	if err != nil {
  		t.Fatal(err)
  	}
@@ -162,12 +184,12 @@ index 50d489c..2fcfd36 100644
  	if err != nil {
  		t.Fatal(err)
  	}
-@@ -2805,7 +2805,7 @@ func TestContentCStateReportsFirstSafeReason(t *testing.T) {
+@@ -2780,7 +2780,7 @@ func TestContentCStateReportsFirstSafeReason(t *testing.T) {
  				case "policy":
  					state.Policy = "wrong"
  				case "volume":
 -					state.Percent = 0
-+					state.Percent = 36 // above the start ceiling; any 0-35 room level is valid
++					state.Percent = 101 // not a level; any 0-100 room level is valid
  				case "target":
  					state.Target.DeviceID = "other"
  				case "output_process":
@@ -186,10 +208,10 @@ index c8649c4..3e575cd 100644
  		return
 diff --git a/daemon/room_start_level_test.go b/daemon/room_start_level_test.go
 new file mode 100644
-index 0000000..4d77327
+index 0000000..27fee0b
 --- /dev/null
 +++ b/daemon/room_start_level_test.go
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,58 @@
 +package daemon
 +
 +import (
@@ -202,12 +224,12 @@ index 0000000..4d77327
 +)
 +
 +// Policy v2: a start plays at the room's HomePod output level as C reports it,
-+// never above 35 %. A room set to 8 % starts at 8 %.
-+func TestStartLevelIsTheRoomLevelReportedByCNeverAbove35(t *testing.T) {
++// within a session up to 100 %. A room set to 8 % starts at 8 %.
++func TestStartLevelIsTheRoomLevelReportedByC(t *testing.T) {
 +	for _, tc := range []struct {
 +		percent int
 +		ok      bool
-+	}{{8, true}, {0, true}, {35, true}, {36, false}, {-1, false}} {
++	}{{8, true}, {0, true}, {35, true}, {60, true}, {100, true}, {101, false}, {-1, false}} {
 +		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 +			_ = json.NewEncoder(w).Encode(contentCState{Schema: "podconnect.output_start_state.v1", OK: true, Ready: true, Policy: start35Policy, Percent: tc.percent, Target: contentTarget{"11111111-1111-1111-1111-111111111111", "101", "1"}})
 +		}))
@@ -236,5 +258,15 @@ index 0000000..4d77327
 +	}
 +	if got := op.receipt("commit"); got.StartVolume != 8 {
 +		t.Fatalf("receipt percent %d, want 8", got.StartVolume)
++	}
++}
++
++// Session volume: a start above the caller's ceiling plays at the ceiling; it
++// is never refused because of the level.
++func TestStartLevelNeverAboveTheCallersCeiling(t *testing.T) {
++	for _, tc := range []struct{ offered, ceiling, want int }{{60, 100, 60}, {60, 40, 40}, {8, 35, 8}, {35, 35, 35}} {
++		if got := contentStartLevel(tc.offered, tc.ceiling); got != tc.want {
++			t.Fatalf("level %d under ceiling %d starts at %d, want %d", tc.offered, tc.ceiling, got, tc.want)
++		}
 +	}
 +}
