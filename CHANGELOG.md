@@ -1,3 +1,9 @@
+## Control 0.10.51 — køen og tidslinjen følger rummet med det samme
+
+- Når musikken i et rum skifter (en start, et nyt nummer, pause eller stop), læser PodConnect nu straks kontoens Spotify-tilstand. Før kunne der gå op til 10 s efter en start, og imens blev hver kø-læsning afvist, så PodView viste en tom kø og »Afspilning ikke bekræftet«, selv om musikken spillede.
+- Rummets position i Home Assistant (`media_position` og `media_position_updated_at`) flytter sig kun, når den reelt springer (spol, nyt nummer, pause). Før blev den sat på ny ved hver læsning hvert 2. sekund, lidt bagud, så tidslinjen i PodView stod stille hvert andet sekund.
+- Ny kontrakttest: de svar, PodVoice læser køen fra, ligger i `tests/fixtures/podvoice_queue_contract.json` (samme fil i PodVoice).
+
 ## Speakers 0.26.104 — Spotify i Køkkenalrum kan ikke længere sidde fast uden lyd
 
 - En overførsel fra Spotify-appen spiller nu altid det overførte nummer. Før blev den afvist ("could not find track"), når nummeret ikke fandtes i den medsendte sammenhæng, eller sammenhængen ikke kunne slås op (fx den `spotify:webapi:`-kø, som et tryk i PodViews kø efterlod). Nu spilles nummeret med overførslens egen kø, og den ubrugelige sammenhæng droppes. Shuffle slås fra for netop den afspilning i stedet for at afvise.
