@@ -424,8 +424,15 @@ func roomQueueStateHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	stateBody, _ := json.Marshal(map[string]any{"native_owner": n.Owner, "writer_proof": n.Writer})
-	raw, err = roomQueueRPC(ctx, claim.RT.room.OwnTone, http.MethodPost, "/api/outputs/"+url.PathEscape(scope.Homepod)+"/transport/bound-state", stateBody, false)
+	raw, err, quiet := quietBoundState.read(claim.RT, scope.Homepod, func() ([]byte, error) {
+		return roomQueueRPC(ctx, claim.RT.room.OwnTone, http.MethodPost, "/api/outputs/"+url.PathEscape(scope.Homepod)+"/transport/bound-state", stateBody, false)
+	})
 	var o outputRoomQueueState
+	if quiet {
+		// Already rejected (and logged once) for this unchanged paused state.
+		http.Error(w, "output room queue unavailable", 409)
+		return
+	}
 	if err != nil || queueClosedJSON(raw, &o) != nil || !validQueueOutputState(o, n, claim, scope) || !roomQueueClaimCurrent(claim, scope) {
 		roomReject(w, "room_queue_state", "output_room_queue_unavailable", "output room queue unavailable", 409)
 		return

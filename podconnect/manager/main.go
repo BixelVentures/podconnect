@@ -519,6 +519,11 @@ func transportRooms(w http.ResponseWriter, rooms []*Room, action string) {
 				if err == nil {
 					err = airplayErr
 				}
+			} else if err == nil {
+				if rm.Idx == 0 {
+					spotifyPause.observe(true, time.Now())
+				}
+				stopOwnToneAfterPause(rm.OwnTone) // R2: stopped, never suspended on the pipe
 			}
 		}
 		if err != nil {
@@ -1062,6 +1067,9 @@ func roomBridge(room *Room, tone *boolFlag, live *glLive, att *attention) {
 			}
 
 			playing := gl.Active && !gl.Paused && !gl.Stopped
+			if room.Idx == 0 {
+				spotifyPause.observe(gl.Active && gl.Paused && !gl.Stopped, time.Now())
+			}
 			released := fileExists(releasedPath(room))
 			// A Spotify start on an OwnTone still suspended on the pipe (it lost
 			// the HomePod to another sender, e.g. the radio) would stay silent:

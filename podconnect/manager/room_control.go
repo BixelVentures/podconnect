@@ -148,6 +148,10 @@ func roomControlPause(primary *Room) error {
 	deadline := time.Now().Add(roomControlPausePoll)
 	for {
 		if gl := librespotStatus(primary.Librespot); gl.Active && (gl.Paused || gl.Stopped) {
+			// R2: never leave OwnTone suspended on the pipe; a stopped OwnTone
+			// starts cleanly again on resume (Green 29 Nov 18:27).
+			spotifyPause.observe(gl.Paused, time.Now())
+			stopOwnToneAfterPause(primary.OwnTone)
 			return nil
 		}
 		if !time.Now().Before(deadline) {
@@ -161,19 +165,20 @@ func roomControlPause(primary *Room) error {
 	return engineErr
 }
 
-// roomControlResume resumes the engine and, when the HomePod output was paused,
-// OwnTone as well: OwnTone never restarts a paused pipe by itself.
+// roomControlResume resumes the engine and returns once PCM flows and OwnTone
+// plays it (after a long pause, or when no PCM follows, the track is loaded
+// again at its position), or with an error after the room was paused honestly.
+// A heal that outlasts the reply budget finishes in the background.
 func roomControlResume(primary *Room) error {
-	if err := librespotTransport(primary.Librespot, "resume"); err != nil {
+	done := make(chan error, 1)
+	go func() { done <- resumeWithSound(primary) }()
+	select {
+	case err := <-done:
 		return err
+	case <-time.After(resumeReplyWait):
+		log.Printf("room-control: resume still healing; finishing in the background")
+		return nil
 	}
-	if gl := librespotStatus(primary.Librespot); !gl.Active || gl.Paused || gl.Stopped {
-		return fmt.Errorf("engine not playing after resume")
-	}
-	if owntonePlayerState(primary.OwnTone) == "pause" {
-		return owntoneTransport(primary.OwnTone, "play")
-	}
-	return nil
 }
 
 // roomControlRadio maps the room command onto the radio: pause stops the

@@ -37,6 +37,9 @@ import (
 const (
 	watchdogTick        = 2 * time.Second
 	watchdogSelectAfter = 2 * time.Second
+	// PCM that does not reach a playing OwnTone this long is a stale stream
+	// or a deaf pipe: the track is loaded again at its position, once.
+	watchdogReloadAfter = 5 * time.Second
 	watchdogRebindAfter = 10 * time.Second
 	watchdogResetAfter  = 30 * time.Second
 	watchdogResetEvery  = 5 * time.Minute
@@ -65,7 +68,9 @@ type watchdogActions struct {
 	reselect func(obs watchdogObservation) bool // prime start volume + select saved output
 	rebind   func(obs watchdogObservation) bool // re-route the room alias/binding
 	resume   func(obs watchdogObservation) bool // restart a suspended OwnTone player (nil = none)
+	reload   func(obs watchdogObservation) bool // load the current track again at its position (nil = none)
 	reset    func()                             // fresh go-librespot + OwnTone, then resume the playback
+	giveUp   func(reason string)                // pause honestly when nothing healed (nil = none)
 	now      func() time.Time
 	logf     func(format string, args ...any)
 }
@@ -76,6 +81,7 @@ type roomWatchdog struct {
 
 	since        time.Time // start of the current violation (zero = invariant holds)
 	selected     bool      // this violation already ran the selection tick
+	reloaded     bool      // this violation already reloaded the track
 	rebound      bool      // this violation already re-selected and re-bound
 	resetDone    bool      // this violation already reset the engines
 	lastReset    time.Time
@@ -132,7 +138,7 @@ func (w *roomWatchdog) tick() {
 	w.trackProgress(obs, now)
 	reason := w.violation(obs, now)
 	if reason == "" {
-		w.since, w.selected, w.rebound, w.resetDone = time.Time{}, false, false, false
+		w.since, w.selected, w.reloaded, w.rebound, w.resetDone = time.Time{}, false, false, false, false
 		return
 	}
 	if w.since.IsZero() {
@@ -144,11 +150,19 @@ func (w *roomWatchdog) tick() {
 		w.resetDone = true
 		if !w.lastReset.IsZero() && now.Sub(w.lastReset) < watchdogResetEvery {
 			w.act.logf("watchdog[%s]: %s for %ds; engine reset skipped (last reset %ds ago)", w.roomID, reason, int(held.Seconds()), int(now.Sub(w.lastReset).Seconds()))
+			// Never a silent "playing": nothing healed it, so the room pauses honestly.
+			if w.act.giveUp != nil {
+				w.act.giveUp(reason)
+			}
 			return
 		}
 		w.lastReset = now
 		w.act.logf("watchdog[%s]: %s for %ds; resetting the room's engines", w.roomID, reason, int(held.Seconds()))
 		w.act.reset()
+	case held >= watchdogReloadAfter && !w.reloaded && reason == "output_not_streaming" && w.act.reload != nil:
+		w.reloaded = true
+		ok := w.act.reload(obs)
+		w.act.logf("watchdog[%s]: %s for %ds; reloaded the track at its position, sound=%t", w.roomID, reason, int(held.Seconds()), ok)
 	case held >= watchdogRebindAfter && !w.rebound:
 		w.rebound = true
 		selected := obs.OutputID != "" && w.act.reselect(obs)
@@ -239,6 +253,20 @@ func productionWatchdogActions(rt *roomRuntime) watchdogActions {
 			return accepted
 		},
 		resume: func(obs watchdogObservation) bool { return watchdogResumeOwnTone(primary.OwnTone, obs.State) },
+		reload: func(watchdogObservation) bool {
+			snap, ok := capturePlaybackSnapshot(primary.Librespot, &rt.live, spotifyRouteRoomID(rt.live.Get(), loadRooms()))
+			if !ok {
+				return false
+			}
+			mark, measured := enginePCMBytes(primary)
+			return reloadAtPosition(primary.Librespot, snap) && soundFollows(primary, mark, measured, resumeReloadPCMWait)
+		},
+		giveUp: func(reason string) {
+			_ = librespotTransport(primary.Librespot, "pause")
+			stopOwnToneAfterPause(primary.OwnTone)
+			log.Printf("watchdog[%s]: %s not healed; room paused", primary.ID, reason)
+			recordRoomRecovery(primary.ID, recoveryStopped, "no_sound")
+		},
 		reset: func() {
 			snapshot, ok := capturePlaybackSnapshot(primary.Librespot, &rt.live, spotifyRouteRoomID(rt.live.Get(), loadRooms()))
 			go func() {

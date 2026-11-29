@@ -1,3 +1,11 @@
+## Speakers 0.26.111 — play efter en lang pause giver lyd igen
+
+- Play efter en pause giver nu lyd, uanset hvor længe pausen varede, eller en ærlig fejl. Før blev en sang, der havde været sat på pause i 54 minutter, »genoptaget« uden lyd: motoren fortsatte sin gamle strøm, OwnTone blev startet på et tomt rør og gik straks i stå igen, og rummet viste spiller, mens der var stille (Green 29/11 18:27, »Ain't No Mountain High Enough«).
+- En pause stopper nu OwnTone i stedet for at lade den hænge på pause på Spotify-røret, så næste play starter rent med en frisk AirPlay-forbindelse.
+- Ved play måler Speakers, om motoren faktisk sender lyd. Efter en pause på 10 minutter eller mere, eller hvis der ikke kommer lyd lige efter play, hentes sangen igen samme sted i sangen (samme playliste eller album), og først derefter startes HomePod'en. Kommer der stadig ingen lyd, sættes rummet på pause, tryk melder fejl, og `/api/state` siger `recovery.state: "stopped"`. Aldrig mere tavst »spiller«.
+- Watchdog'en gør det samme under afspilning: spiller motoren, men når lyden ikke ud i 5 s, hentes sangen igen samme sted, én gang. Heles rummet ikke, og en nulstilling ikke må køre igen endnu, sættes rummet ærligt på pause.
+- Under en pause spørges OwnTone ikke længere om rummets transport hvert 2. sekund: når svaret er »optaget« (409) for en uændret pause, spørges der først igen, når afspilningen ændrer sig. Loggen får én linje pr. ændring i stedet for en hvert 2. sekund, og køens læsning skriver ikke længere en afvisning hvert 30. sekund.
+
 ## Speakers 0.26.110 — radioen spiller igen på Spotifys højttaler
 
 - Radio startet i et rum, hvor Spotify lige spillede, spiller nu igen. 0.26.109 genstartede Spotifys OwnTone sammen med go-librespot, når radioen tog højttaleren, og genstarten midt i radioens start fik radioen til at give op (Green 29/11 17:14: »context deadline exceeded«, ingen lyd, og den efterfølgende pause fra Home Assistant gav 500). Nu genstartes kun go-librespot; Spotifys OwnTone genstartes aldrig af en radiostart.
