@@ -958,6 +958,12 @@ get_room_queue_controls:
       required: false
       selector:
         boolean:
+get_room_queue_binding:
+  name: Hent rummets kø-binding fra Speakers
+  description: Hvor kontoens musik spiller (motor, rum og HomePod) ifølge Speakers alene, uden Spotify Web API.
+  fields:
+    config_entry_id:
+      required: true
 prepare_room_queue:
   name: Forbered rummets køvalg
   description: Forbered ét opaque køvalg uden afspilning; godkendelse skal kontrolleres igen før commit.

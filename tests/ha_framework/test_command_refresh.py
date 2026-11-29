@@ -141,7 +141,8 @@ class CommandRefreshFrameworkTests(RoomVolumeFrameworkTests):
         await coordinator.async_refresh()
         await self.hass.async_block_till_done()
         playing = bool(coordinator.data["playback"].get("is_playing"))
-        self.assertEqual(coordinator.update_interval.total_seconds(), 3 if playing else 10)
+        # Music on another device is read every 5 s (was 3 s: Spotify's rate limit); our engine is pushed.
+        self.assertEqual(coordinator.update_interval.total_seconds(), 5 if playing else 10)
         baseline = len(events)
         await coordinator.async_refresh()
         await self.hass.async_block_till_done()

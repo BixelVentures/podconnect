@@ -6,6 +6,8 @@ token handling, talks to the Web API with the shared aiohttp client session.
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import json as json_module
 import random
 import time
@@ -44,6 +46,72 @@ class SpotifyApiError(Exception):
         self.retry_after = retry_after
 
 
+class SpotifyBudgetExceeded(SpotifyApiError):
+    """PodConnect's own budget has no room for this call now; nothing was sent."""
+
+    def __init__(self, retry_after: int) -> None:
+        super().__init__(
+            f"rate limited (retry-after={retry_after}s, local budget)",
+            status=429,
+            retry_after=retry_after,
+        )
+        self.local_budget = True
+
+
+# Who asked for a Web API call. A user's tap (play, search, Find musik) may use the
+# whole bucket; background reads (polls, follow-ups, queue labels) leave a reserve.
+USER = "user"
+BACKGROUND = "background"
+
+
+class SpotifyBudget:
+    """One token bucket for every Web API call of an account.
+
+    Spotify limits an app over a rolling 30 s window and, once tripped, has asked
+    for hours of silence (Green 29 Nov: Retry-After 8395 s). The steady rate is far
+    below that window: 30 calls a minute, a burst of 30. Background reads never take
+    the last USER_RESERVE tokens, so a tap always has room. Nothing waits: a call
+    without room is not sent (SpotifyBudgetExceeded), and a poll keeps its last data.
+    """
+
+    RATE_PER_S = 0.5
+    CAPACITY = 30.0
+    USER_RESERVE = 10.0
+
+    def __init__(self, clock: Callable[[], float]) -> None:
+        self._clock = clock
+        self._tokens = self.CAPACITY
+        self._stamp = clock()
+        self.sent = {USER: 0, BACKGROUND: 0}
+        self.refused = {USER: 0, BACKGROUND: 0}
+
+    def _refill(self) -> float:
+        now = self._clock()
+        if now > self._stamp:
+            self._tokens = min(
+                self.CAPACITY, self._tokens + (now - self._stamp) * self.RATE_PER_S
+            )
+        self._stamp = now
+        return self._tokens
+
+    def _floor(self, priority: str) -> float:
+        return 0.0 if priority == USER else self.USER_RESERVE
+
+    def available(self, priority: str, calls: int = 1) -> bool:
+        """Whether `calls` calls of this priority would be admitted now (no spend)."""
+        return self._refill() - calls >= self._floor(priority)
+
+    def take(self, priority: str) -> None:
+        tokens = self._refill()
+        floor = self._floor(priority)
+        if tokens - 1 < floor:
+            self.refused[priority] += 1
+            wait = (floor + 1 - tokens) / self.RATE_PER_S
+            raise SpotifyBudgetExceeded(max(1, int(wait + 0.999)))
+        self._tokens = tokens - 1
+        self.sent[priority] += 1
+
+
 class SpotifyApi:
     """Thin Spotify Web API client."""
 
@@ -53,14 +121,62 @@ class SpotifyApi:
     RATE_LIMIT_FALLBACK_MAX_S = 900
     RATE_LIMIT_MAX_S = 86400
 
-    def __init__(self, hass: HomeAssistant, session: OAuth2Session) -> None:
+    def __init__(
+        self, hass: HomeAssistant, session: OAuth2Session, store: Any = None
+    ) -> None:
         """Initialise with an OAuth2 session that owns token refresh."""
+        self._hass = hass
         self._session = session
         self._web: ClientSession = async_get_clientsession(hass)
+        # Where Spotify's Retry-After deadline survives an HA restart (helpers.storage).
+        self._store = store
+        self.budget = SpotifyBudget(self._clock)
+        # Identical GETs in flight share one request (and one token).
+        self._inflight: dict[tuple, asyncio.Future] = {}
+        self.coalesced_reads = 0
+
+    # --- Spotify's deadline across restarts ---
+    async def async_restore_rate_limit(self) -> None:
+        """Before the first read: a Retry-After that has not passed yet still holds."""
+        if self._store is None:
+            return
+        try:
+            data = await self._store.async_load()
+        except Exception:  # noqa: BLE001 - an unreadable file only loses the hint
+            return
+        until = data.get("until_epoch") if isinstance(data, dict) else None
+        if type(until) not in (int, float):
+            return
+        remaining = min(float(until) - self._wall(), self.RATE_LIMIT_MAX_S)
+        if remaining <= 0:
+            return
+        self._rate_limited_until = self._clock() + remaining
+        self.rate_limited_until_epoch = self._wall() + remaining
+        LOGGER.warning(
+            "spotify_rate_limit event=restored remaining_s=%s until=%s",
+            int(remaining + 0.999),
+            time.strftime(
+                "%Y-%m-%dT%H:%M:%S%z", time.localtime(self.rate_limited_until_epoch)
+            ),
+        )
+
+    def _persist_rate_limit(self) -> None:
+        if getattr(self, "_store", None) is None:
+            return
+        data = {"until_epoch": getattr(self, "rate_limited_until_epoch", None)}
+        try:
+            self._hass.async_create_task(
+                self._store.async_save(data), "podconnect rate limit", eager_start=False
+            )
+        except Exception:  # noqa: BLE001 - persistence never alters the backoff itself
+            return
 
     # --- account-wide rate-limit backoff (one Spotify account per entry) ---
     def _clock(self) -> float:
         return time.monotonic()
+
+    def _wall(self) -> float:
+        return time.time()
 
     def _jitter(self) -> float:
         return random.uniform(0.5, 3.0)
@@ -99,8 +215,9 @@ class SpotifyApi:
         self._rate_limited_until = max(until, previous_until or until)
         # Wall-clock deadline, for logs and the stale marker on the entity.
         self.rate_limited_until_epoch = (
-            time.time() + self._rate_limited_until - self._clock()
+            self._wall() + self._rate_limited_until - self._clock()
         )
+        self._persist_rate_limit()
         if not active:
             LOGGER.warning(
                 "spotify_rate_limit event=started retry_after_s=%s until=%s",
@@ -122,6 +239,7 @@ class SpotifyApi:
         self._rate_limited_until = None
         self.rate_limited_until_epoch = None
         self._rate_limit_fallback_s = None
+        self._persist_rate_limit()
         LOGGER.warning("spotify_rate_limit event=ended")
 
     def _admit(self) -> None:
@@ -146,15 +264,77 @@ class SpotifyApi:
         execution_guard: Callable[[], bool] | None = None,
         async_execution_guard: Callable[[], Awaitable[None]] | None = None,
         on_send: Callable[[], None] | None = None,
+        priority: str | None = None,
     ) -> Any:
         """Make an authenticated request; returns parsed JSON or None."""
         # During Spotify's requested backoff nothing is sent, not even a token refresh.
         self._admit()
-        await self._session.async_ensure_token_valid()
-        token = self._session.token[CONF_ACCESS_TOKEN]
         # Drop None-valued query params (Spotify rejects empty device_id).
         if params:
             params = {k: v for k, v in params.items() if v is not None}
+        if priority is None:
+            priority = "background" if method == "GET" else "user"
+        budget = getattr(self, "budget", None)
+        inflight = getattr(self, "_inflight", None)
+        arguments = {
+            "params": params,
+            "json": json,
+            "max_bytes": max_bytes,
+            "playback_response": playback_response,
+            "execution_guard": execution_guard,
+            "async_execution_guard": async_execution_guard,
+            "on_send": on_send,
+        }
+        if (
+            inflight is None
+            or method != "GET"
+            or execution_guard is not None
+            or async_execution_guard is not None
+            or on_send is not None
+        ):
+            if budget is not None:
+                budget.take(priority)
+            return await self._send(method, path, **arguments)
+        key = (
+            path,
+            tuple(sorted((params or {}).items())),
+            max_bytes,
+            playback_response,
+        )
+        pending = inflight.get(key)
+        if pending is not None:
+            # The same read is already on its way: share its answer, send nothing.
+            self.coalesced_reads += 1
+            return copy.deepcopy(await asyncio.shield(pending))
+        if budget is not None:
+            budget.take(priority)
+        task = asyncio.ensure_future(self._send(method, path, **arguments))
+        inflight[key] = task
+
+        def done(finished: asyncio.Future) -> None:
+            if inflight.get(key) is finished:
+                del inflight[key]
+            if not finished.cancelled():
+                finished.exception()  # Retrieved here; every waiter re-raises it.
+
+        task.add_done_callback(done)
+        return await asyncio.shield(task)
+
+    async def _send(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None,
+        json: dict[str, Any] | None,
+        max_bytes: int | None,
+        playback_response: bool,
+        execution_guard: Callable[[], bool] | None,
+        async_execution_guard: Callable[[], Awaitable[None]] | None,
+        on_send: Callable[[], None] | None,
+    ) -> Any:
+        await self._session.async_ensure_token_valid()
+        token = self._session.token[CONF_ACCESS_TOKEN]
         if execution_guard is not None and not execution_guard():
             raise SpotifyApiError("Command admission expired")
         if async_execution_guard is not None:
@@ -240,7 +420,7 @@ class SpotifyApi:
     # --- read ---
     async def current_user(self) -> dict[str, Any]:
         """Bounded GET /me through this entry's existing OAuth session."""
-        return await self._request("GET", "/me", max_bytes=16384)
+        return await self._request("GET", "/me", max_bytes=16384, priority=USER)
 
     async def playback_state(self) -> dict[str, Any] | None:
         """GET /me/player (None when nothing is playing)."""
@@ -257,7 +437,9 @@ class SpotifyApi:
 
     async def playlists(self, limit: int = 50) -> list[dict[str, Any]]:
         """GET /me/playlists — the user's playlists."""
-        data = await self._request("GET", "/me/playlists", params={"limit": limit})
+        data = await self._request(
+            "GET", "/me/playlists", params={"limit": limit}, priority=USER
+        )
         return (data or {}).get("items", [])
 
     async def user_playlists(
@@ -275,6 +457,7 @@ class SpotifyApi:
             params={"limit": limit, "offset": 0},
             max_bytes=262144,
             async_execution_guard=owner_guard,
+            priority=USER,
         )
 
     async def library_read(
@@ -300,6 +483,7 @@ class SpotifyApi:
             params=params,
             max_bytes=max_bytes,
             async_execution_guard=owner_guard,
+            priority=USER,
         )
 
     async def search(
@@ -314,25 +498,32 @@ class SpotifyApi:
         limit = max(1, min(int(limit), SEARCH_PROVIDER_MAX_LIMIT))
         return (
             await self._request(
-                "GET", "/search", params={"q": query, "type": types, "limit": limit}
+                "GET",
+                "/search",
+                params={"q": query, "type": types, "limit": limit},
+                priority=USER,
             )
             or {}
         )
 
     async def top_artists(self, limit: int = 20) -> list[dict[str, Any]]:
         """GET /me/top/artists (needs user-top-read)."""
-        data = await self._request("GET", "/me/top/artists", params={"limit": limit})
+        data = await self._request(
+            "GET", "/me/top/artists", params={"limit": limit}, priority=USER
+        )
         return (data or {}).get("items", [])
 
     async def top_tracks(self, limit: int = 20) -> list[dict[str, Any]]:
         """GET /me/top/tracks (needs user-top-read)."""
-        data = await self._request("GET", "/me/top/tracks", params={"limit": limit})
+        data = await self._request(
+            "GET", "/me/top/tracks", params={"limit": limit}, priority=USER
+        )
         return (data or {}).get("items", [])
 
     async def recently_played(self, limit: int = 25) -> list[dict[str, Any]]:
         """GET /me/player/recently-played → de-duplicated track objects (needs user-read-recently-played)."""
         data = await self._request(
-            "GET", "/me/player/recently-played", params={"limit": limit}
+            "GET", "/me/player/recently-played", params={"limit": limit}, priority=USER
         )
         out: list[dict[str, Any]] = []
         seen: set[str] = set()
@@ -346,7 +537,9 @@ class SpotifyApi:
 
     async def saved_tracks(self, limit: int = 50) -> list[dict[str, Any]]:
         """GET /me/tracks → the user's Liked Songs as track objects (needs user-library-read)."""
-        data = await self._request("GET", "/me/tracks", params={"limit": limit})
+        data = await self._request(
+            "GET", "/me/tracks", params={"limit": limit}, priority=USER
+        )
         return [entry.get("track") or {} for entry in (data or {}).get("items", [])]
 
     # --- control (device_id targets a specific Connect device) ---
