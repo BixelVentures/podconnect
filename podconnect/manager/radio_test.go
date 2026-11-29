@@ -90,13 +90,14 @@ func (f *fakeRadioPlayer) effects() []string {
 }
 
 type fakeSpotify struct {
-	mu      sync.Mutex
-	route   string
-	playing bool
-	pauses  int
-	session bool
-	ended   int
-	delay   time.Duration // simulated Spotify pause round trip
+	mu          sync.Mutex
+	route       string
+	playing     bool
+	pauses      int
+	session     bool
+	ended       int
+	afterRadios []bool
+	delay       time.Duration // simulated Spotify pause round trip
 }
 
 func (s *fakeSpotify) routeState() (string, bool, bool) {
@@ -108,6 +109,12 @@ func (s *fakeSpotify) endSession() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ended++
+}
+
+func (s *fakeSpotify) afterRadio(takeover bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.afterRadios = append(s.afterRadios, takeover)
 }
 
 func (s *fakeSpotify) routeRoom() (string, bool) {

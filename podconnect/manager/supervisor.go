@@ -43,9 +43,8 @@ type roomRuntime struct {
 	glCmd *exec.Cmd
 	otCmd *exec.Cmd
 
-	freshNativePending   bool // a fresh Native process was requested; respawn without the 2 s backoff
-	freshRendererPending bool // a fresh Spotify OwnTone was requested; respawn without the 2 s backoff
-	nativeHealing        bool // one fresh-Native replacement at a time
+	freshNativePending bool // a fresh Native process was requested; respawn without the 2 s backoff
+	nativeHealing      bool // one fresh-Native replacement at a time
 
 	tonePlaying boolFlag  // per-room test-tone gate (pauses that room's bridge)
 	live        glLive    // Wave 3: latest go-librespot state, pushed by runGLEvents (poll fallback)
@@ -243,10 +242,6 @@ func (rt *roomRuntime) keepAlive(label string, slot **exec.Cmd, build func() *ex
 			rt.freshNativePending = false
 			backoff = 50 * time.Millisecond
 		}
-		if slot == &rt.otCmd && rt.freshRendererPending {
-			rt.freshRendererPending = false
-			backoff = 50 * time.Millisecond
-		}
 		rt.mu.Unlock()
 		if rt.sleepOrStop(backoff) {
 			return
@@ -363,30 +358,38 @@ func (rt *roomRuntime) restartGL() {
 	}
 }
 
-// freshEngines replaces the Spotify engine pair (Native and Spotify's OwnTone)
-// with fresh processes. Radio taking the speaker uses it: the radio's AirPlay
-// session takes the HomePod from Spotify's OwnTone, which then suspends its
-// pipe playback (player "pause", no output session). A suspended OwnTone
-// ignores the next Spotify session's audio (pipe autostart only starts a
-// stopped player), so a later Spotify start never bound the output (Green
-// 29 Nov: bound-state 409 every 2 s, no sound). A fresh pair is stopped and
-// clean, exactly like a cold start. It never touches the radio and never
-// starts audio (a fresh pair is idle).
-func (rt *roomRuntime) freshEngines(reason string) {
+// freshNative replaces only the Spotify engine (Native) with a fresh process,
+// then runs after (if any). The Spotify OwnTone treats a new Native process as
+// "old writer retired", so every Spotify custody/retirement record of the old
+// process is gone at once: the next transfer from the phone starts clean.
+//
+// It never restarts OwnTone. A radio start uses it, and the radio must keep
+// the speaker while it starts: 0.26.109 replaced Spotify's OwnTone too, and on
+// Green (29 Nov 17:14) the dying and respawning OwnTone stalled the radio's
+// own start ("context deadline exceeded"), so the radio never played. The
+// suspended-OwnTone problem that restart addressed is solved without a
+// restart: the radio hand-over stops Spotify's OwnTone player (after), and a
+// Spotify start resumes a player still suspended on the pipe.
+func (rt *roomRuntime) freshNative(reason string, after func()) {
 	rt.mu.Lock()
 	if rt.nativeHealing {
 		rt.mu.Unlock()
+		if after != nil {
+			go after()
+		}
 		return
 	}
 	rt.nativeHealing = true
 	rt.freshNativePending = true
-	rt.freshRendererPending = true
 	rt.mu.Unlock()
-	log.Printf("rooms[%s]: fresh Spotify engines (%s)", rt.room.ID, reason)
+	log.Printf("rooms[%s]: fresh Spotify engine (%s)", rt.room.ID, reason)
 	go func() {
 		defer func() { rt.mu.Lock(); rt.nativeHealing = false; rt.mu.Unlock() }()
-		if !rt.replaceEngines(true) {
-			log.Printf("rooms[%s]: engine replacement incomplete or superseded; retirement UNKNOWN", rt.room.ID)
+		if !rt.replaceEngines(false) {
+			log.Printf("rooms[%s]: Native replacement incomplete or superseded; retirement UNKNOWN", rt.room.ID)
+		}
+		if after != nil {
+			after()
 		}
 	}()
 }
