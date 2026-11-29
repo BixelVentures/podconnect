@@ -1,3 +1,8 @@
+## Speakers 0.26.107 — en pause giver ikke længere fejl i loggen
+
+- En pause fra PodView logger ikke længere »web: Error pausing playback«. Når musikken spiller gennem Spotify-motorens egen start, ejer motoren HomePod'ens afspilning: OwnTone melder stadig »spiller« efter motorens pause og afviste derfor Speakers' ekstra pause som en fejl (500), selv om rummet var sat på pause (Green 29/11, også efter 0.26.106). Nu svarer OwnTone »optaget« (409) uden fejl i loggen, og Speakers regner det som det forventede svar: motorens pause afgør, og `/api/stop` melder ikke længere fejl af den grund.
+- En pause af en OwnTone, der allerede er stoppet, er nu et gyldigt svar (204) i stedet for en fejl. En reel fejl i OwnTones pause logges og meldes som før.
+
 ## Speakers 0.26.106 — den lydstyrke, I sidst valgte, gælder
 
 - En lydstyrke sat på et stille rum er nu rummets lydstyrke ved næste start, også inden for de 15 minutter, hvor rummet ellers beholder den lydstyrke, det sidst spillede med (stadig højst 35 %). Før kunne en start komme op på familiens tidligere niveau, selv om rummet lige var sat lavere.

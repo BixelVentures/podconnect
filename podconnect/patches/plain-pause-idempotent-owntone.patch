@@ -1,0 +1,165 @@
+diff --git a/src/httpd_jsonapi.c b/src/httpd_jsonapi.c
+index 97fa23a..e53700d 100644
+--- a/src/httpd_jsonapi.c
++++ b/src/httpd_jsonapi.c
+@@ -2495,6 +2495,16 @@ jsonapi_reply_player_pause(struct httpd_request *hreq)
+   int ret;
+ 
+   ret = player_playback_pause();
++  /* Idempotent: a stopped player already does not play. A busy transport
++   * belongs to its Native owner, whose own pause decides; the plain pause
++   * changed nothing and is refused without an error log (Green 29 Nov). */
++  if (ret == PLAYER_PAUSE_NOT_PLAYING)
++    return HTTP_NOCONTENT;
++  if (ret == PLAYER_PAUSE_TRANSPORT_BUSY)
++    {
++      DPRINTF(E_DBG, L_WEB, "Plain pause refused: output transport owned.\n");
++      return 409;
++    }
+   if (ret < 0)
+     {
+       DPRINTF(E_LOG, L_WEB, "Error pausing playback.\n");
+diff --git a/src/player.c b/src/player.c
+index aa671b1..506a0ce 100644
+--- a/src/player.c
++++ b/src/player.c
+@@ -2530,10 +2530,10 @@ playback_pause_bh(void *arg, int *retval)
+ static enum command_state
+ playback_pause(void *arg, int *retval)
+ {
+-  if (outputs_transport_busy()) { *retval=-1; return COMMAND_END; }
++  if (outputs_transport_busy()) { *retval=PLAYER_PAUSE_TRANSPORT_BUSY; return COMMAND_END; }
+   if (player_state == PLAY_STOPPED)
+     {
+-      *retval = -1;
++      *retval = PLAYER_PAUSE_NOT_PLAYING;
+       return COMMAND_END;
+     }
+ 
+diff --git a/src/player.h b/src/player.h
+index 0fa5b91..f307e8d 100644
+--- a/src/player.h
++++ b/src/player.h
+@@ -174,6 +174,12 @@ player_playback_start_byid(uint32_t id);
+ int
+ player_playback_stop(void);
+ 
++/* A plain pause that changed nothing: refused while another owner holds the
++ * output transport (Native START/custody, pins, a starting writer), or the
++ * player was stopped. Both stay negative for every existing caller. */
++#define PLAYER_PAUSE_TRANSPORT_BUSY (-2)
++#define PLAYER_PAUSE_NOT_PLAYING (-3)
++
+ int
+ player_playback_pause(void);
+ 
+diff --git a/tests/airplay_callback_owner.c b/tests/airplay_callback_owner.c
+index 47b6082..aa96aa2 100644
+--- a/tests/airplay_callback_owner.c
++++ b/tests/airplay_callback_owner.c
+@@ -1313,6 +1313,30 @@ static void rss_unlock_notify_observe(void);
+ #include "start35_wire_owner.inc.c"
+ #include "start_streaming_owner.inc.c"
+ 
++/* The actual player command body: an owned transport and a stopped player
++ * return their own no-effect codes and never reach the bottom half. */
++static void plain_pause_no_effect_codes(void)
++{
++  enum play_status saved_state=player_state;
++  struct transport_slot *saved_pin=transport_pin;
++  struct timespec saved_expiry=transport_pin_expiry;
++  int ret=0;
++  player_state=PLAY_PLAYING;
++  transport_pin=&transport_slots[0];
++  assert(clock_gettime(CLOCK_MONOTONIC,&transport_pin_expiry)==0);
++  transport_pin_expiry.tv_sec+=10;
++  assert(outputs_transport_busy());
++  assert(playback_pause(NULL,&ret)==COMMAND_END && ret==PLAYER_PAUSE_TRANSPORT_BUSY);
++  player_state=PLAY_PAUSED; ret=0;
++  assert(playback_pause(NULL,&ret)==COMMAND_END && ret==PLAYER_PAUSE_TRANSPORT_BUSY);
++  transport_pin=NULL;
++  player_state=PLAY_STOPPED; ret=0;
++  assert(!outputs_transport_busy());
++  assert(playback_pause(NULL,&ret)==COMMAND_END && ret==PLAYER_PAUSE_NOT_PLAYING);
++  player_state=saved_state; transport_pin=saved_pin; transport_pin_expiry=saved_expiry;
++  puts("PASS plain pause no-effect codes from the actual player command");
++}
++
+ int main(int argc, char **argv)
+ {
+   int mode;
+@@ -1322,6 +1346,7 @@ int main(int argc, char **argv)
+   if (argc == 3 && (!strcmp(argv[1], "--pc70-recover-fenced") || !strcmp(argv[1], "--pc70-recover-terminal")))
+     return manual_release_recover_process_case(argv[2], !strcmp(argv[1], "--pc70-recover-fenced"));
+   if (argc == 2 && !strcmp(argv[1], "--metadata-pipe-owner")) return metadata_pipe_owner_case();
++  if (argc == 2 && !strcmp(argv[1], "--plain-pause")) { plain_pause_no_effect_codes(); return 0; }
+   if (argc == 2 && !strcmp(argv[1], "--attention-recovery-wire"))
+     { for(int mode=0;mode<7;mode++) if(recovery_wire_case(mode))return 1; return 0; }
+   if (argc == 2 && !strcmp(argv[1], "--recovery-salt-red"))
+@@ -1364,6 +1389,7 @@ int main(int argc, char **argv)
+   if (argc == 2 && !strcmp(argv[1], "--rss-owner-red")) return rss_owner_cases(true);
+   if (argc == 2 && !strcmp(argv[1], "--rss-owner")) return rss_owner_cases(false);
+   for(mode=11;mode<=25;mode++){if(mode>16 && mode!=18 && mode!=24 && mode!=25)continue;fflush(NULL);pid_t child=fork();int status;assert(child>=0);if(!child){int result=start35_wire_case(mode);fflush(NULL);_exit(result);}assert(waitpid(child,&status,0)==child);fprintf(stderr,"START35/MOVE mode%d child status%d\n",mode,status);if(!WIFEXITED(status) || WEXITSTATUS(status))return 1;}
++  plain_pause_no_effect_codes();
+   if (rss_owner_cases(false)) return 1;
+   actual_player_startup_cases();
+   for (mode = OLD_START_200; mode <= OLD_START_REFUSED; mode++)
+diff --git a/tests/outputs_attention_owner.c b/tests/outputs_attention_owner.c
+index dd59a93..62693c6 100644
+--- a/tests/outputs_attention_owner.c
++++ b/tests/outputs_attention_owner.c
+@@ -240,8 +240,10 @@ static bool connect_diagnostic_capture;
+ static unsigned connect_diagnostic_count;
+ static const char *connect_diagnostic_message;
+ static char connect_diagnostic_buffer[128];
++static unsigned plain_pause_error_logs;
+ void DPRINTF(int severity, int domain, const char *format, ...)
+ {
++  if (severity==E_LOG && !strcmp(format,"Error pausing playback.\n")) plain_pause_error_logs++;
+   if (start_state_diagnostic_capture && !strncmp(format,"START state rejected: ",strlen("START state rejected: "))) {
+     va_list args; assert(severity==E_LOG && (domain==L_PLAYER || domain==L_HTTPD));
+     va_start(args,format); int written=vsnprintf(start_state_diagnostic_message,sizeof(start_state_diagnostic_message),format,args); va_end(args);
+@@ -1094,6 +1096,35 @@ int player_volume_set(int volume)
+ int player_get_status(struct player_status *status)
+ { (void)status;assert(0 && "ordinary player status in recovery fixture");abort(); }
+ 
++/* The plain pause HTTP handler is real; only the synchronous player command
++ * return is controlled. Green 29 Nov: a busy Native-owned transport answered
++ * 500 and logged »Error pausing playback« although the room was paused. */
++static int plain_pause_fixture_ret, plain_pause_fixture_calls;
++int player_playback_pause(void)
++{ plain_pause_fixture_calls++; return plain_pause_fixture_ret; }
++static void plain_pause_http_is_idempotent(void)
++{
++  static const struct { int ret, status; unsigned errors; } cases[] = {
++    { 0, HTTP_NOCONTENT, 0 },
++    { PLAYER_PAUSE_NOT_PLAYING, HTTP_NOCONTENT, 0 },
++    { PLAYER_PAUSE_TRANSPORT_BUSY, 409, 0 },
++    { -1, HTTP_INTERNAL, 1 },
++  };
++  for (size_t i = 0; i < ARRAY_SIZE(cases); i++)
++    {
++      struct httpd_request request = {0};
++      int status;
++      plain_pause_fixture_ret = cases[i].ret;
++      plain_pause_fixture_calls = 0; plain_pause_error_logs = 0;
++      status = jsonapi_reply_player_pause(&request);
++      if (status != cases[i].status || plain_pause_error_logs != cases[i].errors)
++        fprintf(stderr, "plain pause case %zu: status=%d errors=%u\n", i, status, plain_pause_error_logs);
++      assert(status == cases[i].status && plain_pause_fixture_calls == 1);
++      assert(plain_pause_error_logs == cases[i].errors);
++    }
++  puts("PASS plain pause: stopped is success, owned transport is a quiet 409, only a real failure logs");
++}
++
+ /* The fixture directly routes existing synchronous player API adapters to the
+  * actual output owner; HTTP parsing and owner state are the production TUs. */
+ int player_speaker_set_connect_recovery(uint64_t *ids)
+@@ -1870,6 +1901,7 @@ int main(int argc,char **argv)
+   manual_old_challenge_never_overrides_newer_native_intent();
+   manual_failed_restore_uses_original_uuid_without_clearing_lease();
+   selection_api_preserves_failure_and_cleanup();
++  plain_pause_http_is_idempotent();
+   durable_crash_origin_all_outputs_and_terminal_proof();
+   durable_disk_failure_unknown_and_stale_generation();
+   exact_transport_route_pin_owner();
