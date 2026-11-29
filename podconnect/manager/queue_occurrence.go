@@ -78,6 +78,9 @@ func doRoomQueueRPC(ctx context.Context, base, method, path string, body []byte,
 		return nil, err
 	}
 	defer response.Body.Close()
+	if strings.HasSuffix(path, "/transport/bound-state") {
+		boundStateBusy.observe(response.StatusCode, time.Now())
+	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, 65537))
 	if err != nil || len(raw) > 65536 || response.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("native queue outcome unavailable")

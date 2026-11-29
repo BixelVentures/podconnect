@@ -436,6 +436,8 @@ func startRequest(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
+	// A new start always wins over an unconsumed queue preparation.
+	supersedeRoomQueue()
 	claim, ok := currentStartClaim(body.RoomID, body.TargetID)
 	if !ok || claim.Proof.PolicyRevision != body.PolicyRevision || claim.Proof.AliasBinding.Incarnation != body.AliasIncarnation {
 		w.WriteHeader(http.StatusConflict)

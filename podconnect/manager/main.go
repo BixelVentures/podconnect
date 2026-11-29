@@ -1421,6 +1421,7 @@ func startRoomBridge(room *Room) {
 	}
 	go runGLEvents(room, &rt.live, rt.stop)
 	go roomBridge(room, &rt.tonePlaying, &rt.live, &rt.att)
+	startRoomWatchdog(rt)
 }
 
 func main() {

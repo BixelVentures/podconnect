@@ -507,7 +507,10 @@ func roomQueuePrepareHandler(w http.ResponseWriter, r *http.Request) {
 		roomReject(w, "room_queue_prepare", "arguments", "arguments", 400)
 		return
 	}
-	if !acquireRoomQueue() {
+	// A tap on a queue row waits briefly for a concurrent read or command
+	// instead of failing as busy (Green 2026-11-27: an immediate busy 409 sent
+	// the tap down a fallback start path).
+	if !acquireRoomQueueRead(r.Context()) {
 		roomReject(w, "room_queue_prepare", "busy", "busy", 409)
 		return
 	}
@@ -593,6 +596,19 @@ func roomQueuePrepareHandler(w http.ResponseWriter, r *http.Request) {
 	roomQueueStore.Unlock()
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, map[string]any{"schema": "podconnect.room_queue_prepare.v1", "ok": true, "purpose": roomQueuePurpose, "prepare_id": n.PrepareID, "native": n.Owner, "route": o.Identity, "queue": n.Queue, "writer_proof": n.Writer, "expires_after_ms": remaining, "physical_result_verified": false})
+}
+
+// supersedeRoomQueue drops any unconsumed queue read and preparation: the
+// user's latest start wins over an older queue tap, which can then never
+// block or replay over the new start.
+func supersedeRoomQueue() {
+	roomQueueStore.Lock()
+	superseded := roomQueueStore.Prepared != nil
+	roomQueueStore.Prepared, roomQueueStore.Read = nil, nil
+	roomQueueStore.Unlock()
+	if superseded {
+		log.Printf("room_queue_prepare event=superseded reason=newer_start")
+	}
 }
 
 func roomQueueCommitHandler(w http.ResponseWriter, r *http.Request) {
