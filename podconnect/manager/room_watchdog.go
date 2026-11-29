@@ -252,6 +252,12 @@ func productionWatchdogActions(rt *roomRuntime) watchdogActions {
 					recordRoomRecovery(primary.ID, recoveryStopped, "playback_unreadable")
 					return
 				}
+				// Last command wins: a radio start during the reset keeps the speaker.
+				if radioOwner != nil && radioOwner.playingOn(snapshot.RoomID) {
+					log.Printf("watchdog[%s]: engine reset; radio took the speaker, playback not resumed", primary.ID)
+					recordRoomRecovery(primary.ID, recoveryStopped, "radio_took_speaker")
+					return
+				}
 				outcome := resumePlaybackAfterReset(primary.Librespot, snapshot)
 				log.Printf("watchdog[%s]: engine reset; playback %s", primary.ID, outcome)
 				if outcome == recoveryResumed {
