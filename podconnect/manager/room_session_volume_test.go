@@ -167,3 +167,18 @@ func TestRadioWithinASpotifySessionStartsAtTheSessionLevel(t *testing.T) {
 		t.Fatalf("radio within a Spotify session started at %d, want 60", fake.volumes["101"])
 	}
 }
+
+// Lead decision: a start is never refused because of the level; a room above
+// the caller's max_volume starts at max_volume.
+func TestRoomContentStartLevelIsClampedToTheCallersCeiling(t *testing.T) {
+	for _, tc := range []struct {
+		offered int
+		ceiling any
+		want    int
+	}{{60, 100, 60}, {60, 40, 40}, {60, float64(40), 40}, {8, 35, 8}} {
+		request := roomContentRequest{Offer: roomContentOffer{Percent: tc.offered}, Args: map[string]any{"max_volume": tc.ceiling}}
+		if got := roomContentStartLevel(request); got != tc.want {
+			t.Fatalf("offered %d under %v starts at %d, want %d", tc.offered, tc.ceiling, got, tc.want)
+		}
+	}
+}

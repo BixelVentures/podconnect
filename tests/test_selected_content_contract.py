@@ -79,9 +79,14 @@ class SelectedContentContractTests(unittest.TestCase):
         for percent in (0, 8, 34, 35, 60, 100):
             offer = {**self.offer(), "start_volume_percent": percent}
             self.assertTrue(contract.valid_start_offer(offer), percent)
-            request = {"start_offer": offer}
+            request = {"start_offer": offer, "args": {"max_volume": 100}}
             self.assertEqual(
                 contract.RoomContent.expected_volume(None, request), percent
+            )
+            # Never above the caller's ceiling: it starts at max_volume instead.
+            request = {"start_offer": offer, "args": {"max_volume": 40}}
+            self.assertEqual(
+                contract.RoomContent.expected_volume(None, request), min(percent, 40)
             )
 
     def test_selected_source_accepts_exact_track_or_playlist_with_authorized_ceiling(

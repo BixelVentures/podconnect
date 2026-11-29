@@ -241,7 +241,7 @@ func decodeRoomContentResult(raw []byte, endpoint string, record *roomContentRec
 			return result, fmt.Errorf("null required result field")
 		}
 	}
-	if err != nil || json.Unmarshal(raw, &result) != nil || result.Schema != "podconnect.native_room_content_"+endpoint+".v1" || result.Offer != record.Request.Offer.ID || result.Binding != record.Request.Offer.Binding || result.Room != record.Request.Scope.Room || result.Homepod != record.Request.Scope.Homepod || result.Physical || !slices.Contains([]string{"staging", "staged", "committing", "complete", "rejected", "cancelled", "unknown"}, result.State) || result.OK != (result.State == "complete") || result.Accepted != result.OK || result.Operation != nil && *result.Operation != result.Offer || result.Percent != nil && *result.Percent != record.Request.Offer.Percent || result.OK && (result.Operation == nil || result.Percent == nil) {
+	if err != nil || json.Unmarshal(raw, &result) != nil || result.Schema != "podconnect.native_room_content_"+endpoint+".v1" || result.Offer != record.Request.Offer.ID || result.Binding != record.Request.Offer.Binding || result.Room != record.Request.Scope.Room || result.Homepod != record.Request.Scope.Homepod || result.Physical || !slices.Contains([]string{"staging", "staged", "committing", "complete", "rejected", "cancelled", "unknown"}, result.State) || result.OK != (result.State == "complete") || result.Accepted != result.OK || result.Operation != nil && *result.Operation != result.Offer || result.Percent != nil && *result.Percent != roomContentStartLevel(record.Request) || result.OK && (result.Operation == nil || result.Percent == nil) {
 		return result, fmt.Errorf("invalid actual content result")
 	}
 	if endpoint == "prepare" && (result.State == "committing" || result.State == "complete") {
@@ -429,4 +429,18 @@ func roomContentOperation(w http.ResponseWriter, r *http.Request, endpoint, offe
 	result = record.Result
 	roomContentStore.Unlock()
 	writeRoomContentResult(w, endpoint, result)
+}
+
+// roomContentStartLevel is the level a start plays at: the room's offered level,
+// never above the caller's max_volume (session volume: a level above the ceiling
+// starts at the ceiling, never a refusal).
+func roomContentStartLevel(request roomContentRequest) int {
+	level := request.Offer.Percent
+	switch ceiling := request.Args["max_volume"].(type) {
+	case int:
+		level = min(level, ceiling)
+	case float64:
+		level = min(level, int(ceiling))
+	}
+	return level
 }
