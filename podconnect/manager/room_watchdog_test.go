@@ -125,6 +125,7 @@ func TestWatchdogNeverActsWhenNothingPlaysOrRoomIsHeld(t *testing.T) {
 	for name, obs := range map[string]watchdogObservation{
 		"idle":             {},
 		"paused":           {Active: true, OutputID: "1", Known: true},
+		"paused and busy":  {Active: true, Busy: true, OutputID: "1", Known: true},
 		"radio or release": {Active: true, Playing: true, Excluded: true, Busy: true, OutputID: "1", Known: true},
 		"outputs unknown":  {Active: true, Playing: true, OutputID: "1"},
 	} {

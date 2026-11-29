@@ -17,8 +17,8 @@ package main
 //	                       at most once per watchdogResetEvery
 //
 // It never starts audio: it acts only while the engine already reports
-// playing (or, for a persisting bound-state 409, while a Spotify session is
-// present), and a reset leaves a fresh, idle engine pair. It stands aside
+// playing, and a reset leaves a fresh, idle engine pair. A paused or idle
+// session is never touched. It stands aside
 // while the room is released, a test tone or a voice duck holds it, or radio
 // plays on it.
 import (
@@ -89,13 +89,14 @@ func newRoomWatchdog(roomID string, act watchdogActions) *roomWatchdog {
 
 // violation names the broken part of the invariant, or "" when it holds.
 func (w *roomWatchdog) violation(obs watchdogObservation, now time.Time) string {
-	if obs.Excluded || !obs.Active {
+	// Only a playing engine counts: a paused or idle session is never reset.
+	if obs.Excluded || !obs.Active || !obs.Playing {
 		return ""
 	}
 	if obs.Busy {
 		return "transport_busy"
 	}
-	if !obs.Playing || obs.OutputID == "" || !obs.Known {
+	if obs.OutputID == "" || !obs.Known {
 		return ""
 	}
 	if !obs.Selected {
