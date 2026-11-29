@@ -1,0 +1,477 @@
+diff --git a/daemon/context_commit_test.go b/daemon/context_commit_test.go
+index 7021759..86f56a9 100644
+--- a/daemon/context_commit_test.go
++++ b/daemon/context_commit_test.go
+@@ -3,6 +3,7 @@ package daemon
+ import (
+ 	"context"
+ 	"encoding/json"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"net/http"
+@@ -289,11 +290,19 @@ func TestDealerTransferAcceptsGidAndRetainsUriPrecedence(t *testing.T) {
+ 			p.sess = &session.Session{}
+ 			req := pc13PlayRequest(t)
+ 			req.Command.Endpoint, req.Command.Data = "transfer", data
++			if tc.name == "sixteen-byte GID" {
++				// Stop at writer admission (after the transfer commit) so no
++				// media I/O is attempted by this provider-free fixture.
++				stopTransferAtWriterAdmission(p, &req)
++			}
+ 			err = p.handlePlayerCommand(context.Background(), req)
+ 			if tc.name == "sixteen-byte GID" {
+-				// Valid GID syntax never authorizes a different cached context track.
+-				if err == nil || !strings.Contains(err.Error(), "failed seeking to track") || p.state.lastTransferTimestamp != 123 || p.state.player.SessionId != "previous-session" {
+-					t.Fatalf("missing requested GID fell back to cached media: %v", err)
++				// A requested track missing from the context never falls back to
++				// different cached media and never refuses: the transferred track
++				// itself plays, detached from the context that lacks it.
++				want := librespot.SpotifyIdFromGid(librespot.SpotifyIdTypeTrack, make([]byte, 16)).Uri()
++				if !errors.Is(err, ErrAliasConflict) || p.state.lastTransferTimestamp != 789 || p.state.player.Track.GetUri() != want || p.state.player.ContextUri != want {
++					t.Fatalf("missing requested GID was not played detached: %v track=%s ctx=%s", err, p.state.player.Track.GetUri(), p.state.player.ContextUri)
+ 				}
+ 				return
+ 			}
+@@ -748,15 +757,27 @@ func TestDealerTransferLaterPage404CannotInventShuffledContinuation(t *testing.T
+ 		}
+ 		return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader("not found")), Header: make(http.Header), Request: r}, nil
+ 	}))
++	_, _, _, _ = before, oldTracks, primary, secondary
++	stopTransferAtWriterAdmission(p, &req)
+ 	err := p.handleTransferCommand(context.Background(), req, state, sp)
+-	if err == nil || !strings.Contains(err.Error(), "cannot preserve shuffled transfer") {
+-		t.Fatalf("missing strict seek failure: %v", err)
++	// The transfer never refuses with no sound: the exact transferred track
++	// plays unshuffled; no cached context track is invented as current.
++	if !errors.Is(err, ErrAliasConflict) {
++		t.Fatalf("transfer refused after a later page 404: %v", err)
+ 	}
+-	if requests != 1 || !proto.Equal(before, p.state.player) || p.state.tracks != oldTracks || p.primaryStream != primary || p.secondaryStream != secondary || p.state.lastTransferTimestamp != 123 || p.state.device.SelectedAliasId != 2 || len(p.app.server.(*aliasTestServer).events) != 0 {
+-		t.Fatal("lazy-page failure committed wrong cached content or changed owner")
++	if requests != 1 || p.state.player.Track.GetUri() != "spotify:track:0000000000000000000004" || p.state.player.Options.ShufflingContext || p.state.lastTransferTimestamp != 789 {
++		t.Fatalf("lazy-page failure did not play the transferred track unshuffled: track=%s shuffle=%v", p.state.player.Track.GetUri(), p.state.player.Options.ShufflingContext)
+ 	}
+ }
+ 
++// stopTransferAtWriterAdmission makes a provider-free transfer stop at the
++// writer admission that follows its state commit, before any media I/O.
++func stopTransferAtWriterAdmission(p *AppPlayer, req *dealer.RequestPayload) {
++	p.app.cfg.AudioBackend, p.app.cfg.ExternalVolume, p.app.cfg.RoomTransportOwnToneURL = "pipe", true, "http://127.0.0.1:1"
++	p.app.openedWriterGeneration = 0
++	req.SentByDeviceId = ""
++}
++
+ func TestDealerTransferQueueCurrentCannotReplaceRequestedMedia(t *testing.T) {
+ 	for _, mode := range []string{"foreign-uri", "foreign-uid", "empty"} {
+ 		t.Run(mode, func(t *testing.T) {
+@@ -781,12 +802,17 @@ func TestDealerTransferQueueCurrentCannotReplaceRequestedMedia(t *testing.T) {
+ 			}
+ 			req := pc13PlayRequest(t)
+ 			req.Command.Endpoint = "transfer"
++			_, _, _, _ = before, oldTracks, primary, secondary
++			stopTransferAtWriterAdmission(p, &req)
+ 			err := p.handleTransferCommand(context.Background(), req, state, nil)
+-			if err == nil || !strings.Contains(err.Error(), "queue current") {
+-				t.Fatalf("inconsistent queued current accepted: %v", err)
+-			}
+-			if !proto.Equal(before, p.state.player) || p.state.tracks != oldTracks || p.primaryStream != primary || p.secondaryStream != secondary || p.state.lastTransferTimestamp != 123 || len(p.app.server.(*aliasTestServer).events) != 0 {
+-				t.Fatal("invalid queued current changed retained owner")
++			// An inconsistent queued current never replaces the requested
++			// media, and never leaves the speaker silent: the transferred
++			// track itself plays and the inconsistent queue is dropped.
++			if !errors.Is(err, ErrAliasConflict) {
++				t.Fatalf("inconsistent queued current refused the transfer: %v", err)
++			}
++			if p.state.player.Track.GetUri() != target.Uri || len(p.state.player.NextTracks) != 0 {
++				t.Fatalf("queued current replaced the requested media: %s next=%v", p.state.player.Track.GetUri(), p.state.player.NextTracks)
+ 			}
+ 		})
+ 	}
+diff --git a/daemon/controls.go b/daemon/controls.go
+index ab628c2..e287b00 100644
+--- a/daemon/controls.go
++++ b/daemon/controls.go
+@@ -834,6 +834,16 @@ func (p *AppPlayer) advanceNext(ctx context.Context, forceNext, drop bool) (bool
+ 			ContextUri:     proto.String(p.state.player.ContextUri),
+ 			RecentTrackUri: prevTrackUris,
+ 		}, playedTrackURI)
++		if err != nil && playedTrackURI != "" && playedTrackURI != p.state.player.ContextUri {
++			// An unresolvable context (for example a Web API "spotify:webapi:..."
++			// context) must never end playback: resolve the station from the
++			// last played track instead.
++			p.app.log.WithError(err).Warnf("failed resolving station for %s; retrying from the played track", p.state.player.ContextUri)
++			spotCtx, err = p.sess.Spclient().ContextResolveAutoplay(ctx, &playerpb.AutoplayContextRequest{
++				ContextUri:     proto.String(playedTrackURI),
++				RecentTrackUri: prevTrackUris,
++			}, playedTrackURI)
++		}
+ 		if err != nil {
+ 			p.app.log.WithError(err).Warnf("failed resolving station for %s", p.state.player.ContextUri)
+ 			return false, nil
+diff --git a/daemon/player.go b/daemon/player.go
+index dc4f2f8..a059ded 100644
+--- a/daemon/player.go
++++ b/daemon/player.go
+@@ -494,40 +494,69 @@ func (p *AppPlayer) retirePriorStartForDealerTransfer(ctx context.Context, req d
+ 	return nil
+ }
+ 
+-func (p *AppPlayer) handleTransferCommand(ctx context.Context, req dealer.RequestPayload, transferState *connectpb.TransferState, sp *spclient.Spclient) (transferErr error) {
+-	stage := "context_prepare"
+-	defer func() {
+-		if transferErr != nil {
+-			p.logConnectOwnershipFailure(stage)
+-		}
+-	}()
++// prepareTransferContext resolves the transferred context and seeks to the
++// transferred track. Any failure is returned so the caller can fall back to the
++// transferred track itself.
++func (p *AppPlayer) prepareTransferContext(ctx context.Context, sp *spclient.Spclient, transferState *connectpb.TransferState) (*tracks.List, error) {
+ 	ctxTracks, err := tracks.NewTrackListFromContext(ctx, p.app.log, sp, transferState.CurrentSession.Context)
+ 	if err != nil {
+-		return fmt.Errorf("failed creating track list: %w", err)
++		return nil, fmt.Errorf("failed creating track list: %w", err)
+ 	}
+-
+-	// Lazy context preparation must succeed before changing the command or output owner.
+-	contextSpotType := librespot.InferSpotifyIdTypeFromContextUri(transferState.CurrentSession.Context.Uri)
+-	currentTrack := librespot.ContextTrackToProvidedTrack(contextSpotType, transferState.Playback.CurrentTrack)
+ 	// Prepare the supplied queue locally before any old owner or semantic state
+ 	// changes. An inconsistent queued current track cannot override the transfer.
+ 	if transferState.Queue.IsPlayingQueue && len(transferState.Queue.Tracks) == 0 {
+-		return fmt.Errorf("missing transferred queue current")
++		return nil, fmt.Errorf("missing transferred queue current")
+ 	}
+ 	for _, track := range transferState.Queue.Tracks {
+ 		ctxTracks.AddToQueue(proto.Clone(track).(*connectpb.ContextTrack))
+ 	}
+ 	ctxTracks.SetPlayingQueue(transferState.Queue.IsPlayingQueue)
+-	injected, err := ctxTracks.SeekTransferred(ctx, transferState.Playback.CurrentTrack)
+-	if err != nil {
+-		return fmt.Errorf("failed seeking to track: %w", err)
++	if _, err := ctxTracks.SeekTransferred(ctx, transferState.Playback.CurrentTrack); err != nil {
++		return nil, fmt.Errorf("failed seeking to track: %w", err)
+ 	}
+-	if injected && transferState.Options.ShufflingContext {
+-		return fmt.Errorf("cannot preserve shuffled transfer after unavailable context page")
++	return ctxTracks, nil
++}
++
++func (p *AppPlayer) handleTransferCommand(ctx context.Context, req dealer.RequestPayload, transferState *connectpb.TransferState, sp *spclient.Spclient) (transferErr error) {
++	stage := "context_prepare"
++	defer func() {
++		if transferErr != nil {
++			p.logConnectOwnershipFailure(stage)
++		}
++	}()
++	// Lazy context preparation must succeed before changing the command or output owner.
++	contextSpotType := librespot.InferSpotifyIdTypeFromContextUri(transferState.CurrentSession.Context.Uri)
++	currentTrack := librespot.ContextTrackToProvidedTrack(contextSpotType, transferState.Playback.CurrentTrack)
++	// A transfer always plays the transferred track. When its context cannot be
++	// resolved (an unresolvable Web API context) or does not contain the track,
++	// the context is dropped and the transferred track plays with the
++	// transfer's own queue. Only cancellation still refuses.
++	detached := false
++	ctxTracks, err := p.prepareTransferContext(ctx, sp, transferState)
++	if err != nil {
++		if ctx.Err() != nil {
++			return ctx.Err()
++		}
++		p.app.log.WithError(err).Warnf("transfer context unavailable; playing the transferred track without it")
++		contextErr := err
++		ctxTracks, err = tracks.NewDetachedTrackList(ctx, p.app.log, sp, contextSpotType, transferState.Playback.CurrentTrack, transferState.Queue.Tracks, transferState.Queue.IsPlayingQueue)
++		if err != nil {
++			return fmt.Errorf("failed seeking to track: %w (context: %v)", err, contextErr)
++		}
++		detached = true
+ 	}
+ 	if ctxTracks.CurrentTrack().Uri != currentTrack.Uri {
+ 		return fmt.Errorf("failed seeking to track: current media identity changed")
+ 	}
++	if detached || ctxTracks.Injected() {
++		// A detached track cannot keep context shuffle; play it unshuffled
++		// rather than refusing with no sound.
++		transferState.Options.ShufflingContext = false
++	}
++	if detached {
++		fallback := &connectpb.Context{Uri: currentTrack.Uri, Metadata: map[string]string{}}
++		transferState.CurrentSession.Context = fallback
++	}
+ 
+ 	// shuffle the context if needed
+ 	if err := ctxTracks.ToggleShuffle(ctx, transferState.Options.ShufflingContext); err != nil {
+diff --git a/daemon/room_next.go b/daemon/room_next.go
+index a2133a8..3b3e0fa 100644
+--- a/daemon/room_next.go
++++ b/daemon/room_next.go
+@@ -38,7 +38,12 @@ func resolveAutoplayHistory(ctx context.Context, sp *spclient.Spclient, contextU
+ 	if len(recent) == 0 {
+ 		return nil, nil
+ 	}
+-	return sp.ContextResolveAutoplay(ctx, &playerpb.AutoplayContextRequest{ContextUri: proto.String(contextURI), RecentTrackUri: recent}, playedURI)
++	station, err := sp.ContextResolveAutoplay(ctx, &playerpb.AutoplayContextRequest{ContextUri: proto.String(contextURI), RecentTrackUri: recent}, playedURI)
++	if err != nil && ctx.Err() == nil && playedURI != "" && playedURI != contextURI {
++		// An unresolvable context never blocks playback: use the played track.
++		station, err = sp.ContextResolveAutoplay(ctx, &playerpb.AutoplayContextRequest{ContextUri: proto.String(playedURI), RecentTrackUri: recent}, playedURI)
++	}
++	return station, err
+ }
+ 
+ func (p *AppPlayer) prepareRoomTransportTrack(ctx context.Context, previous bool, sp *spclient.Spclient) (*tracks.List, *connectpb.PlayerState, error) {
+diff --git a/daemon/room_next_test.go b/daemon/room_next_test.go
+index 087efa2..7bad00a 100644
+--- a/daemon/room_next_test.go
++++ b/daemon/room_next_test.go
+@@ -196,20 +196,52 @@ func TestSharedAutoplayNoPreviousTracksNeverInventsSeed(t *testing.T) {
+ 	}
+ }
+ 
+-func TestRoomTerminalNextProviderRefusalDoesNotRetryOrMutate(t *testing.T) {
++// A refused context station is retried once from the played track (Green
++// 2026-11-27: "spotify:webapi:" contexts return 400). A refusal of that one
++// fallback too ends without further retries or mutation.
++func TestRoomTerminalNextProviderRefusalRetriesOnceFromPlayedTrackThenStops(t *testing.T) {
+ 	p := nextFixture(t)
+ 	before := proto.Clone(p.state.player)
+ 	calls := 0
++	var seeds []string
+ 	sp := pc13Spclient(t, pc13RoundTrip(func(r *http.Request) (*http.Response, error) {
+ 		calls++
+-		if calls > 1 {
+-			t.Fatal("provider rejection retried")
++		if calls > 2 {
++			t.Fatal("provider rejection retried more than once")
+ 		}
++		b, _ := io.ReadAll(r.Body)
++		req := &playerpb.AutoplayContextRequest{}
++		_ = proto.Unmarshal(b, req)
++		seeds = append(seeds, req.GetContextUri())
+ 		return &http.Response{StatusCode: 400, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("refused")), Request: r}, nil
+ 	}))
+ 	_, _, err := p.prepareRoomTransportTrack(context.Background(), false, sp)
+-	if err == nil || calls != 1 || !proto.Equal(before, p.state.player) {
+-		t.Fatalf("provider refusal mutated or retried: %v/%d", err, calls)
++	if err == nil || calls != 2 || !proto.Equal(before, p.state.player) {
++		t.Fatalf("provider refusal mutated or retried wrongly: %v/%d", err, calls)
++	}
++	if seeds[0] != pContext || seeds[1] != p.state.player.Track.Uri {
++		t.Fatalf("fallback station not seeded from the played track: %v", seeds)
++	}
++}
++
++// An unresolvable context station never ends playback: the station comes
++// from the played track instead.
++func TestUnresolvableContextStationFallsBackToPlayedTrack(t *testing.T) {
++	calls := 0
++	sp := pc13Spclient(t, pc13RoundTrip(func(r *http.Request) (*http.Response, error) {
++		calls++
++		b, _ := io.ReadAll(r.Body)
++		req := &playerpb.AutoplayContextRequest{}
++		_ = proto.Unmarshal(b, req)
++		if req.GetContextUri() != oldTrack {
++			return &http.Response{StatusCode: 400, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("refused")), Request: r}, nil
++		}
++		body := fmt.Sprintf(`{"uri":%q,"pages":[{"tracks":[{"uri":%q}]}]}`, nextStation, nextTrack)
++		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
++	}))
++	station, err := resolveAutoplayHistory(context.Background(), sp, "spotify:webapi:0000000000000000000000", []string{oldTrack}, oldTrack)
++	if err != nil || station == nil || station.Uri != nextStation || calls != 2 {
++		t.Fatalf("unresolvable context blocked autoplay: %v calls=%d", err, calls)
+ 	}
+ }
+ 
+diff --git a/daemon/transfer_fallback_test.go b/daemon/transfer_fallback_test.go
+new file mode 100644
+index 0000000..530b19a
+--- /dev/null
++++ b/daemon/transfer_fallback_test.go
+@@ -0,0 +1,56 @@
++package daemon
++
++import (
++	"context"
++	"errors"
++	"testing"
++
++	librespot "github.com/devgianlu/go-librespot"
++	connectpb "github.com/devgianlu/go-librespot/proto/spotify/connectstate"
++	"github.com/devgianlu/go-librespot/session"
++	"google.golang.org/protobuf/proto"
++)
++
++// Green 2026-11-28: a transfer from the Spotify app carried a context that did
++// not contain the transferred track (a Web API queue context created by a
++// PodView queue tap). go-librespot refused with "failed seeking to track:
++// could not find track" and the speaker stayed silent on every retry. A
++// transfer must always play the transferred track, followed by the
++// transfer's own queue, and drop the context that cannot hold it.
++func TestTransferWithTrackMissingFromContextPlaysTransferredTrackAndQueue(t *testing.T) {
++	const current = "spotify:track:0000000000000000000011"
++	const queued = "spotify:track:0000000000000000000012"
++	state := pc13TransferState()
++	state.Playback.CurrentTrack = &connectpb.ContextTrack{Uri: current}
++	state.CurrentSession.Context = &connectpb.Context{Uri: "spotify:webapi:0000000000000000000000", Pages: []*connectpb.ContextPage{{Tracks: []*connectpb.ContextTrack{{Uri: "spotify:track:0000000000000000000099"}}}}}
++	state.Options.ShufflingContext = true
++	state.Queue.Tracks = []*connectpb.ContextTrack{{Uri: queued, Uid: "q3"}}
++	data, err := proto.Marshal(state)
++	if err != nil {
++		t.Fatal(err)
++	}
++	p := pc13ExistingPlayer(t, false)
++	p.sess = &session.Session{}
++	// Stop at writer admission, after the transfer committed its state.
++	req := pc13PlayRequest(t)
++	req.Command.Endpoint, req.Command.Data = "transfer", data
++	stopTransferAtWriterAdmission(p, &req)
++	err = p.handlePlayerCommand(context.Background(), req)
++	if !errors.Is(err, ErrAliasConflict) {
++		t.Fatalf("transfer did not reach the start after the missing context track: %v", err)
++	}
++	if p.state.player.Track.GetUri() != current || p.state.player.ContextUri != current || p.state.lastTransferTimestamp != 789 {
++		t.Fatalf("transferred track not current or unresolvable context kept: track=%s ctx=%s", p.state.player.Track.GetUri(), p.state.player.ContextUri)
++	}
++	if p.state.player.Options.ShufflingContext {
++		t.Fatal("detached transfer claimed context shuffle")
++	}
++	next := p.state.player.NextTracks
++	if len(next) == 0 || next[0].Uri != queued {
++		t.Fatalf("transfer queue lost after the detached track: %v", next)
++	}
++	if p.state.player.ContextUri == "spotify:webapi:0000000000000000000000" {
++		t.Fatal("unresolvable Web API context kept")
++	}
++	_ = librespot.SpotifyIdTypeTrack
++}
+diff --git a/tracks/detached.go b/tracks/detached.go
+new file mode 100644
+index 0000000..33e3e9f
+--- /dev/null
++++ b/tracks/detached.go
+@@ -0,0 +1,71 @@
++package tracks
++
++import (
++	"context"
++	"fmt"
++
++	librespot "github.com/devgianlu/go-librespot"
++	connectpb "github.com/devgianlu/go-librespot/proto/spotify/connectstate"
++	"github.com/devgianlu/go-librespot/spclient"
++	"google.golang.org/protobuf/proto"
++)
++
++// NewDetachedTrackList builds a track list that plays exactly the supplied
++// current track, followed by the supplied queue, without the original
++// context. It is the fallback when the transferred context cannot be resolved
++// (for example a Web API "spotify:webapi:..." context) or does not contain the
++// transferred track. It performs no network request: the synthetic context is
++// the current track's own URI with one complete page, so a later autoplay
++// station resolves from a real track instead of the unresolvable context.
++func NewDetachedTrackList(ctx context.Context, log librespot.Logger, sp *spclient.Spclient, contextType librespot.SpotifyIdType, current *connectpb.ContextTrack, queue []*connectpb.ContextTrack, playingQueue bool) (*List, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	if current == nil || (current.Uri == "" && len(current.Gid) == 0) {
++		return nil, fmt.Errorf("missing transferred track")
++	}
++	row := proto.Clone(current).(*connectpb.ContextTrack)
++	row.Uri = librespot.ContextTrackToProvidedTrack(contextType, current).Uri
++	if row.Uri == "" {
++		return nil, fmt.Errorf("missing transferred media identity")
++	}
++	if _, err := librespot.SpotifyIdFromUri(row.Uri); err != nil {
++		return nil, fmt.Errorf("invalid transferred media identity: %w", err)
++	}
++	// Queue rows of an inconsistent queue are kept only when the queue's own
++	// current is the transferred track; otherwise the queue is dropped and
++	// playback continues from the transferred track alone.
++	if playingQueue && (len(queue) == 0 || queue[0] == nil || librespot.ContextTrackToProvidedTrack(contextType, queue[0]).Uri != row.Uri) {
++		queue, playingQueue = nil, false
++	}
++	if playingQueue {
++		// The queue's current row is the transferred track: play it as the
++		// context track and keep the rest of the queue.
++		queue = queue[1:]
++		playingQueue = false
++	}
++	spotCtx := &connectpb.Context{
++		Uri:      row.Uri,
++		Metadata: map[string]string{},
++		Pages:    []*connectpb.ContextPage{{Tracks: []*connectpb.ContextTrack{row}}},
++	}
++	tl, err := NewTrackListFromContext(ctx, log, sp, spotCtx)
++	if err != nil {
++		return nil, err
++	}
++	for _, track := range queue {
++		if track == nil || (track.Uri == "" && len(track.Gid) == 0) {
++			continue
++		}
++		tl.AddToQueue(proto.Clone(track).(*connectpb.ContextTrack))
++	}
++	tl.SetPlayingQueue(playingQueue)
++	if err := tl.Seek(ctx, func(t *connectpb.ContextTrack) bool { return t == row || t.Uri == row.Uri }); err != nil {
++		return nil, fmt.Errorf("failed seeking detached track: %w", err)
++	}
++	return tl, nil
++}
++
++// Injected reports whether the current track was injected after an
++// unavailable context page (see SeekTransferred).
++func (tl *List) Injected() bool { return tl.tracks.injectedFetchErr != nil }
+diff --git a/tracks/detached_test.go b/tracks/detached_test.go
+new file mode 100644
+index 0000000..924a2b1
+--- /dev/null
++++ b/tracks/detached_test.go
+@@ -0,0 +1,49 @@
++package tracks
++
++import (
++	"context"
++	"testing"
++
++	librespot "github.com/devgianlu/go-librespot"
++	connectpb "github.com/devgianlu/go-librespot/proto/spotify/connectstate"
++)
++
++func TestDetachedTrackListPlaysTransferredTrackThenQueue(t *testing.T) {
++	ctx := context.Background()
++	current := &connectpb.ContextTrack{Uri: "spotify:track:0000000000000000000011", Metadata: map[string]string{"from": "transfer"}}
++	queued := &connectpb.ContextTrack{Uri: "spotify:track:0000000000000000000012", Uid: "q1"}
++	list, err := NewDetachedTrackList(ctx, &librespot.NullLogger{}, nil, librespot.SpotifyIdTypeTrack, current, []*connectpb.ContextTrack{queued}, false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if list.CurrentTrack().Uri != current.Uri || list.ctx.Uri() != current.Uri {
++		t.Fatalf("detached list current=%s ctx=%s", list.CurrentTrack().Uri, list.ctx.Uri())
++	}
++	next := list.NextTracks(ctx, nil)
++	if len(next) != 1 || next[0].Uri != queued.Uri {
++		t.Fatalf("queue not after the detached track: %v", next)
++	}
++	if current.Metadata["is_queued"] != "" || queued.Metadata != nil {
++		t.Fatal("caller storage mutated")
++	}
++}
++
++func TestDetachedTrackListKeepsPlayingQueueCurrentAndDropsForeignQueue(t *testing.T) {
++	ctx := context.Background()
++	current := &connectpb.ContextTrack{Uri: "spotify:track:0000000000000000000011"}
++	rest := &connectpb.ContextTrack{Uri: "spotify:track:0000000000000000000013"}
++	list, err := NewDetachedTrackList(ctx, &librespot.NullLogger{}, nil, librespot.SpotifyIdTypeTrack, current, []*connectpb.ContextTrack{{Uri: current.Uri, Uid: "q0"}, rest}, true)
++	if err != nil || list.CurrentTrack().Uri != current.Uri {
++		t.Fatal("playing-queue current not kept", err)
++	}
++	if next := list.NextTracks(ctx, nil); len(next) != 1 || next[0].Uri != rest.Uri {
++		t.Fatalf("rest of queue lost: %v", next)
++	}
++	foreign, err := NewDetachedTrackList(ctx, &librespot.NullLogger{}, nil, librespot.SpotifyIdTypeTrack, current, []*connectpb.ContextTrack{rest}, true)
++	if err != nil || foreign.CurrentTrack().Uri != current.Uri {
++		t.Fatal("inconsistent queue overrode the transferred track", err)
++	}
++	if _, err := NewDetachedTrackList(ctx, &librespot.NullLogger{}, nil, librespot.SpotifyIdTypeTrack, &connectpb.ContextTrack{}, nil, false); err == nil {
++		t.Fatal("empty identity accepted")
++	}
++}
