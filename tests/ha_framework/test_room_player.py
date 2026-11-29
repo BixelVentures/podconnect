@@ -2,6 +2,7 @@
 
 import hashlib
 import unittest
+import unittest.mock
 
 import test_targets as fixture
 from aiohttp import web
@@ -169,6 +170,61 @@ class RoomPlayerFrameworkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state.attributes["podconnect_account"], "unknown")
         beta = self.hass.states.get(self.entity_id("room-beta"))
         self.assertEqual(beta.attributes["podconnect_account"], "unknown")
+
+    async def _read_rooms(self):
+        entry = self.hass.config_entries.async_get_entry("account-alpha")
+        await entry.runtime_data.rooms.async_refresh()
+        await self.hass.async_block_till_done()
+        return self.hass.states.get(self.entity_id("room-alpha"))
+
+    async def test_position_is_one_anchor_that_moves_only_when_it_jumps(self):
+        # Owner, 29 Nov: »the progress line moves only every other second«. Speakers is read every 2 s; each read
+        # used to be a new anchor a little behind the clock. The same clock keeps its anchor; a seek is a new one.
+        from datetime import timedelta
+
+        entry = self.hass.config_entries.async_get_entry("account-alpha")
+        status = entry.runtime_data.rooms
+        first = await self._read_rooms()
+        anchored = first.attributes["media_position_updated_at"]
+        track = self.room_rows["room-alpha"]["track"]
+        real_now = status.read_at
+        for step, late_ms in ((2, 300), (4, -400), (6, 900)):
+            track["position_ms"] = 61000 + step * 1000 - late_ms
+            with unittest.mock.patch(
+                "custom_components.podconnect.room_player.dt_util.utcnow",
+                return_value=real_now + timedelta(seconds=step),
+            ):
+                state = await self._read_rooms()
+            self.assertEqual(state.attributes["media_position"], 61.0)
+            self.assertEqual(state.attributes["media_position_updated_at"], anchored)
+        track["position_ms"] = 10000
+        with unittest.mock.patch(
+            "custom_components.podconnect.room_player.dt_util.utcnow",
+            return_value=real_now + timedelta(seconds=8),
+        ):
+            seeked = await self._read_rooms()
+        self.assertEqual(seeked.attributes["media_position"], 10.0)
+        self.assertNotEqual(seeked.attributes["media_position_updated_at"], anchored)
+
+    async def test_a_room_start_or_track_change_reads_the_account_at_once(self):
+        # Green 29 Nov: after a start from idle the account observation (10 s poll) did not know the room played,
+        # and every queue read meanwhile failed. A change of a room's Spotify music asks for an account read.
+        entry = self.hass.config_entries.async_get_entry("account-alpha")
+        asked = []
+        account = entry.runtime_data.coordinator
+
+        async def request_refresh():
+            asked.append(True)
+
+        with unittest.mock.patch.object(account, "async_request_refresh", request_refresh):
+            await self._read_rooms()
+            self.assertEqual(asked, [])  # Nothing changed since the last read.
+            self.room_rows["room-alpha"]["track"]["uri"] = "spotify:track:" + "B" * 22
+            await self._read_rooms()
+            self.assertEqual(asked, [True])
+            self.room_rows["room-alpha"]["track"]["position_ms"] = 70000
+            await self._read_rooms()
+            self.assertEqual(asked, [True])  # A position alone is not a change.
 
     async def test_controls_are_one_direct_room_call_each(self):
         await self.call("media_pause", "room-alpha")
