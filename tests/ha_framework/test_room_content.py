@@ -406,6 +406,24 @@ class RoomContentFrameworkTests(RoomVolumeFrameworkTests):
         self.assertTrue(result["accepted_selected_content"])
         self.assertEqual(result["start_volume_percent"], 8)
 
+    async def test_content_start_within_a_session_keeps_the_rooms_current_volume(self):
+        # Owner, 27 Nov (session volume): a new song or playlist while the room
+        # plays at 60 % keeps 60 %; it is no longer turned down to 35 %.
+        self.content_level = 60
+        request = self.content_request(context=True)
+        request["args"]["max_volume"] = 100
+        await self.content_invoke("prepare_room_selected_content", request)
+        result = await self.content_invoke("start_room_selected_content", request)
+        self.assertTrue(result["accepted_selected_content"])
+        self.assertEqual(result["start_volume_percent"], 60)
+
+    async def test_content_start_never_plays_above_the_callers_ceiling(self):
+        self.content_level = 60
+        request = self.content_request(context=True)  # max_volume 35
+        staged = await self.content_invoke("prepare_room_selected_content", request)
+        self.assertEqual(staged["state"], "rejected")
+        self.assertEqual(self.prepares(), [])
+
     async def test_content_stage_returns_to_caller_before_explicit_same_request_start(
         self,
     ):

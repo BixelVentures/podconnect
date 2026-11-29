@@ -79,3 +79,7 @@ class RoomMove(RoomContent):
 
     def expected_volume(self, request):
         return request["move_offer"]["session_volume_percent"]
+
+    def within_ceiling(self, request):
+        # A move keeps the session's own volume (its policy).
+        return True

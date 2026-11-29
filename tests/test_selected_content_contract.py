@@ -55,7 +55,7 @@ class SelectedContentContractTests(unittest.TestCase):
             ("binding_id", "b" * 63),
             ("native_incarnation", ""),
             ("policy_revision", True),
-            ("start_volume_percent", 36),
+            ("start_volume_percent", 101),
             ("start_volume_percent", -1),
             ("start_volume_percent", 8.0),
             ("start_volume_percent", True),
@@ -72,10 +72,11 @@ class SelectedContentContractTests(unittest.TestCase):
             del value[key]
             self.assertFalse(contract.valid_start_offer(value))
 
-    def test_offer_carries_the_rooms_own_start_level_never_above_35(self):
+    def test_offer_carries_the_rooms_own_start_level(self):
         # Green 13 Nov 14:56: a room set to 8 % started at 35 % from the queue and
-        # Find musik. Policy v2: the offer carries the room's own level (0-35).
-        for percent in (0, 8, 34, 35):
+        # Find musik. Policy v2: the offer carries the room's own level. Session
+        # volume (27 Nov): within a session that is the current volume, up to 100.
+        for percent in (0, 8, 34, 35, 60, 100):
             offer = {**self.offer(), "start_volume_percent": percent}
             self.assertTrue(contract.valid_start_offer(offer), percent)
             request = {"start_offer": offer}

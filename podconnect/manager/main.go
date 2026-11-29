@@ -1153,8 +1153,11 @@ func roomBridge(room *Room, tone *boolFlag, live *glLive, att *attention) {
 			// new session can't blast (the active branch's one-shot never-loud cap takes over from there).
 			if !gl.Active && !released && !boundNativeRoute && time.Now().After(prearmNext) {
 				prearmNext = time.Now().Add(2 * time.Second)
-				if v, id, ok := owntoneOutputVolume(room.OwnTone); ok && id != "" && abs(v-startLevelFor(v)) > volTol {
-					setOwntoneOutputVolume(room.OwnTone, id, startLevelFor(v))
+				// Within a session (played less than sessionQuietAfter ago) the room keeps its level.
+				if v, id, ok := owntoneOutputVolume(room.OwnTone); ok && id != "" {
+					if level := startLevelForRoomVolume(roomIDForOutput(id), v); abs(v-level) > volTol {
+						setOwntoneOutputVolume(room.OwnTone, id, level)
+					}
 				}
 			}
 
@@ -1447,6 +1450,8 @@ func main() {
 	// Radio is a plain stream on its own player. It never holds a speaker for Spotify.
 	radioOwner = newRadioPlayer(radioPlayerConfigFromOptions())
 	go radioOwner.run(signals)
+	// Session volume: the 35 % start level returns only after 15 min of silence in a room.
+	go sessionVolumeKeeper(signals.Done())
 
 	lastCount := -1
 

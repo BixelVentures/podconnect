@@ -7,7 +7,7 @@ index d339540..5d64741 100644
  /* Mechanical persistence only: callers must hold their actual purpose token. */
  int db_start_base_save(uint64_t id,int volume,const struct timespec *deadline)
 -{ return volume==35 ? db_bound_base_save(id,volume,deadline) : -1; }
-+{ return volume>=0 && volume<=35 ? db_bound_base_save(id,volume,deadline) : -1; }
++{ return volume>=0 && volume<=100 ? db_bound_base_save(id,volume,deadline) : -1; }
  int db_room_volume_base_save(uint64_t id,int volume,const struct timespec *deadline)
  { return volume>=0 && volume<=100 ? db_bound_base_save(id,volume,deadline) : -1; }
  int
@@ -75,10 +75,10 @@ index 38b5dc5..3f6a40c 100644
  #define OUTPUT_START_WINDOW_MS 8000
  #define OUTPUT_START_PIN_MS 15000
 -#define OUTPUT_START_POLICY "7fc3239b1c5e65cdb49cca308ad9368c50ef0a90d4cd5fd537a9f97de488625d"
-+/* Policy v2: a start plays at the target output's own volume, never above
-+ * OUTPUT_START_LEVEL_MAX (a room set lower starts at its own level). */
++/* Policy v2: a start plays at the target output's own volume (session volume:
++ * the manager seats 35 % on an output quiet for 15 min; within a session 0-100). */
 +#define OUTPUT_START_POLICY "7e366aa677fbbb1c47ff92edf6b11cc95647ba9f349f112bc1bc960066dbcfee"
-+#define OUTPUT_START_LEVEL_MAX 35
++#define OUTPUT_START_LEVEL_MAX 100
 +#define OUTPUT_START_LEVEL_OK(v) ((v)>=0 && (v)<=OUTPUT_START_LEVEL_MAX)
  #define OUTPUT_MOVE_POLICY "a674d94e377e8ba2b51ca4ea5f541370bd9dd7f2ecc6fabb2cf3e2f50cbdb5b4"
  struct output_start_request {
@@ -99,7 +99,7 @@ index 59217a7..8f1670c 100644
    START_STATE_CHECK(d->type!=OUTPUT_TYPE_AIRPLAY,"target_type");
  #undef START_STATE_CHECK
    memset(out,0,sizeof(*out));memcpy(out->process,outputs_process,37);out->device_id=d->id;out->device_incarnation=d->incarnation;
-+  /* The room's own volume is its start level, never above the shared maximum. */
++  /* The room's own volume is its start level (the session's current volume). */
 +  out->start_volume_percent=d->volume<0 ? 0 : d->volume>OUTPUT_START_LEVEL_MAX ? OUTPUT_START_LEVEL_MAX : d->volume;
    if(r->move_existing_session){
      if(!move_old_owner_current(r,&old,&old_identity))return -1;
