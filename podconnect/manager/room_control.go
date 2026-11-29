@@ -62,6 +62,7 @@ func roomControlHandler(w http.ResponseWriter, r *http.Request) {
 				roomControlFail(w, http.StatusBadGateway, "", "speaker_unavailable")
 				return
 			}
+			setRoomSessionLevel(room.ID, *q.Volume)
 			writeJSON(w, roomControlReply{OK: true, Source: "idle"})
 			return
 		}
@@ -129,13 +130,19 @@ func roomControlSpotify(primary *Room, q roomControlRequest) error {
 const roomControlPausePoll = 1500 * time.Millisecond
 
 // roomControlPause pauses the engine, which stops the room's sound, and also
-// asks OwnTone to pause the HomePod. The engine's reported pause decides the
-// outcome: the patched OwnTone may refuse a plain pause with 500 and keep
-// reporting "play" although no PCM reaches it any more.
+// asks OwnTone to pause the HomePod while OwnTone still plays it (an ordinary
+// route keeps playing the AirPlay buffer otherwise). A bound Native route's
+// engine pause already paused the output in OwnTone, and a stopped or paused
+// OwnTone answers a plain pause with 500 (»web: Error pausing playback«): a
+// HomePod that does not play is never sent one (Green check 29 Nov). The
+// engine's reported pause decides the outcome: the patched OwnTone may still
+// refuse a plain pause with 500 and keep reporting "play".
 func roomControlPause(primary *Room) error {
 	engineErr := librespotTransport(primary.Librespot, "pause")
-	if err := owntoneTransport(primary.OwnTone, "pause"); err != nil {
-		log.Printf("room-control: HomePod pause not acknowledged (engine decides): %v", err)
+	if owntonePlayerState(primary.OwnTone) == "play" {
+		if err := owntoneTransport(primary.OwnTone, "pause"); err != nil {
+			log.Printf("room-control: HomePod pause not acknowledged (engine decides): %v", err)
+		}
 	}
 	deadline := time.Now().Add(roomControlPausePoll)
 	for {

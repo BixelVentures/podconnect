@@ -654,8 +654,9 @@ class RoomQueue:
         active = False
         stage = "request"
 
-        def reject(reason):
-            _LOGGER.warning(
+        def reject(reason, level=logging.WARNING):
+            _LOGGER.log(
+                level,
                 "room_queue_prepare event=rejected reason=%s "
                 "physical_result_verified=false",
                 reason,
@@ -800,7 +801,13 @@ class RoomQueue:
                 if isinstance(err, CommandRejected) and str(err) in _REJECT_KINDS
                 else type(err).__name__
             )
-            return reject(f"{stage}:{detail}")
+            # Speakers refusing to prepare (its engine busy with another command, a
+            # stale read) has no effect and Speakers logs its own reason; the caller
+            # reads and prepares again or reports the choice as not played.
+            refused = stage == "speakers_prepare" and isinstance(err, SpeakersError)
+            return reject(
+                f"{stage}:{detail}", logging.INFO if refused else logging.WARNING
+            )
         finally:
             if active:
                 commands.busy = False

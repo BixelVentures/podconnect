@@ -237,10 +237,38 @@ func productionWatchdogActions(rt *roomRuntime) watchdogActions {
 // watchdogReselect seats the output's start level, then selects the room's
 // saved output on Spotify's OwnTone (never loud, never another output).
 func watchdogReselect(base, outputID string) bool {
-	if outputID == "" || !primeConfiguredStartVolume(base, outputID, false) {
+	if outputID == "" {
 		return false
 	}
-	return selectOnOwntoneAt(base, outputID)
+	level := startLevelForOutput(outputID)
+	if !primeConfiguredStartVolume(base, outputID, false) || !selectOnOwntoneAt(base, outputID) {
+		return false
+	}
+	holdLevelAfterSelect(base, outputID, level)
+	return true
+}
+
+// reselectSettle is how long after a selection the HomePod's own level is
+// watched: it reports it when its AirPlay session comes back (Green check
+// 29 Nov: 8 % became the family's earlier 19 % 1.3 s after a re-selection).
+var reselectSettle = 2 * time.Second
+
+// holdLevelAfterSelect keeps a freshly selected output at or under the level it
+// was primed to: a HomePod that comes back louder is set back once. A quieter
+// one is left alone, and nothing is ever raised.
+func holdLevelAfterSelect(base, outputID string, level int) {
+	deadline := time.Now().Add(reselectSettle)
+	for {
+		if volume, _, ok := knownStartOutput(base, outputID); ok && volume > level+volTol {
+			setOwntoneOutputVolume(base, outputID, level)
+			log.Printf("watchdog: re-selected HomePod came back at %d%%; set back to the room's %d%%", volume, level)
+			return
+		}
+		if !time.Now().Before(deadline) {
+			return
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
 }
 
 func observeRoomWatchdog(rt *roomRuntime) watchdogObservation {

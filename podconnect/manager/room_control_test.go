@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type controlFixture struct {
@@ -25,10 +26,15 @@ type controlFixture struct {
 	// "play", and the engine reports its pause only after a few status reads.
 	ownTonePauseRefused bool
 	enginePauseLag      int // /status reads that still report playing after a pause
+	// A bound Native route: the engine's own pause also pauses OwnTone's output (C custody), after
+	// which OwnTone refuses a plain pause as busy.
+	enginePausesHomePod bool
 	engineStopped       bool
 	// Each HomePod output's own volume, as OwnTone reports it: the room's start level source.
 	volumes       map[string]int
 	volumeRefused bool
+	// Green check 29 Nov: the HomePod comes back at its own earlier level when OwnTone selects it again.
+	selectRaises map[string]int
 }
 
 // newControlFixture: Spotify plays on Frida's HomePod (r7) through the one engine.
@@ -78,6 +84,11 @@ func newControlFixture(t *testing.T) *controlFixture {
 			}
 			f.writes = append(f.writes, strings.TrimSpace(r.Method+" "+target+" "+sent))
 			status = f.apply(r.Method, r.URL.Path)
+			if r.Method == http.MethodPut && r.URL.Path == "/api/outputs/set" {
+				for id, level := range f.selectRaises {
+					f.volumes[id] = level
+				}
+			}
 			if r.Method == http.MethodPut && r.URL.Path == "/api/player/volume" {
 				status = 204
 				if f.volumeRefused {
@@ -102,6 +113,9 @@ func (f *controlFixture) apply(method, path string) int {
 			return 500
 		}
 		f.enginePaused = action == "pause"
+		if f.enginePausesHomePod && action == "pause" {
+			f.ownTone, f.ownTonePauseRefused = "pause", true
+		}
 	case method == http.MethodPut && path == "/api/player/pause":
 		if f.ownTone == "stop" || f.ownTonePauseRefused {
 			return 500
@@ -173,6 +187,27 @@ func TestRoomControlPauseIsConfirmedWhenTheHomePodAlreadyStopped(t *testing.T) {
 	}
 	if !f.enginePaused {
 		t.Fatal("engine not paused")
+	}
+}
+
+// Green check 29 Nov (Speakers 0.26.105): OwnTone logged »web: Error pausing
+// playback« (/api/player/pause 500) on an ordinary pause. The HomePod was
+// already quiet: a bound Native route's engine pause pauses the output itself,
+// or OwnTone had stopped. A HomePod that does not play is never sent a pause.
+func TestRoomControlPauseNeverSendsAQuietHomePodAPause(t *testing.T) {
+	for _, quiet := range []string{"native", "stop", "pause"} {
+		f := newControlFixture(t)
+		if quiet == "native" {
+			f.enginePausesHomePod = true
+		} else {
+			f.ownTone = quiet
+		}
+		if code, reply := roomControl(t, `{"room_id":"r7","action":"pause"}`); code != 200 || !reply.OK {
+			t.Fatalf("%s: %d %+v", quiet, code, reply)
+		}
+		if got := f.sent(); strings.Join(got, "|") != "POST localhost:3678/player/pause" {
+			t.Fatalf("%s: sent %q, want only the engine's pause", quiet, got)
+		}
 	}
 }
 
@@ -350,5 +385,58 @@ func TestRoomControlQuietRoomStillRefusesTransport(t *testing.T) {
 	code, reply := roomControl(t, `{"room_id":"r0","action":"resume"}`)
 	if code != http.StatusConflict || reply.Error != "room_not_playing" || len(f.sent()) != 0 {
 		t.Fatalf("%d %+v %q", code, reply, f.sent())
+	}
+}
+
+// Green check 29 Nov 11:17: Køkkenalrum was set to 8 % while quiet and started
+// at 8 %; the watchdog then selected its HomePod again and 1.3 s later the room
+// played at 19 %, the family's earlier level, with no volume command from
+// anyone. A re-selection never leaves the room louder than its start level.
+func TestWatchdogReselectNeverLeavesTheRoomLouderThanItsLevel(t *testing.T) {
+	f := newControlFixture(t)
+	sessionFixture(t)
+	previousSettle := reselectSettle
+	reselectSettle = 300 * time.Millisecond
+	t.Cleanup(func() { reselectSettle = previousSettle })
+	f.volumes["101"] = 8
+	f.selectRaises = map[string]int{"101": 19}
+	if !watchdogReselect("http://localhost:3689", "101") {
+		t.Fatal("re-selection failed")
+	}
+	f.mu.Lock()
+	got := f.volumes["101"]
+	f.mu.Unlock()
+	if got != 8 {
+		t.Fatalf("HomePod at %d %% after the re-selection, want the room's 8 %% (sent %q)", got, f.sent())
+	}
+	// A HomePod that comes back at or under the level is left as it is.
+	f.selectRaises = map[string]int{"101": 6}
+	watchdogReselect("http://localhost:3689", "101")
+	f.mu.Lock()
+	got = f.volumes["101"]
+	f.mu.Unlock()
+	if got != 6 {
+		t.Fatalf("a quieter HomePod was raised to %d %%", got)
+	}
+}
+
+// The latest explicit wish wins (AGENTS.md): a volume set on a quiet room within
+// a listening session is that room's level for the next start, still never
+// above the 35 % start ceiling.
+func TestQuietVolumeWithinASessionIsTheNextStartLevel(t *testing.T) {
+	newControlFixture(t)
+	sessionFixture(t)
+	markRoomAudible("r0", 19) // the family listened at 19 % a few minutes ago
+	if code, reply := roomControl(t, `{"room_id":"r0","action":"volume","volume":8}`); code != 200 || !reply.OK {
+		t.Fatalf("%d %+v", code, reply)
+	}
+	if got := startLevelForRoom("r0"); got != 8 {
+		t.Fatalf("next start at %d %%, want the 8 %% just set", got)
+	}
+	if code, reply := roomControl(t, `{"room_id":"r0","action":"volume","volume":60}`); code != 200 || !reply.OK {
+		t.Fatalf("%d %+v", code, reply)
+	}
+	if got := startLevelForRoom("r0"); got != 35 {
+		t.Fatalf("next start at %d %% after 60 %% while quiet, want the 35 %% ceiling", got)
 	}
 }
