@@ -1,3 +1,10 @@
+## Speakers 0.26.104 — Spotify i Køkkenalrum kan ikke længere sidde fast uden lyd
+
+- En overførsel fra Spotify-appen spiller nu altid det overførte nummer. Før blev den afvist ("could not find track"), når nummeret ikke fandtes i den medsendte sammenhæng, eller sammenhængen ikke kunne slås op (fx den `spotify:webapi:`-kø, som et tryk i PodViews kø efterlod). Nu spilles nummeret med overførslens egen kø, og den ubrugelige sammenhæng droppes. Shuffle slås fra for netop den afspilning i stedet for at afvise.
+- Når et album, en playliste eller en kø slutter, og Spotify afviser at lave en radiostation ud fra sammenhængen (400 for `spotify:webapi:`), laves stationen nu ud fra det sidst spillede nummer. Før stoppede musikken, kilden løb tør, og højttaleren blev hængende som optaget.
+- Ny vagt i Speakers: mens Spotify spiller i et rum, tjekkes hvert 2. sekund, at rummets HomePod er valgt, at lyden faktisk løber, og at højttaleren ikke bliver ved med at svare "optaget" (409). Er HomePod'en fravalgt i over 2 s (fx efter at radioen gav højttaleren tilbage til Spotify), vælges den igen ved startlydstyrke. Efter 10 s vælges og bindes rummet igen, og efter 30 s genstartes rummets motorer (go-librespot og OwnTone), højst én gang hvert 5. minut. Hver handling står på én linje i loggen (`watchdog[r0]: …`). Vagten starter aldrig lyd, når intet spillede.
+- Et tryk på et nummer i køen venter nu kort på en samtidig kø-læsning i stedet for straks at svare "optaget", og en ny start fjerner altid en ubrugt køforberedelse, så seneste tryk vinder.
+
 ## Control 0.10.50 — familiens højttalerregler gælder, uanset hvem der styrer
 
 - Rummenes musiktilladelser, lydstyrkeloft og "en anden Spotify-konto spiller her"-værnet håndhæves nu af PodConnect selv. Før gjaldt de kun, når PodVoice sendte kaldet; PodView-panelet i Home Assistant, automationer, andre dashboards og stemmens almindelige Home Assistant-kald (fx "skru op") gik udenom.
