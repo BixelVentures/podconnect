@@ -177,8 +177,13 @@ func (f *controlFixture) apply(method, path string) int {
 	case method == http.MethodPut && path == "/api/player/play":
 		f.ownTone = "play"
 	case method == http.MethodPut && path == "/api/player/stop":
-		if f.transportOwned || f.ownToneStopRefused {
+		// Under a Native owner the plain stop is a silent no-op (204,
+		// plain-stop-idempotent-owntone.patch); a real failure stays 500.
+		if f.ownToneStopRefused {
 			return 500
+		}
+		if f.transportOwned {
+			return http.StatusNoContent
 		}
 		f.ownTone = "stop"
 	}

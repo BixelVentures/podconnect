@@ -1,3 +1,12 @@
+## Speakers 0.26.112 — en stop skriver ikke længere fejl i loggen
+
+- En pause fra PodView, mens Spotify-motoren ejer HomePod'ens afspilning, giver ikke længere »web: Error stopping playback« i loggen (Green 30/11: fire gange pr. tjek). Pausens ekstra stop af OwnTone (0.26.111) og radioens stop af Spotifys OwnTone (0.26.110) blev afvist med en fejl (500), selv om rummet allerede var sat på pause af motoren. Nu er OwnTones stop idempotent ligesom pausen (0.26.108): er afspilningen ejet af motoren, svarer OwnTone »udført« (204) uden en linje i loggen, og en allerede stoppet afspilning er stadig et gyldigt svar. En reel fejl i OwnTones stop logges og meldes stadig (500).
+- Radioens skifte skriver kun »Spotify's OwnTone stopped«, når OwnTone faktisk står stoppet bagefter.
+
+## Control 0.10.55 — rummet siger, hvilken kommando dets tilstand er læst efter
+
+- Hvert rum har nu `podconnect_revision`: en tæller, der vokser for hver læsning af rummet, der er begyndt, efter Speakers har svaret på en kommando til rummet (pause, play, næste, forrige, spol, lydstyrke, start). En læsning, der allerede var undervejs, beholder den gamle tæller, også når den lander efter kommandoen. PodView bruger den til at holde pauseknappen på Afspil, indtil højttaleren melder en tilstand fra efter trykket, uden at sammenligne væggens ur med Home Assistants. En afvist kommando tæller ikke.
+
 ## Speakers 0.26.111 — play efter en lang pause giver lyd igen
 
 - Play efter en pause giver nu lyd, uanset hvor længe pausen varede, eller en ærlig fejl. Før blev en sang, der havde været sat på pause i 54 minutter, »genoptaget« uden lyd: motoren fortsatte sin gamle strøm, OwnTone blev startet på et tomt rør og gik straks i stå igen, og rummet viste spiller, mens der var stille (Green 29/11 18:27, »Ain't No Mountain High Enough«).
