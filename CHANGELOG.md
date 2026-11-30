@@ -1,3 +1,7 @@
+## Control 0.10.58 — udgiver 0.10.57's start-regel
+
+- Ingen ændring i adfærd ud over Control 0.10.57 (en start bekræfter altid rummets udgang først). Udgivelsen af 0.10.57 blev stoppet af en test, der læste kontrollernes tilstand, før læsningen efter kommandoen var færdig på en langsom CI-maskine; testen venter nu på den læsning.
+
 ## Speakers 0.26.115 — musik spiller kun i det rum, den er sendt til
 
 - Et play, en genoptagelse eller en start, der er sendt til et rum, giver nu kun lyd i det rums HomePod. Før motoren spiller, er rummet motorens rum, rummets HomePod er den eneste valgte udgang (alle andre fravalgt, en ny udgang først sat til rummets startniveau), og valget er læst tilbage. Lykkes det ikke, spilles der intet, og kommandoen fejler (rum-kontrol svarer `409 room_output_unavailable`). Før kunne Afspil på Køkkenalrum genoptage motoren på den HomePod, den sidst havde: Green 30/11 15:08 spillede »Last Christmas« i 33 s på Fridas HomePod, indtil watchdog'en nulstillede motoren.
