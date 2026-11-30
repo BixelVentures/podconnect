@@ -1,3 +1,8 @@
+## Speakers 0.26.116 — Køkkenalrum spiller igen
+
+- En start i et rum giver igen lyd. 0.26.115 valgte rummets HomePod med et almindeligt udgangsvalg i OwnTone, før Spotify spillede. Når motoren har en Native-rute (som på Green), flytter motoren selv ruten ved starten, og det ekstra valg kom uden om den: starten i Køkkenalrum blev stum (Green 30/11 16:10: »alias_conflict«, »START state rejected: move_source«, og flytningens tilstand blev afvist hvert sekund). Nu vælger Speakers kun rummet (alias), og motoren flytter ruten. En frigivet HomePod sættes som før til rummets startniveau og vælges, før motoren spiller.
+- Sikkerheden fra 0.26.115 bevares: Afspil i et rum genoptager aldrig musik, der står på pause på et andet rums Native-rute (fx Fridas), og sender da intet; kommandoen fejler pænt. Uden Native-rute vælges rummets HomePod som eneste udgang først, som i 0.26.115.
+
 ## Control 0.10.58 — »Mest spillet« får et antal, og 0.10.57's start-regel udgives
 
 - `recent_contexts` giver hver playliste, album, kunstner og podcast et `play_count`: hvor mange af kontoens seneste 50 afspillede numre der hører til den. Tallet tælles i den læsning af historikken, der allerede sker, uden flere kald til Spotify. PodViews »Mest spillet« læser det.

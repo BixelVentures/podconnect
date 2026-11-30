@@ -11,9 +11,11 @@ package main
 //
 // So every path that makes the engine play for a room goes through playInRoom:
 //
-//  1. the engine's alias is the addressed room (paused content of another room
-//     moves here with it: one engine, never resumed in place elsewhere);
-//  2. the room's saved HomePod is the ONLY selected output on Spotify's OwnTone
+//  1. the engine's alias is the addressed room. Without a Native route binding,
+//     paused content of another room moves here with it; with one, a session
+//     that belongs to another room's route is refused (never resumed there);
+//  2. (an engine without a Native route binding) the room's saved HomePod is
+//     the ONLY selected output on Spotify's OwnTone
 //     (others deselected), seated at the room's start level before selection,
 //     and confirmed by reading the outputs back;
 //  3. only then play.
@@ -55,6 +57,28 @@ func playInRoom(primary, room *Room, play func() error) error {
 func prepareRoomOutput(primary, room *Room) error {
 	if primary == nil || room == nil || room.HomepodID == "" {
 		return errRoomOutput
+	}
+	gl := librespotStatus(primary.Librespot)
+	if gl.AliasBinding != nil && gl.AliasBinding.valid() {
+		// A bound Native engine owns its AirPlay route: on its start it moves the
+		// route itself (room_move, OwnTone's move protocol). A plain output write
+		// here bypasses that binding: Green 30 Nov 16:10 the kitchen start then
+		// stayed silent (»alias_conflict«, »START state rejected: move_source«).
+		// So only the alias is chosen here, and only while the engine holds no
+		// session elsewhere: paused or playing content that belongs to another
+		// room's route is never resumed or moved by a play addressed to this room.
+		if spotifyRouteRoomID(gl, loadRooms()) != room.ID && gl.Active && !gl.Stopped {
+			return errRoomOutput
+		}
+		if err := alignEngineAlias(primary, room); err != nil {
+			return err
+		}
+		if fileExists(releasedPath(primary)) {
+			// A released route is no longer the engine's: it is claimed again at the
+			// room's start level, exactly as the released-resume barrier did.
+			return selectRoomOutputAlone(primary.OwnTone, room.HomepodID, true)
+		}
+		return nil
 	}
 	if err := alignEngineAlias(primary, room); err != nil {
 		return err
