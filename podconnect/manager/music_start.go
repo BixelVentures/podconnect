@@ -258,53 +258,6 @@ func startClaimFor(primary *Room, rt *roomRuntime, rooms []*Room, roomID, target
 	return startClaim{Proof: proof, Intent: intent, Room: selected, RT: rt, Released: released, Paused: status.Paused}, true
 }
 
-// A local resume has no Spotify URI and preserves manual volume in an ordinary
-// paused session. A released AirPlay route is a fresh output claim: prime that
-// exact saved output before selecting it and before asking the engine to resume.
-func preflightReleasedResume(primary *Room) bool {
-	if primary == nil || primary.Idx != 0 || !fileExists(releasedPath(primary)) {
-		return false
-	}
-	id := configuredEngineID(primary)
-	if id == "" || mgr == nil {
-		return false
-	}
-	rt := mgr.runtime(primary.ID)
-	if rt == nil {
-		return false
-	}
-	status, _ := rt.live.transportSnapshot()
-	if !status.Active || !status.Paused || status.AliasBinding == nil {
-		return false
-	}
-	roomID := status.AliasBinding.RoomID
-	claim, ok := currentStartClaimAllowReleased(roomID, id, true)
-	if !ok || claim.RT != rt || !fileExists(releasedPath(primary)) ||
-		!primeConfiguredStartVolume(primary.OwnTone, claim.Proof.HomepodID, false) {
-		return false
-	}
-	if !claim.Proof.OutputSelected && !selectOnOwntoneAt(primary.OwnTone, claim.Proof.HomepodID) {
-		return false
-	}
-	if !checkedStartVolume(primary.OwnTone, claim.Proof.HomepodID) {
-		return false
-	}
-	check, valid := currentStartClaimAllowReleased(roomID, id, true)
-	if !valid || check.Intent != claim.Intent ||
-		!sameAliasBinding(check.Proof.AliasBinding, claim.Proof.AliasBinding) ||
-		check.Proof.PolicyRevision != claim.Proof.PolicyRevision ||
-		!check.Proof.OutputSelected || check.Proof.OutputVolume > startLevelForOutput(claim.Proof.HomepodID) {
-		return false
-	}
-	// Keep the release marker until the bridge observes playing and finishes its
-	// own protected reclaim. A rejected or unknown local resume must force the
-	// next explicit call through this same preflight, never bypass it.
-	final, valid := currentStartClaimAllowReleased(roomID, id, true)
-	return valid && final.Intent == claim.Intent && final.Proof.OutputSelected &&
-		final.Proof.PolicyRevision == claim.Proof.PolicyRevision &&
-		startLevelAccepted(final.Proof.OutputVolume, startLevelForOutput(claim.Proof.HomepodID))
-}
-
 type startPrimeOutcome uint8
 
 const (

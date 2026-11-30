@@ -4,7 +4,8 @@ package main
 // go-librespot and Spotify OwnTone. A fresh pair is idle, so without this the
 // family's music simply vanished (Green 29 Nov 16:09:32). The reset now
 // continues the same playback on the fresh engine through its own local API:
-// select the room's alias, play the same context at the same track, seek to
+// in the same room through playInRoom (the room's alias and its HomePod as the
+// only output, confirmed), play the same context at the same track, seek to
 // the same position, and verify that the engine plays that track again. Only
 // when that is impossible is the room stopped, and /api/state says so
 // (recovery.state "stopped"), so the panel can show an honest state.
@@ -103,16 +104,15 @@ func enginePost(base, path string, body any) bool {
 
 // resumePlaybackAfterReset continues snap on the fresh engine at base and
 // returns recoveryResumed, or recoveryStopped after stopping the engine.
-func resumePlaybackAfterReset(base string, snap playbackSnapshot) string {
+func resumePlaybackAfterReset(primary *Room, snap playbackSnapshot) string {
+	base := primary.Librespot
 	if !resumeTrackURI.MatchString(snap.TrackURI) {
 		return recoveryStopped
 	}
 	// The fresh engine logs in with its stored credentials.
-	var st engineStatus
 	ready := false
 	for deadline := time.Now().Add(resumeEngineReadyWait); ; {
-		var ok bool
-		if st, ok = readEngineStatus(base); ok && st.Username != "" {
+		if st, ok := readEngineStatus(base); ok && st.Username != "" {
 			ready = true
 			break
 		}
@@ -124,20 +124,20 @@ func resumePlaybackAfterReset(base string, snap playbackSnapshot) string {
 	if !ready {
 		return recoveryStopped // Nothing was started on an engine that never came up.
 	}
-	// Route the fresh engine to the same room before any audio.
-	if snap.RoomID != "" && st.AliasBinding.valid() && st.AliasBinding.RoomID != snap.RoomID {
-		_ = selectIdleStartAlias(base, snap.RoomID, st.AliasBinding)
-	}
+	// The fresh engine plays only in the same room, on its HomePod alone.
 	played := false
-	if snap.ContextURI != "" {
-		played = enginePost(base, "/player/play", map[string]any{"uri": snap.ContextURI, "skip_to_uri": snap.TrackURI, "paused": false})
-	}
-	if !played {
-		played = enginePost(base, "/player/play", map[string]any{"uri": snap.TrackURI, "paused": false})
-	}
-	if played && snap.PositionMS >= 1000 {
-		_ = enginePost(base, "/player/seek", map[string]any{"position": snap.PositionMS})
-	}
+	_ = playInRoom(primary, roomByID(snap.RoomID), func() error {
+		if snap.ContextURI != "" {
+			played = enginePost(base, "/player/play", map[string]any{"uri": snap.ContextURI, "skip_to_uri": snap.TrackURI, "paused": false})
+		}
+		if !played {
+			played = enginePost(base, "/player/play", map[string]any{"uri": snap.TrackURI, "paused": false})
+		}
+		if played && snap.PositionMS >= 1000 {
+			_ = enginePost(base, "/player/seek", map[string]any{"position": snap.PositionMS})
+		}
+		return nil
+	})
 	if played {
 		for deadline := time.Now().Add(resumePlayingWait); ; {
 			if now, ok := readEngineStatus(base); ok && now.Track != nil && now.Track.URI == snap.TrackURI && !now.Paused && !now.Stopped {

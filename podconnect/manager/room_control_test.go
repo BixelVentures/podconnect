@@ -57,6 +57,14 @@ type controlFixture struct {
 	volumeRefused bool
 	// Green check 29 Nov: the HomePod comes back at its own earlier level when OwnTone selects it again.
 	selectRaises map[string]int
+	// Spotify's OwnTone output selection (exactly what /api/outputs/set was last given), and a
+	// selection OwnTone refuses with 500 (Green 30 Nov 15:08:16).
+	selected      map[string]bool
+	selectRefused bool
+	alias         int    // the engine's selected alias id (1 r0, 2 r6, 3 r7)
+	bindingRoom   string // non-empty: the engine reports an alias binding for this room
+	aliasRefused  bool
+	registry      string // the alias registry the engine reports
 }
 
 // newControlFixture: Spotify plays on Frida's HomePod (r7) through the one engine.
@@ -73,7 +81,11 @@ func newControlFixture(t *testing.T) *controlFixture {
 	if err := os.WriteFile(filepath.Join(dataDir, "rooms.json"), []byte(rooms), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	f := &controlFixture{ownTone: "play", engineRefuse: map[string]bool{}, volumes: map[string]int{"101": 50, "106": 50, "107": 40}}
+	f := &controlFixture{ownTone: "play", engineRefuse: map[string]bool{}, volumes: map[string]int{"101": 50, "106": 50, "107": 40},
+		selected: map[string]bool{"107": true}, alias: 3, registry: "reg"}
+	oldHold := roomSelectHold
+	roomSelectHold = func(string, string, int) {}
+	t.Cleanup(func() { roomSelectHold = oldHold })
 	http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		body, status := `{}`, 200
 		f.mu.Lock()
@@ -89,15 +101,19 @@ func newControlFixture(t *testing.T) *controlFixture {
 			if f.track != "" {
 				track = fmt.Sprintf(`"track":{"uri":%q,"position":%d},`, f.track, f.positionMS)
 			}
+			binding := ""
+			if f.bindingRoom != "" {
+				binding = fmt.Sprintf(`"alias_binding":{"incarnation":"inc","registry":%q,"room_id":%q,"ready":true},`, f.registry, f.bindingRoom)
+			}
 			body = fmt.Sprintf(`{"username":"u","volume":40,"volume_steps":100,"paused":%t,"stopped":%t,`+
-				`%s"selected_alias_id":3}`, reported, f.engineStopped, track)
+				`%s%s"selected_alias_id":%d}`, reported, f.engineStopped, track, binding, f.alias)
 		case r.Method == http.MethodGet && r.URL.Path == "/api/player":
 			body = `{"state":"` + f.ownTone + `"}`
 		case r.Method == http.MethodGet && r.URL.Path == "/api/outputs":
-			body = fmt.Sprintf(`{"outputs":[{"id":"101","name":"Køkken HomePod","type":"AirPlay 2","selected":false,"volume":%d},`+
-				`{"id":"106","name":"Svends HomePod","type":"AirPlay 2","selected":false,"volume":%d},`+
-				`{"id":"107","name":"Fridas HomePod","type":"AirPlay 2","selected":true,"volume":%d}]}`,
-				f.volumes["101"], f.volumes["106"], f.volumes["107"])
+			body = fmt.Sprintf(`{"outputs":[{"id":"101","name":"Køkken HomePod","type":"AirPlay 2","selected":%t,"volume":%d},`+
+				`{"id":"106","name":"Svends HomePod","type":"AirPlay 2","selected":%t,"volume":%d},`+
+				`{"id":"107","name":"Fridas HomePod","type":"AirPlay 2","selected":%t,"volume":%d}]}`,
+				f.selected["101"], f.volumes["101"], f.selected["106"], f.volumes["106"], f.selected["107"], f.volumes["107"])
 		case r.Method != http.MethodGet:
 			sent := ""
 			if r.Body != nil {
@@ -140,8 +156,31 @@ func newControlFixture(t *testing.T) *controlFixture {
 				}
 			}()
 			if r.Method == http.MethodPut && r.URL.Path == "/api/outputs/set" {
-				for id, level := range f.selectRaises {
-					f.volumes[id] = level
+				var set struct {
+					Outputs []string `json:"outputs"`
+				}
+				if f.selectRefused || json.Unmarshal([]byte(sent), &set) != nil {
+					status = 500
+				} else {
+					f.selected = map[string]bool{}
+					for _, id := range set.Outputs {
+						f.selected[id] = true
+					}
+					for id, level := range f.selectRaises {
+						f.volumes[id] = level
+					}
+				}
+			}
+			if r.Method == http.MethodPost && r.URL.Path == "/player/aliases" {
+				var pick aliasSelectionRequest
+				_ = json.Unmarshal([]byte(sent), &pick)
+				ids := map[string]int{"r0": 1, "r6": 2, "r7": 3}
+				if f.aliasRefused || f.bindingRoom == "" || ids[pick.RoomID] == 0 {
+					status = 409
+				} else {
+					f.alias, f.bindingRoom = ids[pick.RoomID], pick.RoomID
+					body = fmt.Sprintf(`{"accepted_local":true,"binding":{"incarnation":"inc","registry":%q,"room_id":%q,"ready":true},"id":%d}`,
+						f.registry, pick.RoomID, f.alias)
 				}
 			}
 			if r.Method == http.MethodPut && r.URL.Path == "/api/player/volume" {

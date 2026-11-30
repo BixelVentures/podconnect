@@ -511,8 +511,9 @@ func TestEngineResetResumesTheSamePlayback(t *testing.T) {
 	engine := &fakeFreshEngine{loginAfter: 3, bindingRoom: "r6"}
 	server := httptest.NewServer(engine.handler(t))
 	t.Cleanup(server.Close)
+	primary, outputs := resetRooms(t, server.URL)
 	snap := playbackSnapshot{RoomID: "r0", ContextURI: xmasPlaylist, TrackURI: lastChristmas, PositionMS: 31_000}
-	if outcome := resumePlaybackAfterReset(server.URL, snap); outcome != recoveryResumed {
+	if outcome := resumePlaybackAfterReset(primary, snap); outcome != recoveryResumed {
 		t.Fatalf("outcome %q", outcome)
 	}
 	engine.mu.Lock()
@@ -520,6 +521,13 @@ func TestEngineResetResumesTheSamePlayback(t *testing.T) {
 	if len(engine.aliases) != 1 || engine.aliases[0] != "r0" {
 		t.Fatalf("room not re-selected before playing: %v", engine.aliases)
 	}
+	// The fresh engine plays only on the room's HomePod: Svend's (selected
+	// before the reset) is deselected before any audio.
+	outputs.mu.Lock()
+	if !outputs.selected["101"] || outputs.selected["106"] || strings.Join(outputs.effects, "|") != "level 101|select 101" {
+		t.Errorf("outputs %v effects %v, want the kitchen's HomePod alone at its level", outputs.selected, outputs.effects)
+	}
+	outputs.mu.Unlock()
 	if len(engine.plays) != 1 || engine.plays[0]["uri"] != xmasPlaylist || engine.plays[0]["skip_to_uri"] != lastChristmas || engine.plays[0]["paused"] != false {
 		t.Fatalf("not the same context and track: %v", engine.plays)
 	}
@@ -538,8 +546,9 @@ func TestEngineResetFallsBackToTheTrackThenStopsHonestly(t *testing.T) {
 	engine := &fakeFreshEngine{bindingRoom: "r0", failPlay: map[string]bool{xmasPlaylist: true}}
 	server := httptest.NewServer(engine.handler(t))
 	t.Cleanup(server.Close)
+	primary, _ := resetRooms(t, server.URL)
 	snap := playbackSnapshot{RoomID: "r0", ContextURI: xmasPlaylist, TrackURI: lastChristmas, PositionMS: 500}
-	if outcome := resumePlaybackAfterReset(server.URL, snap); outcome != recoveryResumed {
+	if outcome := resumePlaybackAfterReset(primary, snap); outcome != recoveryResumed {
 		t.Fatalf("track fallback outcome %q", outcome)
 	}
 	engine.mu.Lock()
@@ -552,7 +561,9 @@ func TestEngineResetFallsBackToTheTrackThenStopsHonestly(t *testing.T) {
 	dead := &fakeFreshEngine{bindingRoom: "r0", failPlay: map[string]bool{xmasPlaylist: true, lastChristmas: true}}
 	deadServer := httptest.NewServer(dead.handler(t))
 	t.Cleanup(deadServer.Close)
-	if outcome := resumePlaybackAfterReset(deadServer.URL, snap); outcome != recoveryStopped {
+	deadPrimary := *primary
+	deadPrimary.Librespot = deadServer.URL
+	if outcome := resumePlaybackAfterReset(&deadPrimary, snap); outcome != recoveryStopped {
 		t.Fatalf("impossible resume outcome %q", outcome)
 	}
 	dead.mu.Lock()
@@ -590,13 +601,12 @@ func TestPlaybackSnapshotUsesEngineStateAndEventContext(t *testing.T) {
 // outcome reaches /api/state as recovery "resumed".
 func TestWatchdogResetWiringResumesMusic(t *testing.T) {
 	fastResume(t)
-	oldDir, oldStore, oldHook := dataDir, store, replaceEnginesHook
-	dataDir = t.TempDir()
-	store = newRoomStore()
-	t.Cleanup(func() { dataDir, store, replaceEnginesHook = oldDir, oldStore, oldHook })
+	oldHook := replaceEnginesHook
+	t.Cleanup(func() { replaceEnginesHook = oldHook })
 	engine := &fakeFreshEngine{bindingRoom: "r0", playingURI: lastChristmas, positionMS: 31_000}
 	server := httptest.NewServer(engine.handler(t))
 	t.Cleanup(server.Close)
+	primary, _ := resetRooms(t, server.URL)
 	replaced := make(chan bool, 1)
 	replaceEnginesHook = func(_ *roomRuntime, pair bool) bool {
 		engine.mu.Lock()
@@ -608,7 +618,8 @@ func TestWatchdogResetWiringResumesMusic(t *testing.T) {
 	roomRecoveries.Lock()
 	roomRecoveries.byRoom = nil
 	roomRecoveries.Unlock()
-	rt := &roomRuntime{room: &Room{ID: "r0", Idx: 0, Librespot: server.URL}}
+	rt := &roomRuntime{room: primary}
+	rt.live.set(glStatus{Active: true, SelAlias: 1, AliasBinding: &aliasBinding{Incarnation: "inc", Registry: "reg", RoomID: "r0", Ready: true}})
 	rt.live.applyEvent("playing", map[string]any{"context_uri": xmasPlaylist, "uri": lastChristmas})
 	productionWatchdogActions(rt).reset()
 	if pair := <-replaced; !pair {

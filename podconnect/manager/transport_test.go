@@ -7,34 +7,38 @@ import (
 	"testing"
 )
 
+// /api/play resumes the one engine in the addressed room, once: a failed
+// command is never retried (its effect may already have reached the player).
 func TestTransportRoomsReportsFailureWithoutRetry(t *testing.T) {
-	for _, status := range []int{http.StatusOK, http.StatusNoContent, http.StatusNotFound, http.StatusServiceUnavailable} {
-		t.Run(http.StatusText(status), func(t *testing.T) {
-			calls := 0
-			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				calls++
-				if r.Method != http.MethodPost || r.URL.Path != "/player/resume" {
-					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
-				}
-				w.WriteHeader(status)
-			}))
-			defer backend.Close()
-			response := httptest.NewRecorder()
-			transportRooms(response, []*Room{{ID: "kitchen", Librespot: backend.URL}}, "resume")
-			want := http.StatusOK
-			if status != http.StatusOK {
-				want = http.StatusBadGateway
-			}
-			if response.Code != want {
-				t.Fatalf("HTTP %d want %d: %s", response.Code, want, response.Body.String())
-			}
-			if calls != 1 {
-				t.Fatalf("request executed %d times", calls)
-			}
-			if status != http.StatusOK && !strings.Contains(response.Body.String(), `"ok":false`) {
-				t.Fatal(response.Body.String())
-			}
-		})
+	for _, refuse := range []bool{false, true} {
+		f := newControlFixture(t)
+		f.enginePaused, f.bindingRoom, f.ownTone = true, "r7", "stop"
+		f.engineRefuse["resume"] = refuse
+		response := httptest.NewRecorder()
+		transportRooms(response, []*Room{roomByID("r7")}, "resume")
+		want := http.StatusOK
+		if refuse {
+			want = http.StatusBadGateway
+		}
+		if response.Code != want {
+			t.Fatalf("refuse=%t: HTTP %d want %d: %s", refuse, response.Code, want, response.Body.String())
+		}
+		if got := f.sent(); countWrites(got, "/player/resume") != 1 {
+			t.Fatalf("refuse=%t: resume executed %d times: %q", refuse, countWrites(got, "/player/resume"), got)
+		}
+		if refuse && !strings.Contains(response.Body.String(), `"ok":false`) {
+			t.Fatal(response.Body.String())
+		}
+	}
+}
+
+// /api/play without a room resumes in the engine's own room, never in every room.
+func TestPlayWithoutARoomResumesOnlyInTheEnginesRoom(t *testing.T) {
+	f := newControlFixture(t)
+	f.bindingRoom = "r7"
+	rooms := resumeTargetRooms(httptest.NewRequest(http.MethodPost, "/api/play", nil))
+	if len(rooms) != 1 || rooms[0].ID != "r7" {
+		t.Fatalf("resume targets %v", rooms)
 	}
 }
 
@@ -65,13 +69,14 @@ func TestStopSilencesAirPlayWhenSpotifyUnavailable(t *testing.T) {
 	}
 }
 
+// A resume whose room output cannot be selected sends nothing to the engine.
 func TestTransportRoomsConnectionFailure(t *testing.T) {
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
-	backend.Close()
+	f := newControlFixture(t)
+	f.enginePaused, f.bindingRoom, f.ownTone, f.selectRefused = true, "r7", "stop", true
 	response := httptest.NewRecorder()
-	transportRooms(response, []*Room{{ID: "kitchen", Librespot: backend.URL}}, "resume")
-	if response.Code != http.StatusBadGateway {
-		t.Fatalf("HTTP %d", response.Code)
+	transportRooms(response, []*Room{roomByID("r0")}, "resume")
+	if response.Code != http.StatusBadGateway || countWrites(f.sent(), "/player/resume") != 0 {
+		t.Fatalf("HTTP %d sent %q", response.Code, f.sent())
 	}
 }
 

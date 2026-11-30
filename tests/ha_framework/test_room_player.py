@@ -45,6 +45,7 @@ class RoomPlayerFrameworkTests(unittest.IsolatedAsyncioTestCase):
             },
         }
         self.control_status = 200
+        self.switch_status = 200
         await fixture.TargetFrameworkTests.asyncSetUp(self)
         self.calls.clear()
 
@@ -64,6 +65,10 @@ class RoomPlayerFrameworkTests(unittest.IsolatedAsyncioTestCase):
                     {"ok": False, "error": "room_not_playing"}, status=self.control_status
                 )
             return web.json_response({"ok": True, "source": "spotify"})
+        if request.path == "/api/room-switch" and request.method == "POST" and self.switch_status != 200:
+            # Speakers could not make the room's HomePod the only output: nothing may play.
+            self.calls.append((request.method, request.path, await request.json(), False))
+            return web.Response(status=self.switch_status)
         if request.method == "PUT" and request.path == "/spotify/me/player/play":
             body = await request.json()
             self.calls.append(
@@ -332,7 +337,9 @@ class RoomPlayerFrameworkTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
-    async def test_play_media_in_the_selected_room_does_not_move(self):
+    async def test_play_media_in_the_selected_room_still_confirms_its_output_first(self):
+        # Green 30 Nov 15:08: the engine's room was not proof of its output. Speakers' room-switch
+        # answers only once this room's HomePod is the only output; Spotify plays after that.
         await self.call(
             "play_media",
             "room-alpha",
@@ -340,7 +347,22 @@ class RoomPlayerFrameworkTests(unittest.IsolatedAsyncioTestCase):
             media_content_id="spotify:playlist:" + "B" * 22,
         )
         writes = [(method, path) for method, path, _, _ in self._writes()]
-        self.assertEqual(writes, [("PUT", "/spotify/me/player/play")])
+        self.assertEqual(
+            writes,
+            [("POST", "/api/room-switch"), ("PUT", "/spotify/me/player/play")],
+        )
+
+    async def test_play_media_never_plays_when_the_rooms_output_is_refused(self):
+        self.switch_status = 409
+        with self.assertRaises(HomeAssistantError):
+            await self.call(
+                "play_media",
+                "room-beta",
+                media_content_type="music",
+                media_content_id="spotify:track:" + "A" * 22,
+            )
+        writes = [(method, path) for method, path, _, _ in self._writes()]
+        self.assertEqual(writes, [("POST", "/api/room-switch")])
 
 
 if __name__ == "__main__":

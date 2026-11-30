@@ -1,3 +1,13 @@
+## Speakers 0.26.115 — musik spiller kun i det rum, den er sendt til
+
+- Et play, en genoptagelse eller en start, der er sendt til et rum, giver nu kun lyd i det rums HomePod. Før motoren spiller, er rummet motorens rum, rummets HomePod er den eneste valgte udgang (alle andre fravalgt, en ny udgang først sat til rummets startniveau), og valget er læst tilbage. Lykkes det ikke, spilles der intet, og kommandoen fejler (rum-kontrol svarer `409 room_output_unavailable`). Før kunne Afspil på Køkkenalrum genoptage motoren på den HomePod, den sidst havde: Green 30/11 15:08 spillede »Last Christmas« i 33 s på Fridas HomePod, indtil watchdog'en nulstillede motoren.
+- Musik, der står på pause i et andet rum, flyttes med til det rum, der trykkes Afspil i (én motor), i stedet for at blive afvist. Musik, der spiller i et andet rum, tages ikke.
+- Ét sted gør det for alle veje til lyd: rum-kontrollens resume, `/api/room-switch` (første halvdel af en start fra Control), `/api/play` (uden rum: kun motorens eget rum, aldrig alle rum) og watchdog'ens genoptagelse efter en nulstilling. Den særskilte forberedelse af en frigivet HomePod er erstattet af den samme vej.
+
+## Control 0.10.57 — en start bekræfter altid rummets udgang først
+
+- `play_media` på et rum beder altid Speakers om at gøre rummets HomePod til den eneste udgang, før Spotify spiller, også når motoren allerede er rummets. Afviser Speakers, spilles der intet, og starten fejler.
+
 ## Speakers 0.26.114 — en pause under genindlæsningen bliver ved
 
 - Rummets kommandoer (play, pause, næste, forrige, spol, lydstyrke) udføres én ad gangen og i rækkefølge. Et play efter en lang pause, der stadig henter sangen igen, stopper ved sit næste trin, når en nyere kommando kommer. En pause trykket imens bliver derfor ikke længere overhalet af genindlæsningen, så musikken ikke starter igen efter pausen (funktionsgennemgangen 30/11 §3.3). Det gælder også watchdog'ens egen genindlæsning.

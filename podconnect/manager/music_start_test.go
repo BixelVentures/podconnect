@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -356,18 +357,21 @@ func TestIdleDifferentRoomPrimesBeforeAliasSwitchAndProviderLease(t *testing.T) 
 	}
 }
 
+// A released HomePod was given away: a local resume (/api/play) goes through
+// playInRoom, which seats the room's start level before the selection and
+// before the engine, confirms the output, and keeps the release marker for the
+// bridge's own reclaim. An output that does not read back at that level (it
+// drifted, here to 0) or an engine failure never ends in an unguarded resume.
 func TestReleasedLocalResumePrimesExactOutputBeforeEngineCommand(t *testing.T) {
 	selected, volume := false, 90
-	var room *Room
-	outputReads, driftAtFinal := 0, false
+	driftAfterSelect := false
 	engineStatus := http.StatusOK
 	var effects []string
 	output := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/outputs":
-			outputReads++
 			reported := volume
-			if driftAtFinal && outputReads >= 5 {
+			if driftAfterSelect && selected {
 				reported = 0
 			}
 			fmt.Fprintf(w, `{"outputs":[{"id":"native-output-42","type":"AirPlay 2","selected":%t,"volume":%d}]}`, selected, reported)
@@ -386,12 +390,15 @@ func TestReleasedLocalResumePrimesExactOutputBeforeEngineCommand(t *testing.T) {
 			t.Errorf("unexpected output request: %s", r.URL.Path)
 		}
 	})
-	fixtureRoom, rt, _, _, outputServer := startFixture(t, output)
-	room = fixtureRoom
-	status, _ := rt.live.transportSnapshot()
-	status.Active, status.Paused = true, true
-	rt.live.set(status)
+	room, _, _, _, outputServer := startFixture(t, output)
+	oldHold := roomSelectHold
+	roomSelectHold = func(string, string, int) {}
+	t.Cleanup(func() { roomSelectHold = oldHold })
 	engine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/status" {
+			fmt.Fprintf(w, `{"username":"u","paused":true,"selected_alias_id":1,"alias_binding":{"incarnation":"player-a","registry":"reg","room_id":%q,"ready":true}}`, room.ID)
+			return
+		}
 		if r.URL.Path != "/player/resume" || !selected || volume != startVolumePercent {
 			t.Error("engine resumed before exact output was safe")
 		}
@@ -399,22 +406,21 @@ func TestReleasedLocalResumePrimesExactOutputBeforeEngineCommand(t *testing.T) {
 		w.WriteHeader(engineStatus)
 	}))
 	defer engine.Close()
-	room.Librespot = engine.URL
-	oldMgr, oldTransport := mgr, http.DefaultTransport
-	mgr = newRoomManager(store)
-	mgr.runtimes[room.ID] = rt
-	destination, _ := url.Parse(outputServer.URL)
+	oldTransport := http.DefaultTransport
+	outputURL, _ := url.Parse(outputServer.URL)
+	engineURL, _ := url.Parse(engine.URL)
 	http.DefaultTransport = startTransport(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Host == "localhost:3689" {
+		to := map[string]*url.URL{"localhost:3689": outputURL, "localhost:3678": engineURL}[r.URL.Host]
+		if to != nil {
 			copy := r.Clone(r.Context())
 			urlCopy := *r.URL
-			urlCopy.Scheme, urlCopy.Host = destination.Scheme, destination.Host
+			urlCopy.Scheme, urlCopy.Host = to.Scheme, to.Host
 			copy.URL = &urlCopy
 			return oldTransport.RoundTrip(copy)
 		}
 		return oldTransport.RoundTrip(r)
 	})
-	t.Cleanup(func() { mgr, http.DefaultTransport = oldMgr, oldTransport })
+	t.Cleanup(func() { http.DefaultTransport = oldTransport })
 	if err := os.MkdirAll(filepath.Dir(releasedPath(room)), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -423,44 +429,33 @@ func TestReleasedLocalResumePrimesExactOutputBeforeEngineCommand(t *testing.T) {
 	}
 	reply := httptest.NewRecorder()
 	transportRooms(reply, []*Room{room}, "resume")
-	if reply.Code != http.StatusOK || !fileExists(releasedPath(room)) ||
-		len(effects) != 4 || effects[0] != "prime" || effects[1] != "select" || effects[2] != "prime" || effects[3] != "resume" {
+	if reply.Code != http.StatusOK || !fileExists(releasedPath(room)) || strings.Join(effects, "|") != "prime|select|resume" {
 		t.Fatalf("released resume missed native barrier: HTTP %d effects=%v", reply.Code, effects)
 	}
-	for attempt := 0; attempt < 2; attempt++ {
-		selected, volume, effects = false, 90, nil
-		outputReads, driftAtFinal = 0, true
-		reply = httptest.NewRecorder()
-		transportRooms(reply, []*Room{room}, "resume")
-		if reply.Code != http.StatusBadGateway || !fileExists(releasedPath(room)) {
-			t.Fatalf("low drift/retry lost release barrier: attempt=%d HTTP %d reads=%d effects=%v", attempt, reply.Code, outputReads, effects)
-		}
-		for _, effect := range effects {
-			if effect == "resume" {
-				t.Fatal("engine resumed after native output drifted to zero")
-			}
+	// Released and already selected: still seated again before the engine.
+	volume, effects = 90, nil
+	reply = httptest.NewRecorder()
+	transportRooms(reply, []*Room{room}, "resume")
+	if reply.Code != http.StatusOK || strings.Join(effects, "|") != "prime|resume" {
+		t.Fatalf("selected released output not re-seated: HTTP %d effects=%v", reply.Code, effects)
+	}
+	selected, volume, effects, driftAfterSelect = false, 90, nil, true
+	reply = httptest.NewRecorder()
+	transportRooms(reply, []*Room{room}, "resume")
+	if reply.Code != http.StatusBadGateway || !fileExists(releasedPath(room)) {
+		t.Fatalf("drifted output admitted: HTTP %d effects=%v", reply.Code, effects)
+	}
+	for _, effect := range effects {
+		if effect == "resume" {
+			t.Fatal("engine resumed after native output drifted to zero")
 		}
 	}
-	selected, volume, effects = false, 90, nil
-	outputReads, driftAtFinal = 0, false
+	selected, volume, effects, driftAfterSelect = false, 90, nil, false
 	engineStatus = http.StatusServiceUnavailable
 	reply = httptest.NewRecorder()
 	transportRooms(reply, []*Room{room}, "resume")
 	if reply.Code != http.StatusBadGateway || !fileExists(releasedPath(room)) {
 		t.Fatal("failed engine resume lost release barrier")
-	}
-	selected, volume, effects = false, 90, nil
-	outputReads, driftAtFinal = 0, true
-	engineStatus = http.StatusOK
-	reply = httptest.NewRecorder()
-	transportRooms(reply, []*Room{room}, "resume")
-	if reply.Code != http.StatusBadGateway || !fileExists(releasedPath(room)) {
-		t.Fatal("retry after unknown engine outcome bypassed release barrier")
-	}
-	for _, effect := range effects {
-		if effect == "resume" {
-			t.Fatal("retry after engine failure sent through native low-drift guard")
-		}
 	}
 }
 

@@ -268,7 +268,11 @@ class SpeakerRulesFrameworkTests(unittest.IsolatedAsyncioTestCase):
                 await self.refused("other_account_playing", self.call(service, "room-alpha", **data))
         self.assertEqual(self.controls(), [])
         await self.call("play_media", "room-alpha", media_content_type="music", media_content_id=TRACK)
-        self.assertEqual([path for _, path, _, _ in self._writes()], ["/spotify/me/player/play"])
+        # The start confirms the room's output first, also in the engine's own room (Green 30 Nov 15:08).
+        self.assertEqual(
+            [path for _, path, _, _ in self._writes()],
+            ["/api/room-switch", "/spotify/me/player/play"],
+        )
 
     # --- PodConnect services ----------------------------------------------------------
 
