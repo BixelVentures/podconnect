@@ -40,6 +40,9 @@ type controlFixture struct {
 	// The engine's current track and position (for a reload at the position).
 	track      string
 	positionMS int64
+	// Seeks the engine answers 200 but does not take right after a load (Green 30 Nov 08:41: the reloaded track
+	// played from 0 s).
+	seeksIgnoredAfterLoad, seeksIgnored int
 	// PCM the engine has written into OwnTone's FIFO, and whether its current
 	// stream is stale (Green 29 Nov 18:27: a resume after a long pause wrote
 	// nothing). A reload (/player/play) opens a fresh stream.
@@ -114,6 +117,7 @@ func newControlFixture(t *testing.T) *controlFixture {
 				}
 				_ = json.Unmarshal([]byte(sent), &play)
 				f.enginePaused, f.staleStream, f.positionMS = play.Paused, false, 0
+				f.seeksIgnored = f.seeksIgnoredAfterLoad
 				if !play.Paused {
 					f.pcmBytes += 64 * 1024
 				}
@@ -123,7 +127,11 @@ func newControlFixture(t *testing.T) *controlFixture {
 					Position int64 `json:"position"`
 				}
 				_ = json.Unmarshal([]byte(sent), &seek)
-				f.positionMS = seek.Position
+				if f.seeksIgnored > 0 {
+					f.seeksIgnored--
+				} else {
+					f.positionMS = seek.Position
+				}
 			}
 			defer func() {
 				if strings.HasPrefix(r.URL.Path, "/api/") && status >= 400 {
@@ -177,8 +185,13 @@ func (f *controlFixture) apply(method, path string) int {
 	case method == http.MethodPut && path == "/api/player/play":
 		f.ownTone = "play"
 	case method == http.MethodPut && path == "/api/player/stop":
-		if f.transportOwned || f.ownToneStopRefused {
+		// Under a Native owner the plain stop is a silent no-op (204,
+		// plain-stop-idempotent-owntone.patch); a real failure stays 500.
+		if f.ownToneStopRefused {
 			return 500
+		}
+		if f.transportOwned {
+			return http.StatusNoContent
 		}
 		f.ownTone = "stop"
 	}

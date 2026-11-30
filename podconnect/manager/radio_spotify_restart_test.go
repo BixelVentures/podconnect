@@ -25,7 +25,8 @@ import (
 //   - PUT /api/player/play resumes a paused pipe and opens the session;
 //   - bound-state answers 409 without an output session (transport_identity_get);
 //   - PUT /api/player/stop stops the player and ends the session; OwnTone
-//     refuses it while a Native owner still holds the transport (refuseStop);
+//     answers it with a silent 204 no-op while a Native owner still holds the
+//     transport (refuseStop; plain-stop-idempotent-owntone.patch);
 //   - a fresh process starts stopped; the output selection is persisted.
 type spotifyOwnToneModel struct {
 	mu                  sync.Mutex
@@ -110,7 +111,9 @@ func (m *spotifyOwnToneModel) handler(t *testing.T) http.Handler {
 		case r.Method == http.MethodPut && r.URL.Path == "/api/player/stop":
 			m.stopAttempts++
 			if m.refuseStop {
-				w.WriteHeader(http.StatusInternalServerError)
+				// A Native owner holds the transport: a silent no-op
+				// (plain-stop-idempotent-owntone.patch), the player keeps its state.
+				w.WriteHeader(http.StatusNoContent)
 				return
 			}
 			m.state, m.session = "stop", false
@@ -621,5 +624,23 @@ func TestWatchdogResetWiringResumesMusic(t *testing.T) {
 	defer engine.mu.Unlock()
 	if engine.playingURI != lastChristmas || engine.positionMS != 31_000 {
 		t.Fatalf("music not resumed: %q at %d ms", engine.playingURI, engine.positionMS)
+	}
+}
+
+// OwnTone answers a plain stop under a Native owner with 204 without stopping
+// (plain-stop-idempotent-owntone.patch): the hand-over only says the player
+// stopped when its state says so.
+func TestOwnToneStopReportsTheStateNotTheAnswer(t *testing.T) {
+	for _, held := range []bool{false, true} {
+		model := &spotifyOwnToneModel{state: "pause", refuseStop: held}
+		server := httptest.NewServer(model.handler(t))
+		stopped := owntoneStop(server.URL)
+		server.Close()
+		if stopped == held {
+			t.Fatalf("held=%v: owntoneStop=%v", held, stopped)
+		}
+		if model.stopAttempts != 1 {
+			t.Fatalf("held=%v: %d stop requests, want 1", held, model.stopAttempts)
+		}
 	}
 }

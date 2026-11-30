@@ -1,0 +1,139 @@
+diff --git a/src/httpd_jsonapi.c b/src/httpd_jsonapi.c
+index 2f9d732..8208a36 100644
+--- a/src/httpd_jsonapi.c
++++ b/src/httpd_jsonapi.c
+@@ -2522,6 +2522,16 @@ jsonapi_reply_player_stop(struct httpd_request *hreq)
+   int ret;
+ 
+   ret = player_playback_stop();
++  /* Idempotent like the plain pause: a stopped player answers 0 already. A
++   * busy transport belongs to its Native owner, whose engine pause already
++   * silenced the room; the plain stop is a successful no-op, answered 204
++   * without a LOG line (jsonapi_request logs every status >= 400; Green
++   * 30 Nov: »Error stopping playback« 4x per check). */
++  if (ret == PLAYER_STOP_TRANSPORT_BUSY)
++    {
++      DPRINTF(E_DBG, L_WEB, "Plain stop: output transport owned, the owner decides the room.\n");
++      return HTTP_NOCONTENT;
++    }
+   if (ret < 0)
+     {
+       DPRINTF(E_LOG, L_WEB, "Error stopping playback.\n");
+diff --git a/src/player.c b/src/player.c
+index 506a0ce..372f044 100644
+--- a/src/player.c
++++ b/src/player.c
+@@ -2018,7 +2018,7 @@ playing_now(void *arg, int *retval)
+ static enum command_state
+ playback_stop(void *arg, int *retval)
+ {
+-  if (outputs_transport_busy()) { *retval=-1; return COMMAND_END; }
++  if (outputs_transport_busy()) { *retval=PLAYER_STOP_TRANSPORT_BUSY; return COMMAND_END; }
+   if (player_state == PLAY_STOPPED)
+     {
+       *retval = 0;
+diff --git a/src/player.h b/src/player.h
+index f307e8d..8894db6 100644
+--- a/src/player.h
++++ b/src/player.h
+@@ -179,6 +179,10 @@ player_playback_stop(void);
+  * player was stopped. Both stay negative for every existing caller. */
+ #define PLAYER_PAUSE_TRANSPORT_BUSY (-2)
+ #define PLAYER_PAUSE_NOT_PLAYING (-3)
++/* A plain stop refused while another owner holds the output transport: the
++ * owner decides the room (its engine already paused or stopped it). Negative
++ * for every existing caller; only /api/player/stop answers it as done. */
++#define PLAYER_STOP_TRANSPORT_BUSY (-4)
+ 
+ int
+ player_playback_pause(void);
+diff --git a/tests/airplay_callback_owner.c b/tests/airplay_callback_owner.c
+index 5be65f8..94071e2 100644
+--- a/tests/airplay_callback_owner.c
++++ b/tests/airplay_callback_owner.c
+@@ -1341,10 +1341,17 @@ static void plain_pause_no_effect_codes(void)
+   assert(playback_pause(NULL,&ret)==COMMAND_END && ret==PLAYER_PAUSE_TRANSPORT_BUSY);
+   player_state=PLAY_PAUSED; ret=0;
+   assert(playback_pause(NULL,&ret)==COMMAND_END && ret==PLAYER_PAUSE_TRANSPORT_BUSY);
++  /* The plain stop under an owner: its own no-effect code, the room untouched. */
++  ret=0;
++  assert(playback_stop(NULL,&ret)==COMMAND_END && ret==PLAYER_STOP_TRANSPORT_BUSY);
++  assert(player_state==PLAY_PAUSED);
+   transport_pin=NULL;
+   player_state=PLAY_STOPPED; ret=0;
+   assert(!outputs_transport_busy());
+   assert(playback_pause(NULL,&ret)==COMMAND_END && ret==PLAYER_PAUSE_NOT_PLAYING);
++  /* A stopped player is stopped already: 0, nothing done. */
++  ret=-1;
++  assert(playback_stop(NULL,&ret)==COMMAND_END && ret==0);
+   player_state=saved_state; transport_pin=saved_pin; transport_pin_expiry=saved_expiry;
+   fflush(stderr);
+   assert(dup2(saved_stderr,STDERR_FILENO)>=0); close(saved_stderr);
+@@ -1355,6 +1362,7 @@ static void plain_pause_no_effect_codes(void)
+     fprintf(stderr,"plain pause no-effect logged: %s\n",captured);
+   assert(!strstr(captured,"[  LOG]") && !strstr(captured,"[FATAL]"));
+   assert(!strstr(captured,"Error pausing playback") && !strstr(captured,"JSON api request failed"));
++  assert(!strstr(captured,"Error stopping playback"));
+   puts("PASS plain pause no-effect codes from the actual player command, no LOG line");
+ }
+ 
+diff --git a/tests/outputs_attention_owner.c b/tests/outputs_attention_owner.c
+index 6939b22..06f3f08 100644
+--- a/tests/outputs_attention_owner.c
++++ b/tests/outputs_attention_owner.c
+@@ -245,6 +245,7 @@ static bool plain_pause_log_capture;
+ void DPRINTF(int severity, int domain, const char *format, ...)
+ {
+   if (severity==E_LOG && !strcmp(format,"Error pausing playback.\n")) plain_pause_error_logs++;
++  if (severity==E_LOG && !strcmp(format,"Error stopping playback.\n")) plain_pause_error_logs++;
+   if (plain_pause_log_capture && severity<=E_LOG) plain_pause_log_lines++;
+   if (start_state_diagnostic_capture && !strncmp(format,"START state rejected: ",strlen("START state rejected: "))) {
+     va_list args; assert(severity==E_LOG && (domain==L_PLAYER || domain==L_HTTPD));
+@@ -1135,6 +1136,39 @@ static void plain_pause_http_is_idempotent(void)
+   puts("PASS plain pause: stopped and owned transport are a silent 204, only a real failure logs");
+ }
+ 
++/* The plain stop (Speakers' R2 »pause = OwnTone stop« and the radio hand-over
++ * stop) is idempotent the same way: a stopped player and an owned transport
++ * are a silent 204; a real failure stays 500 with its LOG line. */
++static int plain_stop_fixture_ret, plain_stop_fixture_calls;
++int player_playback_stop(void)
++{ plain_stop_fixture_calls++; return plain_stop_fixture_ret; }
++static void plain_stop_http_is_idempotent(void)
++{
++  static const struct { int ret, status; unsigned errors; } cases[] = {
++    { 0, HTTP_NOCONTENT, 0 },
++    { PLAYER_STOP_TRANSPORT_BUSY, HTTP_NOCONTENT, 0 },
++    { -1, HTTP_INTERNAL, 2 },
++  };
++  for (size_t i = 0; i < ARRAY_SIZE(cases); i++)
++    {
++      struct httpd_request request = {0};
++      int status;
++      plain_stop_fixture_ret = cases[i].ret;
++      plain_stop_fixture_calls = 0; plain_pause_error_logs = 0; plain_pause_log_lines = 0;
++      plain_pause_log_capture = true;
++      status = jsonapi_reply_player_stop(&request);
++      plain_pause_log_capture = false;
++      /* jsonapi_request's generic »JSON api request failed« LOG line. */
++      if (status >= 400) plain_pause_log_lines++;
++      if (status != cases[i].status || plain_pause_log_lines != cases[i].errors)
++        fprintf(stderr, "plain stop case %zu: status=%d log lines=%u\n", i, status, plain_pause_log_lines);
++      assert(status == cases[i].status && plain_stop_fixture_calls == 1);
++      assert(plain_pause_log_lines == cases[i].errors);
++      assert(plain_pause_error_logs == (cases[i].errors ? 1u : 0u));
++    }
++  puts("PASS plain stop: stopped and owned transport are a silent 204, only a real failure logs");
++}
++
+ /* The fixture directly routes existing synchronous player API adapters to the
+  * actual output owner; HTTP parsing and owner state are the production TUs. */
+ int player_speaker_set_connect_recovery(uint64_t *ids)
+@@ -1912,6 +1946,7 @@ int main(int argc,char **argv)
+   manual_failed_restore_uses_original_uuid_without_clearing_lease();
+   selection_api_preserves_failure_and_cleanup();
+   plain_pause_http_is_idempotent();
++  plain_stop_http_is_idempotent();
+   durable_crash_origin_all_outputs_and_terminal_proof();
+   durable_disk_failure_unknown_and_stale_generation();
+   exact_transport_route_pin_owner();

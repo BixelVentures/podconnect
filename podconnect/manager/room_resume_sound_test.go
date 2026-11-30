@@ -22,6 +22,8 @@ func newSoundFixture(t *testing.T) *controlFixture {
 	f := newControlFixture(t)
 	f.track, f.positionMS = resumeTrack, 33700
 	oldBytes, oldWaits := enginePCMBytes, []time.Duration{resumeFirstPCMWait, resumeReloadPCMWait, resumeOutputWait, resumeSoundPoll}
+	oldSeek := []time.Duration{reloadSeekWait, resumePoll}
+	reloadSeekWait, resumePoll = 40*time.Millisecond, 10*time.Millisecond
 	enginePCMBytes = func(*Room) (uint64, bool) { f.mu.Lock(); defer f.mu.Unlock(); return f.pcmBytes, true }
 	resumeFirstPCMWait, resumeReloadPCMWait, resumeOutputWait, resumeSoundPoll = 150*time.Millisecond, 300*time.Millisecond, 150*time.Millisecond, 10*time.Millisecond
 	spotifyPause.observe(false, time.Now())
@@ -32,6 +34,7 @@ func newSoundFixture(t *testing.T) *controlFixture {
 		enginePCMBytes = oldBytes
 		resumeFirstPCMWait, resumeReloadPCMWait, resumeOutputWait, resumeSoundPoll = oldWaits[0], oldWaits[1], oldWaits[2], oldWaits[3]
 		spotifyPause.observe(false, time.Now())
+		reloadSeekWait, resumePoll = oldSeek[0], oldSeek[1]
 	})
 	return f
 }
@@ -122,6 +125,50 @@ func TestG4ResumeAfterLongPauseReloadsTheTrackAtItsPosition(t *testing.T) {
 	}
 	if strings.Contains(out.String(), resumeTrack) {
 		t.Fatal("a track URI reached the log")
+	}
+}
+
+// Green 30 Nov 08:41: after a 31 min pause the reload played »Hey Mor« from 0 s instead of 37 s. The engine
+// answers 200 to a seek it did not take right after the load; the position is read back and the seek sent again,
+// so the reloaded track plays at its paused position (within 1 s). OwnTone's bound-state is not read meanwhile.
+func TestReloadAfterLongPauseResumesAtThePausedPosition(t *testing.T) {
+	for _, ignored := range []int{0, 1, 2} {
+		f := newSoundFixture(t)
+		f.positionMS = 37307
+		f.pausedSince(31 * time.Minute)
+		f.staleStream = true
+		f.seeksIgnoredAfterLoad = ignored
+		if code, reply := roomControl(t, `{"room_id":"r7","action":"resume"}`); code != 200 || !reply.OK {
+			t.Fatalf("ignored=%d: %d %+v", ignored, code, reply)
+		}
+		f.mu.Lock()
+		at, paused := f.positionMS, f.enginePaused
+		f.mu.Unlock()
+		if paused || at < 37307-1000 || at > 37307+1000 {
+			t.Fatalf("ignored=%d: reloaded track at %d ms (paused=%t), want 37307 ± 1000", ignored, at, paused)
+		}
+		if n := countSent(f.sent(), `POST localhost:3678/player/seek {"position":37307}`); n != ignored+1 {
+			t.Fatalf("ignored=%d: %d seeks, want %d", ignored, n, ignored+1)
+		}
+	}
+}
+
+// While a reload runs, the paused engine's bound-state is not read: OwnTone would only refuse it (409) and log it.
+func TestNoBoundStateReadDuringAReload(t *testing.T) {
+	rt := &roomRuntime{}
+	rt.live.st = glStatus{Active: true, Paused: true, SelAlias: 1, trackURI: resumeTrack}
+	quietBoundState = pausedBoundState{}
+	t.Cleanup(func() { quietBoundState = pausedBoundState{} })
+	calls := 0
+	busy := func() ([]byte, error) { calls++; return nil, errors.New("HTTP 409") }
+	release := quietBoundState.hold()
+	if _, err, suppressed := quietBoundState.read(rt, "47226606268305", busy); err == nil || !suppressed || calls != 0 {
+		t.Fatalf("read during a reload: err=%v suppressed=%t calls=%d", err, suppressed, calls)
+	}
+	release()
+	rt.live.st.Paused = false
+	if _, err, _ := quietBoundState.read(rt, "47226606268305", func() ([]byte, error) { calls++; return nil, nil }); err != nil || calls != 1 {
+		t.Fatalf("read after the reload: err=%v calls=%d", err, calls)
 	}
 }
 

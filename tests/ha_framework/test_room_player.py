@@ -206,6 +206,55 @@ class RoomPlayerFrameworkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seeked.attributes["media_position"], 10.0)
         self.assertNotEqual(seeked.attributes["media_position_updated_at"], anchored)
 
+    async def test_revision_grows_only_for_reads_begun_after_a_command(self):
+        # Green 30 Nov: PodView's pause key must hold until a state produced after the tap. A command Speakers
+        # answered raises the room's podconnect_revision for every read that begins after it; a read already on its
+        # way keeps the old count, even when it lands after the command (no clock is compared).
+        import asyncio
+
+        entry = self.hass.config_entries.async_get_entry("account-alpha")
+        status = entry.runtime_data.rooms
+        before = (await self._read_rooms()).attributes["podconnect_revision"]
+        self.assertIsInstance(before, int)
+        self.assertEqual((await self._read_rooms()).attributes["podconnect_revision"], before)
+
+        started, gate = asyncio.Event(), asyncio.Event()
+        real = status.speakers.rooms
+
+        async def slow_rooms():
+            started.set()
+            await gate.wait()
+            return await real()
+
+        with unittest.mock.patch.object(status.speakers, "rooms", slow_rooms):
+            stale = asyncio.ensure_future(status.async_refresh())
+            await started.wait()
+            status.acknowledge("room-alpha")
+            gate.set()
+            await stale
+        await self.hass.async_block_till_done()
+        state = self.hass.states.get(self.entity_id("room-alpha"))
+        self.assertEqual(state.attributes["podconnect_revision"], before)
+
+        self.room_rows["room-alpha"]["state"] = "paused"
+        await self.call("media_pause", "room-alpha")
+        paused = self.hass.states.get(self.entity_id("room-alpha"))
+        self.assertEqual(paused.state, "paused")
+        self.assertEqual(paused.attributes["podconnect_revision"], before + 2)
+        # Another room's command never moves this room's count.
+        await self.call("media_pause", "room-beta")
+        self.assertEqual(
+            self.hass.states.get(self.entity_id("room-alpha")).attributes["podconnect_revision"], before + 2
+        )
+
+        # A refused command is no acknowledgement.
+        self.control_status = 409
+        with self.assertRaises(HomeAssistantError):
+            await self.call("media_play", "room-alpha")
+        self.assertEqual(
+            self.hass.states.get(self.entity_id("room-alpha")).attributes["podconnect_revision"], before + 2
+        )
+
     async def test_a_room_start_or_track_change_reads_the_account_at_once(self):
         # Green 29 Nov: after a start from idle the account observation (10 s poll) did not know the room played,
         # and every queue read meanwhile failed. A change of a room's Spotify music asks for an account read.

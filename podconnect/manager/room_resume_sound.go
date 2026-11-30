@@ -236,6 +236,9 @@ func reloadAtPosition(base string, snap playbackSnapshot) bool {
 	if !resumeTrackURI.MatchString(snap.TrackURI) {
 		return false
 	}
+	// The engine is paused on a fresh track while it loads: OwnTone has no session, and a bound-state read would
+	// only be refused (and logged by OwnTone). Nothing reads it until the reload is done.
+	defer quietBoundState.hold()()
 	loaded := false
 	if snap.ContextURI != "" {
 		loaded = enginePost(base, "/player/play", map[string]any{"uri": snap.ContextURI, "skip_to_uri": snap.TrackURI, "paused": true})
@@ -246,14 +249,63 @@ func reloadAtPosition(base string, snap playbackSnapshot) bool {
 	if !loaded {
 		return false
 	}
-	if snap.PositionMS >= 1000 {
-		_ = enginePost(base, "/player/seek", map[string]any{"position": snap.PositionMS})
+	// The engine loads the track at 0 ms and answers a seek with 200 whether it took it or not (Green 30 Nov
+	// 08:41: the reload after a 31 min pause played from 0 s instead of 37 s). The position is set and then read
+	// back, before and after the resume; a seek that did not take is sent again.
+	seekTo := snap.PositionMS >= 1000
+	if seekTo && !seekReloaded(base, snap, false) {
+		log.Printf("room-control: the reloaded track did not take its position before play")
 	}
 	if librespotTransport(base, "resume") != nil {
 		return false
 	}
+	if seekTo && !seekReloaded(base, snap, true) {
+		log.Printf("room-control: the reloaded track plays from another position")
+	}
 	st, ok := readEngineStatus(base)
 	return ok && st.Track != nil && st.Track.URI == snap.TrackURI && !st.Paused && !st.Stopped
+}
+
+// Replaced in tests: how long a reloaded track's position is read back after a seek, and how many seeks are sent.
+var (
+	reloadSeekWait     = time.Second
+	reloadSeekAttempts = 3
+)
+
+// reloadSeekTolerance: how far the reported position may be from the snapshot's (a playing track moves on).
+const reloadSeekTolerance = 1000
+
+// atReloadPosition: the engine reports the reloaded track at the snapshot's position (paused: within the tolerance;
+// playing: not before it, and not more than the wait further on).
+func atReloadPosition(st engineStatus, snap playbackSnapshot, playing bool) bool {
+	if st.Track == nil || st.Track.URI != snap.TrackURI {
+		return false
+	}
+	ahead := int64(reloadSeekTolerance)
+	if playing {
+		ahead += int64(reloadSeekAttempts) * reloadSeekWait.Milliseconds()
+	}
+	return st.Track.Position >= snap.PositionMS-reloadSeekTolerance && st.Track.Position <= snap.PositionMS+ahead
+}
+
+// seekReloaded seeks the reloaded track to the snapshot's position until the engine reports it there.
+func seekReloaded(base string, snap playbackSnapshot, playing bool) bool {
+	if st, ok := readEngineStatus(base); ok && atReloadPosition(st, snap, playing) {
+		return true
+	}
+	for attempt := 0; attempt < reloadSeekAttempts; attempt++ {
+		_ = enginePost(base, "/player/seek", map[string]any{"position": snap.PositionMS})
+		for deadline := time.Now().Add(reloadSeekWait); ; {
+			if st, ok := readEngineStatus(base); ok && atReloadPosition(st, snap, playing) {
+				return true
+			}
+			if !time.Now().Before(deadline) {
+				break
+			}
+			time.Sleep(resumePoll)
+		}
+	}
+	return false
 }
 
 // resumeGiveUp pauses the engine (it keeps the session, so the next press
@@ -277,6 +329,20 @@ func resumeGiveUp(primary *Room, reason string) error {
 type pausedBoundState struct {
 	mu      sync.Mutex
 	refused map[string]bool
+	// Reloads in progress (reloadAtPosition): a paused engine's bound-state is not read meanwhile.
+	holds int
+}
+
+// hold keeps a paused engine's bound-state unread until the returned release is called.
+func (q *pausedBoundState) hold() func() {
+	q.mu.Lock()
+	q.holds++
+	q.mu.Unlock()
+	return func() {
+		q.mu.Lock()
+		q.holds--
+		q.mu.Unlock()
+	}
 }
 
 var quietBoundState pausedBoundState
@@ -302,7 +368,7 @@ func pausedBoundStateKey(rt *roomRuntime, homepod string) string {
 func (q *pausedBoundState) read(rt *roomRuntime, homepod string, call func() ([]byte, error)) (raw []byte, err error, suppressed bool) {
 	key := pausedBoundStateKey(rt, homepod)
 	q.mu.Lock()
-	if key != "" && q.refused[key] {
+	if key != "" && (q.refused[key] || q.holds > 0) {
 		q.mu.Unlock()
 		return nil, errQuietBoundState, true
 	}

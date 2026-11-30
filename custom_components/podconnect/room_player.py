@@ -6,6 +6,7 @@ source is Spotify or radio. Every control is one direct Speakers call; last comm
 
 from __future__ import annotations
 
+import time
 from datetime import datetime, timedelta
 
 from homeassistant.components.media_player import (
@@ -72,13 +73,29 @@ class RoomStatus(DataUpdateCoordinator[dict[str, dict]]):
         self.speakers = speakers
         self.read_at: datetime | None = None
         self._spotify: dict[str, tuple] | None = None
+        # Per room: the commands Speakers acknowledged (counted from the start time in ms, so a restart never counts
+        # back), and the count each room's current row was read under. A read that began before a command's answer
+        # carries the old count even when it lands after it: »produced after the command« is a higher count, never a
+        # clock comparison (PodView's play/pause wish, Green 30 Nov).
+        self._commands_base = time.time_ns() // 1_000_000
+        self._commands: dict[str, int] = {}
+        self.revisions: dict[str, int] = {}
+
+    def acknowledge(self, room_id: str) -> None:
+        """Speakers answered a command for this room: the next read that begins now shows its effect."""
+        self._commands[room_id] = self.revision_of(room_id, self._commands) + 1
+
+    def revision_of(self, room_id: str, counts: dict[str, int] | None = None) -> int:
+        return (self.revisions if counts is None else counts).get(room_id, self._commands_base)
 
     async def _async_update_data(self) -> dict[str, dict]:
+        issued = dict(self._commands)
         try:
             rows = await self.speakers.rooms()
         except SpeakersError as err:
             raise UpdateFailed(str(err)) from err
         self.read_at = dt_util.utcnow()
+        self.revisions = issued
         self._follow_account(rows)
         return {row["id"]: row for row in rows}
 
@@ -265,11 +282,14 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
         return {
             "podconnect_source": row.get("source") or None,
             "podconnect_account": room_account(row, self._entry.unique_id),
+            # Grows when a read began after a command Speakers answered for this room (RoomStatus.acknowledge).
+            "podconnect_revision": self.coordinator.revision_of(self.room_id),
         }
 
     async def _control(self, action: str, **arguments) -> None:
         try:
             await self.coordinator.speakers.room_control(self.room_id, action, **arguments)
+            self.coordinator.acknowledge(self.room_id)
         except SpeakersError as err:
             raise HomeAssistantError(f"{self.name or self.room_id}: {action} failed") from err
         finally:
@@ -324,6 +344,7 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
                 await api.play(engine, uris=[uri])
             else:
                 await api.play(engine, context_uri=uri)
+            self.coordinator.acknowledge(self.room_id)
         except (SpeakersError, SpotifyApiError) as err:
             raise HomeAssistantError(f"{self.name or self.room_id}: start failed") from err
         finally:

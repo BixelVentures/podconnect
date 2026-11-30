@@ -968,15 +968,23 @@ var spotifyOwnToneBase = func(room *Room) string { return room.OwnTone }
 
 // stopSpotifyOwnTone puts Spotify's OwnTone player into a clean stopped state
 // (never a restart). A suspended ("pause") player ignores the next Spotify
-// session's audio, a stopped one is started by the pipe autostart. OwnTone
-// refuses a stop while a Native owner still holds the transport; then the
-// Spotify start resumes it instead (resumeSuspendedSpotifyOwnTone).
+// session's audio, a stopped one is started by the pipe autostart. While a
+// Native owner still holds the transport OwnTone's plain stop is a silent
+// no-op (204, plain-stop-idempotent-owntone.patch); then the Spotify start
+// resumes it instead (resumeSuspendedSpotifyOwnTone).
 func stopSpotifyOwnTone(base string) bool {
 	state, _ := owntonePlayerProgress(base)
 	if state != "play" && state != "pause" {
 		return false
 	}
-	return owntoneTransport(base, "stop") == nil
+	return owntoneStop(base)
+}
+
+// owntoneStop stops OwnTone's player and reports whether it is stopped now.
+// OwnTone answers a stop under a Native owner with 204 without stopping, so
+// the answer alone does not say the player stopped; its state does.
+func owntoneStop(base string) bool {
+	return owntoneTransport(base, "stop") == nil && owntonePlayerState(base) == "stop"
 }
 
 // readySpotifyOwnToneAfterRadio handles Spotify's OwnTone after the radio
@@ -992,7 +1000,7 @@ func readySpotifyOwnToneAfterRadio(base string, takeover bool) {
 		}
 		return
 	}
-	if owntoneTransport(base, "stop") == nil {
+	if owntoneStop(base) {
 		log.Printf("radio: Spotify's suspended OwnTone stopped after the radio")
 	}
 }
