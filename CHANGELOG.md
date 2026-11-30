@@ -1,3 +1,7 @@
+## Speakers 0.26.114 — en pause under genindlæsningen bliver ved
+
+- Rummets kommandoer (play, pause, næste, forrige, spol, lydstyrke) udføres én ad gangen og i rækkefølge. Et play efter en lang pause, der stadig henter sangen igen, stopper ved sit næste trin, når en nyere kommando kommer. En pause trykket imens bliver derfor ikke længere overhalet af genindlæsningen, så musikken ikke starter igen efter pausen (funktionsgennemgangen 30/11 §3.3). Det gælder også watchdog'ens egen genindlæsning.
+
 ## Speakers 0.26.113 — køen vises også på pause, og play efter en lang pause melder ikke fejl
 
 - Rummets kø vises nu, når Spotify er sat på pause. Køen er motorens egen (go-librespot: det, der spiller, og det, der kommer bagefter); OwnTones HomePod-forbindelse afgør kun, om et hop i køen kan sendes. Før blev hele køen afvist, mens rummet stod på pause (pause = OwnTone stoppet siden 0.26.111), og PodView viste »Køen kunne ikke hentes« (Green 30/11 09:18, `room_queue_state … output_room_queue_unavailable status=409`). Nu svarer Speakers med køen uden rute og uden hop (`route: null`, `actions: []`), og et hop kræver stadig den fulde rute.

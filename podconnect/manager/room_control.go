@@ -5,8 +5,11 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -104,13 +107,22 @@ func (q roomControlRequest) invalid() string {
 // resume are confirmed against what the players report afterwards: the room is
 // paused when the engine paused and OwnTone does not play; it plays again when
 // the engine resumed (a paused OwnTone is resumed with it).
+//
+// Room controls are serialised (one at a time, in order), and each takes a new
+// place in roomControlOrder: a resume's heal still running (a reload after a
+// long pause) stops at its next step when a newer command comes, so a pause
+// pressed meanwhile is never overtaken by the heal (function review 30 Nov §3.3).
 func roomControlSpotify(primary *Room, q roomControlRequest) error {
+	my := roomControlOrder.gen.Add(1)
+	if q.Action == "resume" {
+		return roomControlResume(primary, healTicket(my))
+	}
+	roomControlOrder.mu.Lock()
+	defer roomControlOrder.mu.Unlock()
 	base := primary.Librespot
 	switch q.Action {
 	case "pause":
 		return roomControlPause(primary)
-	case "resume":
-		return roomControlResume(primary)
 	case "next":
 		return librespotTransport(base, q.Action)
 	case "previous":
@@ -123,6 +135,12 @@ func roomControlSpotify(primary *Room, q roomControlRequest) error {
 		return nil
 	}
 	return fmt.Errorf("unsupported action %q", q.Action)
+}
+
+// roomControlOrder serialises the Spotify room controls; gen is the latest command's place.
+var roomControlOrder struct {
+	mu  sync.Mutex
+	gen atomic.Uint64
 }
 
 // roomControlPausePoll bounds how long a pause waits for the engine to report
@@ -169,11 +187,22 @@ func roomControlPause(primary *Room) error {
 // plays it (after a long pause, or when no PCM follows, the track is loaded
 // again at its position), or with an error after the room was paused honestly.
 // A heal that outlasts the reply budget finishes in the background.
-func roomControlResume(primary *Room) error {
+func roomControlResume(primary *Room, t healTicket) error {
 	done := make(chan error, 1)
-	go func() { done <- resumeWithSound(primary) }()
+	go func() {
+		roomControlOrder.mu.Lock()
+		defer roomControlOrder.mu.Unlock()
+		if t.superseded() {
+			done <- errHealSuperseded // A newer command came while this one waited: it decides.
+			return
+		}
+		done <- resumeWithSound(primary, t)
+	}()
 	select {
 	case err := <-done:
+		if errors.Is(err, errHealSuperseded) {
+			return nil
+		}
 		return err
 	case <-time.After(resumeReplyWait):
 		log.Printf("room-control: resume still healing; finishing in the background")

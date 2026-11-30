@@ -259,7 +259,8 @@ func productionWatchdogActions(rt *roomRuntime) watchdogActions {
 				return false
 			}
 			mark, measured := enginePCMBytes(primary)
-			return reloadAtPosition(primary.Librespot, snap) && soundFollows(primary, mark, measured, resumeReloadPCMWait)
+			t := currentHeal()
+			return reloadAtPosition(primary.Librespot, snap, t) && soundFollows(primary, mark, measured, resumeReloadPCMWait, t)
 		},
 		giveUp: func(reason string) {
 			_ = librespotTransport(primary.Librespot, "pause")
