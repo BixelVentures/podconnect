@@ -22,8 +22,8 @@ func newSoundFixture(t *testing.T) *controlFixture {
 	f := newControlFixture(t)
 	f.track, f.positionMS = resumeTrack, 33700
 	oldBytes, oldWaits := enginePCMBytes, []time.Duration{resumeFirstPCMWait, resumeReloadPCMWait, resumeOutputWait, resumeSoundPoll}
-	oldSeek := []time.Duration{reloadSeekWait, resumePoll}
-	reloadSeekWait, resumePoll = 40*time.Millisecond, 10*time.Millisecond
+	oldSeek := []time.Duration{reloadSeekWait, resumePoll, reloadPausedSeekWait}
+	reloadSeekWait, resumePoll, reloadPausedSeekWait = 40*time.Millisecond, 10*time.Millisecond, 40*time.Millisecond
 	enginePCMBytes = func(*Room) (uint64, bool) { f.mu.Lock(); defer f.mu.Unlock(); return f.pcmBytes, true }
 	resumeFirstPCMWait, resumeReloadPCMWait, resumeOutputWait, resumeSoundPoll = 150*time.Millisecond, 300*time.Millisecond, 150*time.Millisecond, 10*time.Millisecond
 	spotifyPause.observe(false, time.Now())
@@ -34,7 +34,7 @@ func newSoundFixture(t *testing.T) *controlFixture {
 		enginePCMBytes = oldBytes
 		resumeFirstPCMWait, resumeReloadPCMWait, resumeOutputWait, resumeSoundPoll = oldWaits[0], oldWaits[1], oldWaits[2], oldWaits[3]
 		spotifyPause.observe(false, time.Now())
-		reloadSeekWait, resumePoll = oldSeek[0], oldSeek[1]
+		reloadSeekWait, resumePoll, reloadPausedSeekWait = oldSeek[0], oldSeek[1], oldSeek[2]
 	})
 	return f
 }
@@ -169,6 +169,32 @@ func TestNoBoundStateReadDuringAReload(t *testing.T) {
 	rt.live.st.Paused = false
 	if _, err, _ := quietBoundState.read(rt, "47226606268305", func() ([]byte, error) { calls++; return nil, nil }); err != nil || calls != 1 {
 		t.Fatalf("read after the reload: err=%v calls=%d", err, calls)
+	}
+}
+
+// Green 30 Nov 09:19: during a heal the engine already plays while OwnTone is not started yet; a hold keeps
+// bound-state unread then too (three OwnTone 409s were logged on the resume path).
+func TestNoBoundStateReadWhileAHealedEnginePlays(t *testing.T) {
+	rt := &roomRuntime{}
+	rt.live.st = glStatus{Active: true, SelAlias: 1, trackURI: resumeTrack}
+	quietBoundState = pausedBoundState{}
+	t.Cleanup(func() { quietBoundState = pausedBoundState{} })
+	calls := 0
+	release := quietBoundState.hold()
+	if _, err, suppressed := quietBoundState.read(rt, "47226606268305", func() ([]byte, error) {
+		calls++
+		return nil, errors.New("HTTP 409")
+	}); err == nil || !suppressed || calls != 0 {
+		t.Fatalf("read during a heal: err=%v suppressed=%t calls=%d", err, suppressed, calls)
+	}
+	release()
+}
+
+// The room-control reply for a healing resume comes well inside Control's HTTP timeout (9 s): a heal is never
+// reported as a failure (Green 30 Nov 09:19: HA answered 500 at 4 s, then the music played).
+func TestHealingResumeRepliesBeforeControlTimesOut(t *testing.T) {
+	if resumeReplyWait > 3*time.Second {
+		t.Fatalf("resume reply waits %s; Control gives room-control 9 s", resumeReplyWait)
 	}
 }
 

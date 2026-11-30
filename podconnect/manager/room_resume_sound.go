@@ -48,9 +48,11 @@ var (
 	// How long OwnTone may take to report "play" once PCM flows.
 	resumeOutputWait = 1500 * time.Millisecond
 	resumeSoundPoll  = 100 * time.Millisecond
-	// The room-control reply waits at most this long (Control's budget is 5 s);
-	// a heal still running finishes in the background with the same honesty.
-	resumeReplyWait = 4 * time.Second
+	// The room-control reply waits at most this long; a heal still running
+	// finishes in the background with the same honesty. Control's HTTP
+	// timeout for room-control is 9 s; 4 s here hit its old 4 s timeout
+	// and HA answered 500 for a resume that then played (Green 30 Nov 09:19).
+	resumeReplyWait = 2500 * time.Millisecond
 )
 
 // pcmFlowBytes is the engine output that proves PCM flows: well above its
@@ -153,6 +155,8 @@ func primaryLive(primary *Room) *glLive {
 // and OwnTone plays it, or with an error after the room was paused honestly.
 func resumeWithSound(primary *Room) error {
 	base := primary.Librespot
+	// OwnTone is started only at the end of a resume: nothing reads its bound-state meanwhile.
+	defer quietBoundState.hold()()
 	before := librespotStatus(base)
 	pausedFor := spotifyPause.pausedFor(time.Now())
 	var snap playbackSnapshot
@@ -252,8 +256,12 @@ func reloadAtPosition(base string, snap playbackSnapshot) bool {
 	// The engine loads the track at 0 ms and answers a seek with 200 whether it took it or not (Green 30 Nov
 	// 08:41: the reload after a 31 min pause played from 0 s instead of 37 s). The position is set and then read
 	// back, before and after the resume; a seek that did not take is sent again.
+	// The paused engine's output has no reader (OwnTone is stopped): the seek is sent once the engine reports
+	// the reloaded track (an earlier seek has no stream to move) and read back briefly, never retried for
+	// seconds (Green 30 Nov 09:19: three 1 s retries made the heal take more than 4 s). The engine seeks to its
+	// state's position on play, and the position is verified again once it plays.
 	seekTo := snap.PositionMS >= 1000
-	if seekTo && !seekReloaded(base, snap, false) {
+	if seekTo && !seekReloadedPaused(base, snap) {
 		log.Printf("room-control: the reloaded track did not take its position before play")
 	}
 	if librespotTransport(base, "resume") != nil {
@@ -286,6 +294,31 @@ func atReloadPosition(st engineStatus, snap playbackSnapshot, playing bool) bool
 		ahead += int64(reloadSeekAttempts) * reloadSeekWait.Milliseconds()
 	}
 	return st.Track.Position >= snap.PositionMS-reloadSeekTolerance && st.Track.Position <= snap.PositionMS+ahead
+}
+
+// Replaced in tests: how long a paused reload's one seek is read back.
+var reloadPausedSeekWait = 300 * time.Millisecond
+
+// seekReloadedPaused sends one seek to the paused, reloaded track once the engine reports that track, and reads
+// its position back for reloadPausedSeekWait.
+func seekReloadedPaused(base string, snap playbackSnapshot) bool {
+	deadline := time.Now().Add(reloadPausedSeekWait)
+	sent := false
+	for {
+		st, ok := readEngineStatus(base)
+		if ok && atReloadPosition(st, snap, false) {
+			return true
+		}
+		if ok && !sent && st.Track != nil && st.Track.URI == snap.TrackURI {
+			sent = true
+			_ = enginePost(base, "/player/seek", map[string]any{"position": snap.PositionMS})
+			continue
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(resumePoll)
+	}
 }
 
 // seekReloaded seeks the reloaded track to the snapshot's position until the engine reports it there.
@@ -368,7 +401,10 @@ func pausedBoundStateKey(rt *roomRuntime, homepod string) string {
 func (q *pausedBoundState) read(rt *roomRuntime, homepod string, call func() ([]byte, error)) (raw []byte, err error, suppressed bool) {
 	key := pausedBoundStateKey(rt, homepod)
 	q.mu.Lock()
-	if key != "" && (q.refused[key] || q.holds > 0) {
+	// A hold (a resume or reload in progress) keeps bound-state unread whether the engine already plays or not:
+	// OwnTone has no session until the heal starts it, and each refused read is an OwnTone error line (Green 30
+	// Nov 09:19: three 409s during one heal).
+	if q.holds > 0 || key != "" && q.refused[key] {
 		q.mu.Unlock()
 		return nil, errQuietBoundState, true
 	}

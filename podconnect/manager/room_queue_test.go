@@ -266,8 +266,9 @@ func TestRoomQueueExactDuplicateOccurrenceStagesThenCommitsOnce(t *testing.T) {
 func TestRoomQueueOldCAndForeignOccurrenceNeverStage(t *testing.T) {
 	f := newRoomQueueFixture(t)
 	f.OldC = true
-	if read := f.read(t); read.Code != 409 || len(f.Writes) != 0 {
-		t.Fatal("old C advertised queue", read.Code, f.Writes)
+	// An output without the queue purpose shows the engine's queue read-only: no route, no jump, no custody.
+	if read := f.read(t); read.Code != 200 || !readOnlyQueue(read) || roomQueueStore.Read != nil || len(f.Writes) != 0 {
+		t.Fatal("old C advertised queue", read.Code, read.Body.String(), f.Writes)
 	}
 	f.OldC = false
 	if f.read(t).Code != 200 || f.prepare(t, strings.Repeat("3", 24)).Code != 409 || len(f.Writes) != 0 {
@@ -319,8 +320,8 @@ func TestRoomQueueRefreshCannotErasePreparedCommit(t *testing.T) {
 		t.Fatal("prepare")
 	}
 	f.BusyReadAfterStage = true
-	if refreshed := f.read(t); refreshed.Code != 409 {
-		t.Fatal("busy C unexpectedly admitted a new read", refreshed.Code)
+	if refreshed := f.read(t); refreshed.Code != 200 || !readOnlyQueue(refreshed) {
+		t.Fatal("busy C unexpectedly admitted a jump", refreshed.Code, refreshed.Body.String())
 	}
 	if committed := roomQueueCommit(t); committed.Code != 200 || !strings.Contains(committed.Body.String(), `"outcome":"accepted"`) {
 		t.Fatal("refresh erased prepared selection", committed.Code, committed.Body.String())
@@ -546,6 +547,10 @@ func TestRoomQueueAutoplayPendingCannotStage(t *testing.T) {
 					response.Actions == nil || len(response.Actions) != 0 || string(response.Autoplay) != `{"kind":"pending"}` {
 					t.Fatal("pending read lacked exact projection or offered actions", out.Code, out.Body.String())
 				}
+			} else if name == "foreign-route" {
+				if out.Code != http.StatusOK || !readOnlyQueue(out) {
+					t.Fatal("foreign route offered a jump", out.Code, out.Body.String())
+				}
 			} else if out.Code != http.StatusConflict {
 				t.Fatal("invalid pending read was accepted", out.Code)
 			}
@@ -665,5 +670,82 @@ func TestNewStartSupersedesUnconsumedQueuePreparation(t *testing.T) {
 	}
 	if commit := roomQueueCommit(t); commit.Code != 409 {
 		t.Fatalf("superseded queue tap still committed: %d", commit.Code)
+	}
+}
+
+// readOnlyQueue: a 200 read that shows the engine's queue without a route or the jump action.
+func readOnlyQueue(out *httptest.ResponseRecorder) bool {
+	var response struct {
+		Route   json.RawMessage `json:"route"`
+		Actions []string        `json:"actions"`
+	}
+	return json.Unmarshal(out.Body.Bytes(), &response) == nil && string(response.Route) == "null" &&
+		response.Actions != nil && len(response.Actions) == 0
+}
+
+// Green 30 Nov 09:18: paused (OwnTone stopped), the output's bound-state is refused, yet the room's queue is the
+// engine's and is shown at once: rows, read-only, with no further bound-state read for the unchanged pause.
+func TestRoomQueuePausedShowsNativeQueueWithoutOutput(t *testing.T) {
+	f := newRoomQueueFixture(t)
+	outputReads := 0
+	rpc := roomQueueRPC
+	roomQueueRPC = func(ctx context.Context, base, method, path string, body []byte, autoplay bool) ([]byte, error) {
+		if strings.HasSuffix(path, "/bound-state") {
+			outputReads++
+			return nil, fmt.Errorf("OwnTone answered 409")
+		}
+		return rpc(ctx, base, method, path, body, autoplay)
+	}
+	f.Claim.RT.live.mu.Lock()
+	f.Claim.RT.live.st.Active, f.Claim.RT.live.st.Paused = true, true
+	f.Claim.RT.live.mu.Unlock()
+	quietBoundState.mu.Lock()
+	quietBoundState.refused = nil
+	quietBoundState.mu.Unlock()
+	t.Cleanup(func() {
+		quietBoundState.mu.Lock()
+		quietBoundState.refused = nil
+		quietBoundState.mu.Unlock()
+	})
+	for i := 0; i < 3; i++ {
+		read := f.read(t)
+		var response struct {
+			Queue struct {
+				Items []queueNativeItem `json:"items"`
+			} `json:"queue"`
+		}
+		if read.Code != 200 || !readOnlyQueue(read) || json.Unmarshal(read.Body.Bytes(), &response) != nil ||
+			len(response.Queue.Items) != 2 {
+			t.Fatal("paused queue not shown", i, read.Code, read.Body.String())
+		}
+	}
+	if outputReads != 1 {
+		t.Fatal("unchanged pause read OwnTone's bound-state again", outputReads)
+	}
+	if f.prepare(t, strings.Repeat("2", 24)).Code != 409 || len(f.Writes) != 0 {
+		t.Fatal("read-only queue staged a jump", f.Writes)
+	}
+}
+
+// A resume or reload in progress holds bound-state unread even when the engine already plays (Green 30 Nov 09:19:
+// three OwnTone 409s during one heal); the queue stays visible read-only meanwhile.
+func TestRoomQueueDuringHealReadsNoBoundState(t *testing.T) {
+	f := newRoomQueueFixture(t)
+	outputReads := 0
+	rpc := roomQueueRPC
+	roomQueueRPC = func(ctx context.Context, base, method, path string, body []byte, autoplay bool) ([]byte, error) {
+		if strings.HasSuffix(path, "/bound-state") {
+			outputReads++
+		}
+		return rpc(ctx, base, method, path, body, autoplay)
+	}
+	release := quietBoundState.hold()
+	read := f.read(t)
+	release()
+	if read.Code != 200 || !readOnlyQueue(read) || outputReads != 0 {
+		t.Fatal("heal read bound-state or hid the queue", read.Code, outputReads, read.Body.String())
+	}
+	if read := f.read(t); read.Code != 200 || readOnlyQueue(read) || outputReads != 1 {
+		t.Fatal("after the heal the jump is not offered again", read.Code, read.Body.String())
 	}
 }

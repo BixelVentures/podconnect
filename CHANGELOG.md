@@ -1,3 +1,16 @@
+## Speakers 0.26.113 — køen vises også på pause, og play efter en lang pause melder ikke fejl
+
+- Rummets kø vises nu, når Spotify er sat på pause. Køen er motorens egen (go-librespot: det, der spiller, og det, der kommer bagefter); OwnTones HomePod-forbindelse afgør kun, om et hop i køen kan sendes. Før blev hele køen afvist, mens rummet stod på pause (pause = OwnTone stoppet siden 0.26.111), og PodView viste »Køen kunne ikke hentes« (Green 30/11 09:18, `room_queue_state … output_room_queue_unavailable status=409`). Nu svarer Speakers med køen uden rute og uden hop (`route: null`, `actions: []`), og et hop kræver stadig den fulde rute.
+- Play efter en lang pause svarer nu inden for 2,5 s, også når sangen hentes igen; resten af genindlæsningen fortsætter i baggrunden med samme ærlighed. Før svarede Speakers efter 4 s, Control gav op samtidig, og Home Assistant meldte 500, selv om musikken spillede bagefter (Green 30/11 09:19).
+- Genindlæsningen er hurtigere: springet til pausepositionen sendes, når motoren melder sangen, og læses kun tilbage kort før play (før: op til tre forsøg à 1 s). Positionen kontrolleres stadig efter play.
+- Under hele play-forløbet spørges OwnTone ikke om HomePod'ens forbindelse, heller ikke når motoren allerede spiller, så der kommer ingen »409 bound-state«-linjer under en genindlæsning (Green 30/11 09:19: tre).
+
+## Control 0.10.56 — køen på pause, play uden falsk fejl, og højttalervalg der ikke afvises
+
+- Køen læses også, når Speakers viser den uden rute (på pause eller under en genindlæsning): rækkerne vises, et hop tilbydes ikke, før rummet spiller.
+- Kommandoer til et rum (play, pause, …) må tage op til 10 s i stedet for 4 s, så play efter en lang pause ikke længere meldes som fejl (500), mens Speakers heler.
+- Et højttalervalg (`move_playback`), der afvises, før noget er sendt (en start, en genindlæsning eller et køvalg er i gang, eller en læsning lander imens), prøves igen i op til 8 s i stedet for at blive afvist. Det seneste valg vinder: et ældre valg opgives, når et nyere kommer. Et valg efter en mulig effekt gentages aldrig, og et valg til en udskiftet konto-ejer afvises stadig.
+
 ## Speakers 0.26.112 — et stop skriver ikke længere fejl i loggen, og play efter en lang pause fortsætter samme sted
 
 - En pause fra PodView, mens Spotify-motoren ejer HomePod'ens afspilning, giver ikke længere »web: Error stopping playback« i loggen (Green 30/11: fire gange pr. tjek). Pausens ekstra stop af OwnTone (0.26.111) og radioens stop af Spotifys OwnTone (0.26.110) blev afvist med en fejl (500), selv om rummet allerede var sat på pause af motoren. Nu er OwnTones stop idempotent ligesom pausen (0.26.108): er afspilningen ejet af motoren, svarer OwnTone »udført« (204) uden en linje i loggen, og en allerede stoppet afspilning er stadig et gyldigt svar. En reel fejl i OwnTones stop logges og meldes stadig (500).
