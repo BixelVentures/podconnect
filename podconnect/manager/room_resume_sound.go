@@ -153,8 +153,16 @@ func primaryLive(primary *Room) *glLive {
 
 // resumeWithSound resumes the paused engine and returns only when PCM flows
 // and OwnTone plays it, or with an error after the room was paused honestly.
-func resumeWithSound(primary *Room) error {
+// A newer room command cancels it (t): it stops at its next step and leaves the engine to that command.
+func resumeWithSound(primary *Room, t healTicket) error {
 	base := primary.Librespot
+	fail := func(reason string) error {
+		if t.superseded() {
+			log.Printf("room-control: resume stopped by a newer command")
+			return errHealSuperseded
+		}
+		return resumeGiveUp(primary, reason)
+	}
 	// OwnTone is started only at the end of a resume: nothing reads its bound-state meanwhile.
 	defer quietBoundState.hold()()
 	before := librespotStatus(base)
@@ -167,38 +175,54 @@ func resumeWithSound(primary *Room) error {
 	if before.Active && before.Paused && haveSnap && pausedFor >= resumeReloadAfterPause {
 		log.Printf("room-control: resume after a %d min pause; reloading the track at its position", int(pausedFor.Minutes()))
 		mark, measured := enginePCMBytes(primary)
-		if reloadAtPosition(base, snap) && soundFollows(primary, mark, measured, resumeReloadPCMWait) {
+		if reloadAtPosition(base, snap, t) && soundFollows(primary, mark, measured, resumeReloadPCMWait, t) {
 			log.Printf("room-control: reloaded track plays")
 			return nil
 		}
-		return resumeGiveUp(primary, "reload_without_sound")
+		return fail("reload_without_sound")
 	}
 	mark, measured := enginePCMBytes(primary)
+	if t.superseded() {
+		return errHealSuperseded
+	}
 	if err := librespotTransport(base, "resume"); err != nil {
 		return err
 	}
 	if gl := librespotStatus(base); !gl.Active || gl.Paused || gl.Stopped {
 		return fmt.Errorf("engine not playing after resume")
 	}
-	if soundFollows(primary, mark, measured, resumeFirstPCMWait) {
+	if soundFollows(primary, mark, measured, resumeFirstPCMWait, t) {
 		return nil
 	}
-	if !haveSnap {
-		return resumeGiveUp(primary, "no_pcm_after_resume")
+	if !haveSnap || t.superseded() {
+		return fail("no_pcm_after_resume")
 	}
 	log.Printf("room-control: no PCM after resume; reloading the track at its position")
 	mark, measured = enginePCMBytes(primary)
-	if reloadAtPosition(base, snap) && soundFollows(primary, mark, measured, resumeReloadPCMWait) {
+	if reloadAtPosition(base, snap, t) && soundFollows(primary, mark, measured, resumeReloadPCMWait, t) {
 		log.Printf("room-control: reloaded track plays")
 		return nil
 	}
-	return resumeGiveUp(primary, "reload_without_sound")
+	return fail("reload_without_sound")
 }
+
+// healTicket is the room-control order a heal began at; a newer room command supersedes it.
+type healTicket uint64
+
+var errHealSuperseded = fmt.Errorf("heal superseded by a newer room command")
+
+// currentHeal: a ticket for a heal that begins now (the watchdog's own heals use it too).
+func currentHeal() healTicket { return healTicket(roomControlOrder.gen.Load()) }
+
+func (t healTicket) superseded() bool { return roomControlOrder.gen.Load() != uint64(t) }
 
 // soundFollows waits until the engine has written PCM since mark, then makes
 // sure OwnTone plays it (a stopped or suspended pipe is started only now, on a
 // filled FIFO). Without a byte measurement it falls back to starting OwnTone.
-func soundFollows(primary *Room, mark uint64, measured bool, wait time.Duration) bool {
+func soundFollows(primary *Room, mark uint64, measured bool, wait time.Duration, t healTicket) bool {
+	if t.superseded() {
+		return false
+	}
 	if !measured {
 		if state := owntonePlayerState(primary.OwnTone); state == "pause" || state == "stop" {
 			return owntoneTransport(primary.OwnTone, "play") == nil
@@ -210,7 +234,7 @@ func soundFollows(primary *Room, mark uint64, measured bool, wait time.Duration)
 		if now, ok := enginePCMBytes(primary); ok && now >= mark+pcmFlowBytes {
 			break
 		}
-		if !time.Now().Before(deadline) {
+		if !time.Now().Before(deadline) || t.superseded() {
 			return false
 		}
 		time.Sleep(resumeSoundPoll)
@@ -221,6 +245,9 @@ func soundFollows(primary *Room, mark uint64, measured bool, wait time.Duration)
 		state := owntonePlayerState(primary.OwnTone)
 		if state == "play" {
 			return true
+		}
+		if t.superseded() {
+			return false
 		}
 		if !asked && (state == "pause" || state == "stop") {
 			asked = true
@@ -236,7 +263,7 @@ func soundFollows(primary *Room, mark uint64, measured bool, wait time.Duration)
 
 // reloadAtPosition loads snap's track again (same context when known) paused,
 // seeks to its position and resumes: a fresh stream, CDN URL and audio key.
-func reloadAtPosition(base string, snap playbackSnapshot) bool {
+func reloadAtPosition(base string, snap playbackSnapshot, t healTicket) bool {
 	if !resumeTrackURI.MatchString(snap.TrackURI) {
 		return false
 	}
@@ -264,7 +291,7 @@ func reloadAtPosition(base string, snap playbackSnapshot) bool {
 	if seekTo && !seekReloadedPaused(base, snap) {
 		log.Printf("room-control: the reloaded track did not take its position before play")
 	}
-	if librespotTransport(base, "resume") != nil {
+	if t.superseded() || librespotTransport(base, "resume") != nil {
 		return false
 	}
 	if seekTo && !seekReloaded(base, snap, true) {

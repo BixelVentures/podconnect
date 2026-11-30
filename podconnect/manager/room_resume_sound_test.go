@@ -318,3 +318,38 @@ func TestProcWrittenBytesReadsWchar(t *testing.T) {
 		t.Fatal("missing file measured")
 	}
 }
+
+// Function review 30 Nov §3.3: a pause pressed while a resume still heals (a reload after a long pause) is never
+// overtaken by the heal. Room controls are serialised and the newer command stops the heal at its next step.
+func TestPauseDuringAHealIsNotOvertakenByTheHeal(t *testing.T) {
+	f := newSoundFixture(t)
+	f.pausedSince(31 * time.Minute)
+	f.staleStream = true
+	oldReply, oldWait, oldBytes := resumeReplyWait, resumeReloadPCMWait, enginePCMBytes
+	resumeReplyWait, resumeReloadPCMWait = 30*time.Millisecond, 2*time.Second
+	// The reloaded stream writes nothing yet: the heal waits for PCM.
+	enginePCMBytes = func(*Room) (uint64, bool) { return 0, true }
+	t.Cleanup(func() { resumeReplyWait, resumeReloadPCMWait, enginePCMBytes = oldReply, oldWait, oldBytes })
+	out := captureLog(t)
+	if code, reply := roomControl(t, `{"room_id":"r7","action":"resume"}`); code != 200 || !reply.OK {
+		t.Fatalf("resume: %d %+v", code, reply)
+	}
+	started := time.Now()
+	if code, reply := roomControl(t, `{"room_id":"r7","action":"pause"}`); code != 200 || !reply.OK {
+		t.Fatalf("pause: %d %+v", code, reply)
+	}
+	if waited := time.Since(started); waited > time.Second {
+		t.Fatalf("the pause waited %s for the heal", waited)
+	}
+	time.Sleep(200 * time.Millisecond)
+	f.mu.Lock()
+	paused, ownTone := f.enginePaused, f.ownTone
+	f.mu.Unlock()
+	if !paused || ownTone == "play" {
+		t.Fatalf("the heal overtook the pause: paused=%t owntone=%s", paused, ownTone)
+	}
+	if !strings.Contains(out.String(), "resume stopped by a newer command") ||
+		strings.Contains(out.String(), "resume gave no sound") {
+		t.Fatalf("heal not stopped by the pause:\n%s", out.String())
+	}
+}
