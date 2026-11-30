@@ -38,34 +38,46 @@ func countWrites(writes []string, part string) int {
 	return n
 }
 
-// Green 30 Nov 15:08:13: Frida's paused Spotify sat on the one engine (output
-// Frida's HomePod). Afspil on Køkkenalrum must move it to the kitchen first:
-// Frida's HomePod deselected, the kitchen's selected alone at its start level,
-// the engine's alias the kitchen, and only then the engine resumes.
-func TestResumeOnKitchenWhileFridasOutputIsSelectedMovesBeforePlaying(t *testing.T) {
+// Green 30 Nov 15:08:13: Frida's paused Spotify sat on the one engine (a bound
+// Native route on Frida's HomePod). Afspil on Køkkenalrum never resumes it:
+// the command fails cleanly and nothing is sent, so nothing sounds in Frida's
+// room. (Speakers 0.26.115 moved it with a plain output write, which bypassed
+// the Native route: Green 30 Nov 16:10 the kitchen then stayed silent.)
+func TestResumeOnKitchenNeverResumesFridasNativeRoute(t *testing.T) {
 	f := newControlFixture(t)
 	f.enginePaused, f.bindingRoom, f.ownTone = true, "r7", "stop"
+	code, reply := roomControl(t, `{"room_id":"r0","action":"resume"}`)
+	if code != http.StatusConflict || reply.OK {
+		t.Fatalf("resume on the kitchen: %d %+v", code, reply)
+	}
+	if got := f.sent(); len(got) != 0 {
+		t.Fatalf("sent %q", got)
+	}
+	if !f.enginePaused {
+		t.Fatal("Frida's music resumed")
+	}
+}
+
+// Without a Native route binding, a paused session moves to the addressed room:
+// Frida's HomePod deselected, the kitchen's selected alone at its start level,
+// and only then the engine resumes.
+func TestResumeWithoutANativeRouteSelectsTheRoomAloneFirst(t *testing.T) {
+	f := newControlFixture(t)
+	f.enginePaused, f.ownTone, f.alias = true, "stop", 1
 	code, reply := roomControl(t, `{"room_id":"r0","action":"resume"}`)
 	if code != 200 || !reply.OK {
 		t.Fatalf("resume on the kitchen: %d %+v", code, reply)
 	}
 	f.mu.Lock()
-	selected, alias, binding := f.selected, f.alias, f.bindingRoom
+	selected := f.selected
 	f.mu.Unlock()
 	if !selected["101"] || selected["107"] || selected["106"] {
 		t.Fatalf("outputs after resume: %v (want the kitchen's HomePod alone)", selected)
 	}
-	if alias != 1 || binding != "r0" {
-		t.Fatalf("engine alias %d/%s, want the kitchen", alias, binding)
-	}
 	got := f.sent()
 	if !writesBefore(got, `/api/outputs/set {"outputs":["101"]}`, "/player/resume") ||
-		!writesBefore(got, "/player/aliases", "/player/resume") ||
 		!writesBefore(got, "/api/player/volume?output_id=101", "/api/outputs/set") {
-		t.Fatalf("the kitchen was not prepared (level, alias, output alone) before the engine resumed: %q", got)
-	}
-	if countWrites(got, "/player/resume") != 1 {
-		t.Fatalf("engine resumed %d times: %q", countWrites(got, "/player/resume"), got)
+		t.Fatalf("the kitchen was not prepared (level, output alone) before the engine resumed: %q", got)
 	}
 	if f.volumes["101"] > 35 {
 		t.Fatalf("the kitchen started at %d%%", f.volumes["101"])
@@ -76,7 +88,7 @@ func TestResumeOnKitchenWhileFridasOutputIsSelectedMovesBeforePlaying(t *testing
 // command fails cleanly and nothing plays anywhere.
 func TestResumeWhoseOutputCannotBeSelectedPlaysNothing(t *testing.T) {
 	f := newControlFixture(t)
-	f.enginePaused, f.bindingRoom, f.ownTone, f.selectRefused = true, "r7", "stop", true
+	f.enginePaused, f.ownTone, f.selectRefused, f.alias = true, "stop", true, 1
 	code, reply := roomControl(t, `{"room_id":"r0","action":"resume"}`)
 	if code != http.StatusConflict || reply.OK || reply.Error != "room_output_unavailable" {
 		t.Fatalf("failed selection reported as %d %+v", code, reply)
@@ -110,14 +122,14 @@ func TestResumeWhoseAliasCannotMovePlaysNothing(t *testing.T) {
 func TestResumeOnAnAliasRoomPlaysOnlyThere(t *testing.T) {
 	f := newControlFixture(t)
 	f.enginePaused, f.ownTone = true, "stop"
-	f.alias, f.bindingRoom, f.selected = 1, "r0", map[string]bool{"101": true}
+	f.alias, f.selected = 2, map[string]bool{"101": true}
 	if code, reply := roomControl(t, `{"room_id":"r6","action":"resume"}`); code != 200 || !reply.OK {
 		t.Fatalf("resume on Svend's room: %d %+v", code, reply)
 	}
 	f.mu.Lock()
 	selected, binding := f.selected, f.bindingRoom
 	f.mu.Unlock()
-	if !selected["106"] || selected["101"] || selected["107"] || binding != "r6" {
+	if !selected["106"] || selected["101"] || selected["107"] || binding != "" {
 		t.Fatalf("outputs %v alias %s, want Svend's HomePod alone", selected, binding)
 	}
 	if got := f.sent(); !writesBefore(got, `/api/outputs/set {"outputs":["106"]}`, "/player/resume") {
@@ -145,7 +157,7 @@ func TestResumeInTheRoomThatHasItChangesNoOutput(t *testing.T) {
 func TestResumeDeselectsEveryOtherOutput(t *testing.T) {
 	f := newControlFixture(t)
 	f.enginePaused, f.ownTone = true, "stop"
-	f.alias, f.bindingRoom, f.selected = 1, "r0", map[string]bool{"101": true, "107": true}
+	f.alias, f.selected = 1, map[string]bool{"101": true, "107": true}
 	if code, reply := roomControl(t, `{"room_id":"r0","action":"resume"}`); code != 200 || !reply.OK {
 		t.Fatalf("%d %+v", code, reply)
 	}
@@ -173,10 +185,11 @@ func TestResumeNeverTakesMusicThatPlaysInAnotherRoom(t *testing.T) {
 }
 
 // A start in a room (Control: room-switch, then Spotify plays on the engine)
-// succeeds only once that room's HomePod is the engine's only output. Green
-// 30 Nov 15:08:12: the switch answered at once and »Last Christmas« started on
-// Frida's still-selected HomePod.
-func TestStartSwitchSelectsTheRoomsOutputBeforeAnswering(t *testing.T) {
+// leaves a bound Native route to the engine, which moves it on its start. Green
+// 30 Nov 16:10: Speakers 0.26.115 selected the kitchen's output with a plain
+// write first; the engine's route then refused (alias_conflict, move_source)
+// and the kitchen stayed silent.
+func TestStartSwitchLeavesTheNativeRouteToTheEngine(t *testing.T) {
 	f := newControlFixture(t)
 	rooms := loadRooms()
 	entries, ok := aliasEntriesForRooms(rooms, connectAliasesForRooms(rooms))
@@ -193,20 +206,8 @@ func TestStartSwitchSelectsTheRoomsOutputBeforeAnswering(t *testing.T) {
 	if out.Code != http.StatusOK {
 		t.Fatalf("switch %d %s", out.Code, out.Body.String())
 	}
-	f.mu.Lock()
-	selected := f.selected
-	f.mu.Unlock()
-	if !selected["101"] || selected["107"] {
-		t.Fatalf("switch answered with outputs %v, want the kitchen alone", selected)
-	}
-
-	f.mu.Lock()
-	f.selectRefused, f.selected, f.alias, f.bindingRoom = true, map[string]bool{"107": true}, 3, "r7"
-	f.mu.Unlock()
-	out = httptest.NewRecorder()
-	roomSwitchAt(out, httptest.NewRequest(http.MethodPost, "/api/room-switch", strings.NewReader(body)), primary.Librespot, prepare)
-	if out.Code != http.StatusConflict {
-		t.Fatalf("a switch whose output failed answered %d: Control would start on Frida's HomePod", out.Code)
+	if got := f.sent(); countWrites(got, "/api/outputs/set") != 0 || countWrites(got, "/api/player/volume") != 0 {
+		t.Fatalf("a plain output write bypassed the Native route: %q", got)
 	}
 }
 

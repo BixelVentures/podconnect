@@ -521,11 +521,11 @@ func TestEngineResetResumesTheSamePlayback(t *testing.T) {
 	if len(engine.aliases) != 1 || engine.aliases[0] != "r0" {
 		t.Fatalf("room not re-selected before playing: %v", engine.aliases)
 	}
-	// The fresh engine plays only on the room's HomePod: Svend's (selected
-	// before the reset) is deselected before any audio.
+	// The fresh engine holds a Native route binding: it routes its own start,
+	// and Speakers writes no output around it.
 	outputs.mu.Lock()
-	if !outputs.selected["101"] || outputs.selected["106"] || strings.Join(outputs.effects, "|") != "level 101|select 101" {
-		t.Errorf("outputs %v effects %v, want the kitchen's HomePod alone at its level", outputs.selected, outputs.effects)
+	if len(outputs.effects) != 0 {
+		t.Errorf("output writes %v around a Native route", outputs.effects)
 	}
 	outputs.mu.Unlock()
 	if len(engine.plays) != 1 || engine.plays[0]["uri"] != xmasPlaylist || engine.plays[0]["skip_to_uri"] != lastChristmas || engine.plays[0]["paused"] != false {
