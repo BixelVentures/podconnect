@@ -147,6 +147,16 @@ async def configured_alias_targets(speakers) -> list[dict]:
     return targets
 
 
+# A room choice refused before anything was sent is made again this often, for at most this long.
+MOVE_RETRY_S = 0.5
+MOVE_RETRY_BUDGET_S = 8.0
+
+
+class MoveNotReady(HomeAssistantError):
+    """A room choice refused before anything was sent (an admission, a poll or a command in flight): safe to try
+    again. Anything after a possible effect is never this."""
+
+
 async def select_playback_source(
     hass,
     entry_id,
@@ -207,6 +217,9 @@ async def select_playback_source(
     owned()
     if speakers is None or commands is None:
         raise HomeAssistantError("Native selection identity unavailable")
+    # Until something with a possible effect is sent, a refusal by an admission (a command, start, heal or queue
+    # preparation in flight, a poll landing meanwhile) is MoveNotReady: the choice can be made again.
+    effect = False
     try:
         native_id = await speakers.start_identity()
         owned()
@@ -270,6 +283,7 @@ async def select_playback_source(
             if not selected["homepod_id"]:
                 raise HomeAssistantError("Configured output unavailable")
             if not native_playback:
+                effect = True
                 result = await speakers.move(
                     selected["target_id"],
                     {
@@ -313,7 +327,7 @@ async def select_playback_source(
                 or controls["owner_epoch"] != epoch
                 or controls["poll_sequence"] != poll
             ):
-                raise HomeAssistantError("Native move admission unavailable")
+                raise MoveNotReady("Native move admission unavailable")
             request = {
                 "config_entry_id": entry_id,
                 "kind": "spotify_device",
@@ -334,14 +348,14 @@ async def select_playback_source(
                 prepared = preparation.get("state") == "staged"
                 owned(same_poll=False)
                 if not prepared:
-                    raise HomeAssistantError("Native move preparation unavailable")
+                    raise MoveNotReady("Native move preparation unavailable")
                 latest = await configured_alias_targets(speakers)
                 owned(same_poll=False)
                 if [
                     row for row in latest if row["target_id"] == selected["target_id"]
                 ] != [selected]:
                     raise HomeAssistantError("Configured output changed")
-                started = True
+                started = effect = True
                 result = await move.start(hass, request)
                 owned(same_poll=False)
                 if result.get("ok") is not True or result.get("outcome") != "accepted":
@@ -388,6 +402,7 @@ async def select_playback_source(
             )
             owned()
 
+        effect = True
         await speakers.ensure_no_owned_session(
             binding["room_id"],
             secrets.token_hex(16),
@@ -433,14 +448,22 @@ async def select_playback_source(
             "provider_request_accepted": True,
             "play": playback["is_playing"],
         }
+    except MoveNotReady:
+        raise
+    except (CommandRejected, SpeakersError) as err:
+        if not effect:
+            raise MoveNotReady("Source selection not ready") from err
+        raise HomeAssistantError("Source selection unavailable") from err
     except (
-        CommandRejected,
-        SpeakersError,
         SpotifyApiError,
         ClientError,
         TimeoutError,
     ) as err:
         raise HomeAssistantError("Source selection unavailable") from err
+    except HomeAssistantError as err:
+        if not effect and str(err) == "PodConnect selection owner changed":
+            raise MoveNotReady(str(err)) from err
+        raise
 
 
 def _configured_ha_area(hass, entry, target) -> dict | None:
@@ -473,6 +496,7 @@ def _configured_ha_area(hass, entry, target) -> dict | None:
 
 def register_target_services(hass) -> None:
     """Register once; each invocation resolves its explicitly selected live entry."""
+    moves = {"latest": 0}
 
     def current(entry_id, expected=None):
         entries = [
@@ -609,12 +633,36 @@ def register_target_services(hass) -> None:
         return await catalogue(call, with_context=True, with_rooms=True)
 
     async def move_playback(call):
-        return await select_playback_source(
-            hass,
-            call.data["config_entry_id"],
-            kind=call.data["kind"],
-            target_id=call.data["target_id"],
-        )
+        # The latest room choice wins: a choice refused before anything was sent (a start, heal or queue
+        # preparation in flight) is made again for a few seconds instead of being refused, unless a newer
+        # choice came meanwhile (owner, 30 Nov: »I can't switch speaker«).
+        moves["latest"] += 1
+        wish = moves["latest"]
+        deadline = asyncio.get_running_loop().time() + MOVE_RETRY_BUDGET_S
+
+        def owner():
+            entry = hass.config_entries.async_get_entry(call.data["config_entry_id"])
+            return getattr(entry, "runtime_data", None)
+
+        # A replaced owner (an options reload) still denies the choice: it is never made again on the new one.
+        started_with = owner()
+        while True:
+            try:
+                return await select_playback_source(
+                    hass,
+                    call.data["config_entry_id"],
+                    kind=call.data["kind"],
+                    target_id=call.data["target_id"],
+                )
+            except MoveNotReady:
+                if (
+                    asyncio.get_running_loop().time() + MOVE_RETRY_S >= deadline
+                    or owner() is not started_with
+                ):
+                    raise
+            await asyncio.sleep(MOVE_RETRY_S)
+            if moves["latest"] != wish:
+                raise HomeAssistantError("Superseded by a newer room choice")
 
     for name, handler, schema in (
         (

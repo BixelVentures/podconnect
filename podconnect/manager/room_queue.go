@@ -428,14 +428,17 @@ func roomQueueStateHandler(w http.ResponseWriter, r *http.Request) {
 		return roomQueueRPC(ctx, claim.RT.room.OwnTone, http.MethodPost, "/api/outputs/"+url.PathEscape(scope.Homepod)+"/transport/bound-state", stateBody, false)
 	})
 	var o outputRoomQueueState
-	if quiet {
-		// Already rejected (and logged once) for this unchanged paused state.
-		http.Error(w, "output room queue unavailable", 409)
+	// The queue is the engine's own (its Connect state: what plays and what comes next). OwnTone's output only
+	// gates a jump: while it has no session (paused = OwnTone stopped, a resume still healing) the queue is
+	// shown read-only, without a route and without the jump action (Green 30 Nov: »Køen kunne ikke hentes«
+	// for the whole pause).
+	routed := !quiet && err == nil && queueClosedJSON(raw, &o) == nil && validQueueOutputState(o, n, claim, scope)
+	if !roomQueueClaimCurrent(claim, scope) {
+		roomReject(w, "room_queue_state", "route", "route", 409)
 		return
 	}
-	if err != nil || queueClosedJSON(raw, &o) != nil || !validQueueOutputState(o, n, claim, scope) || !roomQueueClaimCurrent(claim, scope) {
-		roomReject(w, "room_queue_state", "output_room_queue_unavailable", "output room queue unavailable", 409)
-		return
+	if !routed && !quiet {
+		log.Printf("room_queue_state event=read_only stage=output_room_queue_unavailable")
 	}
 	remaining = n.Expires - int(time.Since(started).Milliseconds())
 	if remaining <= 0 {
@@ -443,7 +446,7 @@ func roomQueueStateHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actions := []string{}
-	if display.Kind != "pending" {
+	if routed && display.Kind != "pending" {
 		read := roomQueueRead{n, o.Identity, claim, started.Add(time.Duration(n.Expires) * time.Millisecond), display.Kind == "preview"}
 		roomQueueStore.Lock()
 		roomQueueStore.Read = &read
@@ -455,7 +458,12 @@ func roomQueueStateHandler(w http.ResponseWriter, r *http.Request) {
 	if values := r.Header.Values("X-Podconnect-Queue-Metadata"); len(values) == 1 && values[0] == "1" && len(n.Metadata) > 0 {
 		queue["metadata"] = n.Metadata
 	}
-	response := map[string]any{"schema": "podconnect.room_queue_state.v1", "ok": true, "purpose": roomQueuePurpose, "native": n.Owner, "route": o.Identity, "queue": queue, "actions": actions, "physical_result_verified": false}
+	var route any // null: read-only, no output route to jump on
+	if routed {
+		route = o.Identity
+	}
+	response := map[string]any{"schema": "podconnect.room_queue_state.v1", "ok": true, "purpose": roomQueuePurpose,
+		"native": n.Owner, "route": route, "queue": queue, "actions": actions, "physical_result_verified": false}
 	if display.Kind != "" {
 		response["autoplay"] = display
 	}

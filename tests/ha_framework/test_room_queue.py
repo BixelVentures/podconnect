@@ -764,6 +764,33 @@ class RoomQueueFrameworkTests(RoomTransportFrameworkTests):
                 self.assertFalse(reader._queue_busy)
         self.assertEqual(self.queue_posts, [])
 
+    async def test_paused_queue_without_output_route_is_shown_read_only(self):
+        """Green 30 Nov 09:18: paused (OwnTone stopped), Speakers reads the engine's queue without the transport."""
+
+        def read_only(value):
+            value["route"] = None
+            value["actions"] = []
+
+        self.queue_corrupt_state = read_only
+        value = await self.queue_read()
+        self.assertTrue(value["ok"])
+        self.assertIsNone(value["route"])
+        self.assertEqual(value["actions"], [])
+        self.assertEqual(len(value["items"]), 2)
+        self.assertEqual(self.queue_posts, [])
+        prepared = await self.queue_call("prepare_room_queue", self.queue_request())
+        self.assertFalse(prepared["ok"])
+        self.assertEqual(self.queue_posts, [])
+
+    async def test_route_less_queue_offering_a_jump_is_refused(self):
+        for mutate in [
+            lambda v: v.update(route=None),
+            lambda v: (v.update(route=None, actions=[]), v["native"].update(homepod_id="999")),
+        ]:
+            self.queue_corrupt_state = mutate
+            self.assertFalse((await self.queue_read())["ok"])
+        self.assertEqual(self.queue_posts, [])
+
     async def test_new_control_accepts_old_manager_queue_shape(self):
         self.entries[0].runtime_data.observations._queue_cache = None
         value = await self.queue_read()

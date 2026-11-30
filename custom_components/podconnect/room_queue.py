@@ -16,7 +16,7 @@ from homeassistant.util import dt as dt_util
 
 from .artwork import validate_spotify_artwork
 from .observations import PLAYBACK_MAX_AGE_S, QUEUE_CACHE_S, current
-from .room_transport import valid_identity
+from .room_transport import _NATIVE, valid_identity
 from .speakers import SpeakersError
 
 PURPOSE = "queue_occurrence_v1"
@@ -113,6 +113,30 @@ def identity(native, route, scope):
             )
             for k in set(route) - {"process", "input_path_digest"}
         )
+    )
+
+
+def native_identity(native, scope):
+    """The engine's owner of a read-only queue (one without an output route): identity's checks on the owner."""
+    if (
+        not isinstance(native, dict)
+        or set(native) != _NATIVE
+        or any(not isinstance(native[k], str) or not native[k] for k in _NATIVE - {"alias_revision"})
+        or type(native["alias_revision"]) is not int
+        or not 0 <= native["alias_revision"] < 2**53
+        or any(native[k] != scope[k] for k in scope)
+    ):
+        return False
+    for key, value in native.items():
+        if key == "alias_revision":
+            continue
+        limit = 160 if key == "account_user_id" else 255
+        if len(value) > limit or any(ord(c) < 32 or ord(c) > 126 or c in '\\"' for c in value):
+            return False
+    return (
+        _hex(native["alias_incarnation"], _H32)
+        and _hex(native["alias_registry"], _H64)
+        and _decimal(native["homepod_id"], 1)
     )
 
 
@@ -458,7 +482,13 @@ class RoomQueue:
         ):
             self._trace_read_failure("native_response_invalid", latest)
             raise CommandRejected("room_queue_unavailable")
-        if not identity(value["native"], value["route"], scope):
+        # Speakers shows the engine's own queue read-only (no output route, no jump action) while OwnTone has
+        # no session: paused (pause = OwnTone stop) or a resume still healing. The rows are the same occurrences.
+        if value["route"] is None and value["actions"] == []:
+            valid = native_identity(value["native"], scope)
+        else:
+            valid = identity(value["native"], value["route"], scope)
+        if not valid:
             self._trace_read_failure("native_route_identity_invalid", latest)
             raise CommandRejected("room_queue_unavailable")
         queue = value["queue"]

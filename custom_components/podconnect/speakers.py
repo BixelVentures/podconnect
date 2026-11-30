@@ -9,6 +9,9 @@ from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from aiohttp import ClientError, ClientTimeout
 
+# How long a room control (resume, pause, ...) may take: Speakers answers a healing resume within 2.5 s.
+ROOM_CONTROL_BUDGET_S = 10
+
 PLAYBACK_CURSOR = re.compile(r"^[0-9a-f]{32}:(0|[1-9][0-9]{0,19})$")
 ROOM_READ_REASONS = frozenset(
     {
@@ -329,7 +332,10 @@ class SpeakersClient:
             body["position_ms"] = int(position_ms)
         if volume is not None:
             body["volume"] = int(volume)
-        reply = await self._request("POST", "/api/room-control", body)
+        # A resume may heal (reload the track at its position) before it answers; Speakers replies within 2.5 s
+        # and finishes a longer heal in the background. The old 4 s timeout turned such a resume into HA's 500
+        # while the music then played (Green 30 Nov 09:19).
+        reply = await self._request("POST", "/api/room-control", body, budget=ROOM_CONTROL_BUDGET_S)
         if not isinstance(reply, dict) or reply.get("ok") is not True:
             raise SpeakersError("Room control rejected")
 
