@@ -1,7 +1,9 @@
-## Speakers 0.26.112 — en stop skriver ikke længere fejl i loggen
+## Speakers 0.26.112 — et stop skriver ikke længere fejl i loggen, og play efter en lang pause fortsætter samme sted
 
 - En pause fra PodView, mens Spotify-motoren ejer HomePod'ens afspilning, giver ikke længere »web: Error stopping playback« i loggen (Green 30/11: fire gange pr. tjek). Pausens ekstra stop af OwnTone (0.26.111) og radioens stop af Spotifys OwnTone (0.26.110) blev afvist med en fejl (500), selv om rummet allerede var sat på pause af motoren. Nu er OwnTones stop idempotent ligesom pausen (0.26.108): er afspilningen ejet af motoren, svarer OwnTone »udført« (204) uden en linje i loggen, og en allerede stoppet afspilning er stadig et gyldigt svar. En reel fejl i OwnTones stop logges og meldes stadig (500).
 - Radioens skifte skriver kun »Spotify's OwnTone stopped«, når OwnTone faktisk står stoppet bagefter.
+- Play efter en lang pause fortsætter nu der, hvor sangen blev sat på pause (inden for 1 s), og ikke fra starten. Når sangen hentes igen (0.26.111), indlæser motoren den ved 0 s og svarer »ok« på et spring, også når springet ikke blev til noget (Green 30/11 08:41: »Hey Mor« startede forfra i stedet for ved 37 s efter 31 minutters pause). Speakers læser nu positionen tilbage før og efter play og springer igen, til motoren melder den rigtige position.
+- Mens sangen hentes igen, spørges OwnTone ikke om HomePod'ens forbindelse, så OwnTone skriver ikke længere en »409 bound-state«-linje i loggen under en genindlæsning.
 
 ## Control 0.10.55 — rummet siger, hvilken kommando dets tilstand er læst efter
 
