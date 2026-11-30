@@ -1,6 +1,7 @@
-## Control 0.10.58 — udgiver 0.10.57's start-regel
+## Control 0.10.58 — »Mest spillet« får et antal, og 0.10.57's start-regel udgives
 
-- Ingen ændring i adfærd ud over Control 0.10.57 (en start bekræfter altid rummets udgang først). Udgivelsen af 0.10.57 blev stoppet af en test, der læste kontrollernes tilstand, før læsningen efter kommandoen var færdig på en langsom CI-maskine; testen venter nu på den læsning.
+- `recent_contexts` giver hver playliste, album, kunstner og podcast et `play_count`: hvor mange af kontoens seneste 50 afspillede numre der hører til den. Tallet tælles i den læsning af historikken, der allerede sker, uden flere kald til Spotify. PodViews »Mest spillet« læser det.
+- Indeholder Control 0.10.57 (en start bekræfter altid rummets udgang først). Udgivelsen af 0.10.57 blev stoppet af en test, der læste kontrollernes tilstand, før læsningen efter kommandoen var færdig på en langsom CI-maskine; testen venter nu på den læsning.
 
 ## Speakers 0.26.115 — musik spiller kun i det rum, den er sendt til
 

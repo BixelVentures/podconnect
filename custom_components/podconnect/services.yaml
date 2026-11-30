@@ -1050,7 +1050,7 @@ saved_shows:
 
 recent_contexts:
   name: Read this account's recently played Spotify contexts
-  description: Response-only distinct playlists, albums, artists and shows from the latest 50 plays, newest first (at most 12), each with type, uri, name and optional image. Contexts Spotify cannot resolve are dropped and counted, never invented. No playback.
+  description: Response-only distinct playlists, albums, artists and shows from the latest 50 plays, newest first (at most 12), each with type, uri, name, optional image and play_count (how many of those 50 plays belong to it). Contexts Spotify cannot resolve are dropped and counted, never invented. No playback.
   fields:
     config_entry_id:
       required: true

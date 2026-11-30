@@ -150,8 +150,11 @@ class LibraryShelfProjectionTests(unittest.TestCase):
         self.assertIsNone(self.ns["resolved_context"](candidate, obj("artist", 9)))
         found = self.ns["resolved_context"](candidate, obj("artist", 3))
         self.assertEqual(
-            set(found), {"type", "uri", "name", "artwork", "last_played_at"}
+            set(found),
+            {"type", "uri", "name", "artwork", "last_played_at", "play_count"},
         )
+        self.assertEqual([c["play_count"] for c in candidates], [2, 1, 1])
+        self.assertEqual(found["play_count"], 1)
         reply = self.ns["project_recent_contexts"]([found], "e", "ep", 3, 8, 2)
         self.assertEqual(reply["schema"], "podconnect.recent_contexts.v1")
         self.assertEqual((reply["returned_count"], reply["dropped_count"]), (1, 2))
