@@ -450,11 +450,13 @@ async def select_playback_source(
         }
     except MoveNotReady:
         raise
-    except (CommandRejected, SpeakersError) as err:
+    except CommandRejected as err:
+        # An admission (a command or preparation in flight) refused before anything was sent.
         if not effect:
             raise MoveNotReady("Source selection not ready") from err
         raise HomeAssistantError("Source selection unavailable") from err
     except (
+        SpeakersError,
         SpotifyApiError,
         ClientError,
         TimeoutError,
