@@ -383,6 +383,30 @@ class LibraryShelvesFrameworkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(reply["contexts"]), 2)
         self.assertEqual(len(self.reads()), 2)
 
+    async def test_recent_contexts_count_their_plays_from_the_same_read(self):
+        # »Mest spillet« (PodView #622): play_count is how many of the account's last
+        # 50 plays belong to the context, counted from the one history read.
+        self.calls.clear()
+        reply = await self.call("recent_contexts")
+        self.assertEqual(
+            [(c["uri"], c["play_count"]) for c in reply["contexts"]],
+            [
+                ("spotify:playlist:" + sid("P", 1), 2),
+                ("spotify:album:" + sid("A", 2), 1),
+                ("spotify:artist:" + sid("R", 3), 1),
+                ("spotify:show:" + sid("S", 4), 1),
+                ("spotify:album:" + sid("A", 6), 1),
+            ],
+        )
+        # The whole window counts, also beyond the returned limit; no extra Spotify call.
+        self.calls.clear()
+        reply = await self.call("recent_contexts", limit=1)
+        self.assertEqual(reply["contexts"][0]["play_count"], 2)
+        self.assertEqual(
+            [path for path, _ in self.reads()],
+            ["/spotify/me/player/recently-played", "/spotify/playlists/" + sid("P", 1)],
+        )
+
     async def test_resolved_object_must_be_the_played_context(self):
         self.overrides = {"/spotify/artists/" + sid("R", 3): artist(7)}
         reply = await self.call("recent_contexts")

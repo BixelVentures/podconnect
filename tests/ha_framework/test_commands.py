@@ -524,6 +524,10 @@ class CommandFrameworkTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(result["physical_result_verified"])
             self.assertFalse(result["retry_allowed"])
             self.assertEqual(self.command_queries[-1]["device_id"], "spotify-one")
+            # The command waits only 0.2 s for its post-command read; a slow runner
+            # (CI main 30 Nov) can answer first. The read itself is what is tested.
+            if coord._command_refresh_task is not None:
+                await coord._command_refresh_task
             refreshed = await self.controls()
             self.assertEqual(refreshed["status"], "ready")
             self.assertGreater(

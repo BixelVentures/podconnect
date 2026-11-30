@@ -195,7 +195,7 @@ def recent_context_candidates(raw, limit):
     rows = raw.get("items")
     if not isinstance(rows, list) or len(rows) > RECENT_PLAYS_READ:
         raise _malformed("recently played")
-    seen, candidates = set(), []
+    plays = []  # (row, kind, uri) for every play with a playable context
     for row in rows:
         if not isinstance(row, dict):
             continue
@@ -209,8 +209,17 @@ def recent_context_candidates(raw, limit):
             or not uri.startswith("spotify:" + kind + ":")
             or not _ID.fullmatch(uri.rsplit(":", 1)[1])
             or uri.count(":") != 2
-            or uri in seen
         ):
+            continue
+        plays.append((row, kind, uri))
+    # play_count: the plays in this same read (the last RECENT_PLAYS_READ tracks)
+    # that belong to the context. No further Spotify call.
+    counts = {}
+    for _row, _kind, uri in plays:
+        counts[uri] = counts.get(uri, 0) + 1
+    seen, candidates = set(), []
+    for row, kind, uri in plays:
+        if uri in seen:
             continue
         seen.add(uri)
         played_at = row.get("played_at")
@@ -222,6 +231,7 @@ def recent_context_candidates(raw, limit):
                 "played_at": played_at
                 if isinstance(played_at, str) and _PLAYED_AT.fullmatch(played_at)
                 else None,
+                "play_count": counts[uri],
             }
         )
         if len(candidates) == limit:
@@ -250,6 +260,7 @@ def resolved_context(candidate, value):
         projected["artwork"] = artwork
     if candidate["played_at"] is not None:
         projected["last_played_at"] = candidate["played_at"]
+    projected["play_count"] = candidate["play_count"]
     return projected
 
 
