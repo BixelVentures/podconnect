@@ -507,11 +507,18 @@ func transportRooms(w http.ResponseWriter, rooms []*Room, action string) {
 	}
 	failed := make([]string, 0)
 	for _, rm := range rooms {
-		if action == "resume" && fileExists(releasedPath(rm)) && !preflightReleasedResume(rm) {
-			failed = append(failed, rm.ID)
-			continue
+		var err error
+		if action == "resume" {
+			// The one engine resumes only in the addressed room, on its HomePod alone.
+			primary := primaryRoom()
+			if primary == nil {
+				err = errRoomOutput
+			} else {
+				err = playInRoom(primary, rm, func() error { return librespotTransport(primary.Librespot, "resume") })
+			}
+		} else {
+			err = librespotTransport(rm.Librespot, action)
 		}
-		err := librespotTransport(rm.Librespot, action)
 		if action == "pause" {
 			// Silence AirPlay even if Spotify is unavailable; either failure matters.
 			if airplayErr := owntoneTransport(rm.OwnTone, "pause"); airplayErr != nil {
@@ -1633,7 +1640,7 @@ func main() {
 			http.Error(w, "play-by-query not supported: /api/play only resumes. Play a track via the Spotify Web API (Control media_player.play_media) on the speaker entity.", http.StatusBadRequest)
 			return
 		}
-		transportRooms(w, targetRooms(r), "resume")
+		transportRooms(w, resumeTargetRooms(r), "resume")
 	}))
 
 	// /api/volume sets the speaker volume (0..100) via go-librespot; the bridge mirrors the change to
@@ -1851,6 +1858,22 @@ func attentionReleaseHandler(w http.ResponseWriter, r *http.Request) {
 
 // targetRooms resolves which rooms a transport/release request applies to: a "room" query param
 // selects one; otherwise all rooms (preserves the legacy "all speakers" behavior).
+// resumeTargetRooms is the one room a resume plays in: the named room, or
+// without a name the engine's own room. Never every room: there is one engine.
+func resumeTargetRooms(r *http.Request) []*Room {
+	if r.URL.Query().Get("room") != "" {
+		return targetRooms(r)
+	}
+	primary := primaryRoom()
+	if primary == nil {
+		return nil
+	}
+	if room := roomByID(spotifyRouteRoomID(librespotStatus(primary.Librespot), loadRooms())); room != nil {
+		return []*Room{room}
+	}
+	return []*Room{primary}
+}
+
 func targetRooms(r *http.Request) []*Room {
 	if id := r.URL.Query().Get("room"); id != "" {
 		if rm := roomByID(id); rm != nil {

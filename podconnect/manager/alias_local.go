@@ -144,10 +144,16 @@ func roomSwitchHandler(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	roomSwitchAt(w, r, primary.Librespot)
+	roomSwitchAt(w, r, primary.Librespot, func(roomID string) error {
+		return prepareRoomOutput(primary, roomByID(roomID))
+	})
 }
 
-func roomSwitchAt(w http.ResponseWriter, r *http.Request, base string) {
+// roomSwitchAt relays the alias read or selection to the engine. A selection is
+// the first half of a start in that room (Control then plays on the engine): it
+// succeeds only once prepare has confirmed the room's HomePod as the engine's
+// only output, so the start that follows can make sound nowhere else.
+func roomSwitchAt(w http.ResponseWriter, r *http.Request, base string, prepare func(roomID string) error) {
 	idleRead := false
 	if r.URL.RawQuery != "" {
 		values := r.URL.Query()["idle_only"]
@@ -224,6 +230,10 @@ func roomSwitchAt(w http.ResponseWriter, r *http.Request, base string) {
 		}
 		if r.Method == http.MethodPost && (!reply.AcceptedLocal || body.IdleOnly && !reply.IdleOnly || reply.Binding.RoomID != body.RoomID || reply.Binding.Registry != body.ExpectedRegistry || reply.Binding.Incarnation != body.ExpectedIncarnation) {
 			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		if r.Method == http.MethodPost && prepare(body.RoomID) != nil {
+			w.WriteHeader(http.StatusConflict)
 			return
 		}
 		if r.Method == http.MethodGet && (idleRead && !reply.IdleOnly || len(reply.Aliases) == 0 || aliasRegistryHash(reply.Aliases) != reply.Binding.Registry) {

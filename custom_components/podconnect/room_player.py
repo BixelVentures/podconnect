@@ -337,8 +337,10 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
                 "play_track" if kind in ("track", "episode") else "play_context"
             )
             catalog = await speakers.aliases()
-            if (catalog.get("binding") or {}).get("room_id") != self.room_id:
-                await speakers.move(self.room_id, catalog)
+            # Always, also when the engine is already this room's: Speakers answers only once this
+            # room's HomePod is the engine's only output, so the start can sound nowhere else
+            # (Green 30 Nov 15:08: a start in Køkkenalrum played on Frida's still-selected HomePod).
+            await speakers.move(self.room_id, catalog)
             engine = await speakers.start_identity()
             if uri.split(":")[1] in ("track", "episode"):
                 await api.play(engine, uris=[uri])

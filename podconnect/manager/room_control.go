@@ -56,7 +56,10 @@ func roomControlHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	gl := librespotStatus(primary.Librespot)
 	devs, _ := fetchOutputsFrom(primary.OwnTone)
-	if !gl.Active || gl.Stopped || activeRouteRoomID(rooms, devs, gl) != room.ID {
+	// A resume of the paused session plays in the addressed room: playInRoom
+	// moves it there first, never resumes it in place on another room's HomePod.
+	pausedResume := q.Action == "resume" && gl.Active && gl.Paused && !gl.Stopped
+	if !pausedResume && (!gl.Active || gl.Stopped || activeRouteRoomID(rooms, devs, gl) != room.ID) {
 		if q.Action == "volume" {
 			// A quiet room always accepts its volume: it goes on the room's
 			// HomePod output, which is also the room's start level (max 35 %).
@@ -72,8 +75,12 @@ func roomControlHandler(w http.ResponseWriter, r *http.Request) {
 		roomControlFail(w, http.StatusConflict, "", "room_not_playing")
 		return
 	}
-	if err := roomControlSpotify(primary, q); err != nil {
+	if err := roomControlSpotify(primary, room, q); err != nil {
 		log.Printf("room-control[%s]: %s failed: %v", room.ID, q.Action, err)
+		if errors.Is(err, errRoomOutput) {
+			roomControlFail(w, http.StatusConflict, "spotify", "room_output_unavailable")
+			return
+		}
 		roomControlFail(w, http.StatusBadGateway, "spotify", "speaker_unavailable")
 		return
 	}
@@ -112,10 +119,10 @@ func (q roomControlRequest) invalid() string {
 // place in roomControlOrder: a resume's heal still running (a reload after a
 // long pause) stops at its next step when a newer command comes, so a pause
 // pressed meanwhile is never overtaken by the heal (function review 30 Nov §3.3).
-func roomControlSpotify(primary *Room, q roomControlRequest) error {
+func roomControlSpotify(primary, room *Room, q roomControlRequest) error {
 	my := roomControlOrder.gen.Add(1)
 	if q.Action == "resume" {
-		return roomControlResume(primary, healTicket(my))
+		return roomControlResume(primary, room, healTicket(my))
 	}
 	roomControlOrder.mu.Lock()
 	defer roomControlOrder.mu.Unlock()
@@ -183,12 +190,15 @@ func roomControlPause(primary *Room) error {
 	return engineErr
 }
 
-// roomControlResume resumes the engine and returns once PCM flows and OwnTone
-// plays it (after a long pause, or when no PCM follows, the track is loaded
-// again at its position), or with an error after the room was paused honestly.
-// A heal that outlasts the reply budget finishes in the background.
-func roomControlResume(primary *Room, t healTicket) error {
+// roomControlResume makes room the engine's room with its HomePod as the only
+// output (playInRoom), then resumes the engine and returns once PCM flows and
+// OwnTone plays it (after a long pause, or when no PCM follows, the track is
+// loaded again at its position), or with an error after the room was paused
+// honestly. If the room's output cannot be prepared, nothing plays
+// (errRoomOutput). A heal that outlasts the reply budget finishes in the background.
+func roomControlResume(primary, room *Room, t healTicket) error {
 	done := make(chan error, 1)
+	prepared := make(chan struct{}) // the room's output is confirmed: the reply budget starts
 	go func() {
 		roomControlOrder.mu.Lock()
 		defer roomControlOrder.mu.Unlock()
@@ -196,18 +206,30 @@ func roomControlResume(primary *Room, t healTicket) error {
 			done <- errHealSuperseded // A newer command came while this one waited: it decides.
 			return
 		}
-		done <- resumeWithSound(primary, t)
+		done <- playInRoom(primary, room, func() error {
+			close(prepared)
+			return resumeWithSound(primary, t)
+		})
 	}()
 	select {
 	case err := <-done:
-		if errors.Is(err, errHealSuperseded) {
-			return nil
-		}
-		return err
+		return resumeOutcome(err)
+	case <-prepared:
+	}
+	select {
+	case err := <-done:
+		return resumeOutcome(err)
 	case <-time.After(resumeReplyWait):
 		log.Printf("room-control: resume still healing; finishing in the background")
 		return nil
 	}
+}
+
+func resumeOutcome(err error) error {
+	if errors.Is(err, errHealSuperseded) {
+		return nil
+	}
+	return err
 }
 
 // roomControlRadio maps the room command onto the radio: pause stops the

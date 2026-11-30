@@ -287,7 +287,7 @@ func productionWatchdogActions(rt *roomRuntime) watchdogActions {
 					recordRoomRecovery(primary.ID, recoveryStopped, "radio_took_speaker")
 					return
 				}
-				outcome := resumePlaybackAfterReset(primary.Librespot, snapshot)
+				outcome := resumePlaybackAfterReset(primary, snapshot)
 				log.Printf("watchdog[%s]: engine reset; playback %s", primary.ID, outcome)
 				if outcome == recoveryResumed {
 					recordRoomRecovery(primary.ID, recoveryResumed, "")

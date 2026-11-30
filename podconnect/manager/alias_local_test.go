@@ -65,7 +65,7 @@ func TestActualRoomSwitchRelayOnlyAcceptsExactLocalEngineContract(t *testing.T) 
 	defer engine.Close()
 	raw, _ := json.Marshal(aliasSelectionRequest{RoomID: binding.RoomID, ExpectedRegistry: binding.Registry, ExpectedIncarnation: binding.Incarnation})
 	response := httptest.NewRecorder()
-	roomSwitchAt(response, httptest.NewRequest(http.MethodPost, "/api/room-switch", bytes.NewReader(raw)), engine.URL)
+	roomSwitchAt(response, httptest.NewRequest(http.MethodPost, "/api/room-switch", bytes.NewReader(raw)), engine.URL, relayOnly)
 	if response.Code != 200 || requestCount() != 1 {
 		t.Fatalf("actual local relay failed: %d %d", response.Code, requestCount())
 	}
@@ -79,14 +79,14 @@ func TestActualRoomSwitchRelayOnlyAcceptsExactLocalEngineContract(t *testing.T) 
 	obsolete := aliasSelectionRequest{RoomID: "r1", ExpectedRegistry: "old", ExpectedIncarnation: binding.Incarnation}
 	raw, _ = json.Marshal(obsolete)
 	response = httptest.NewRecorder()
-	roomSwitchAt(response, httptest.NewRequest(http.MethodPost, "/api/room-switch", bytes.NewReader(raw)), engine.URL)
+	roomSwitchAt(response, httptest.NewRequest(http.MethodPost, "/api/room-switch", bytes.NewReader(raw)), engine.URL, relayOnly)
 	if response.Code != 409 || requestCount() != 1 {
 		t.Fatal("stale manager map reached engine")
 	}
 	oldEngine := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{"playback_ready":true}`)) }))
 	defer oldEngine.Close()
 	response = httptest.NewRecorder()
-	roomSwitchAt(response, httptest.NewRequest(http.MethodGet, "/api/room-switch", nil), oldEngine.URL)
+	roomSwitchAt(response, httptest.NewRequest(http.MethodGet, "/api/room-switch", nil), oldEngine.URL, relayOnly)
 	if response.Code != 502 {
 		t.Fatal("old engine root masqueraded as alias contract")
 	}
@@ -626,20 +626,20 @@ func TestRoomSwitchIdlePreferenceStrictRelay(t *testing.T) {
 	request := aliasSelectionRequest{RoomID: binding.RoomID, ExpectedIncarnation: binding.Incarnation, ExpectedRegistry: binding.Registry, IdleOnly: true}
 	raw, _ := json.Marshal(request)
 	out := httptest.NewRecorder()
-	roomSwitchAt(out, httptest.NewRequest("POST", "/api/room-switch", bytes.NewReader(raw)), engine.URL)
+	roomSwitchAt(out, httptest.NewRequest("POST", "/api/room-switch", bytes.NewReader(raw)), engine.URL, relayOnly)
 	if out.Code != 200 || calls != 1 || strings.Contains(out.Body.String(), "accepted_room_move") || strings.Contains(out.Body.String(), "physical_result_verified") {
 		t.Fatalf("not local-only acceptance: %d %s", out.Code, out.Body.String())
 	}
 	idleEcho = false
 	out = httptest.NewRecorder()
-	roomSwitchAt(out, httptest.NewRequest("POST", "/api/room-switch", bytes.NewReader(raw)), engine.URL)
+	roomSwitchAt(out, httptest.NewRequest("POST", "/api/room-switch", bytes.NewReader(raw)), engine.URL, relayOnly)
 	if out.Code != 502 || calls != 2 {
 		t.Fatal("old engine ignored strict idle guard")
 	}
 	for _, invalid := range []string{"null", "false", "1", "\"true\""} {
 		bad := strings.Replace(string(raw), `"idle_only":true`, `"idle_only":`+invalid, 1)
 		out = httptest.NewRecorder()
-		roomSwitchAt(out, httptest.NewRequest("POST", "/api/room-switch", strings.NewReader(bad)), engine.URL)
+		roomSwitchAt(out, httptest.NewRequest("POST", "/api/room-switch", strings.NewReader(bad)), engine.URL, relayOnly)
 		if out.Code != 400 || calls != 2 {
 			t.Fatalf("bad idle mode reached owner: %s %d", invalid, out.Code)
 		}
@@ -670,22 +670,26 @@ func TestRoomSwitchIdleReadIsOptInAndRejectsOldEngine(t *testing.T) {
 	defer engine.Close()
 	for _, query := range []string{"", "?idle_only=1"} {
 		out := httptest.NewRecorder()
-		roomSwitchAt(out, httptest.NewRequest("GET", "/api/room-switch"+query, nil), engine.URL)
+		roomSwitchAt(out, httptest.NewRequest("GET", "/api/room-switch"+query, nil), engine.URL, relayOnly)
 		if out.Code != 200 || strings.Contains(out.Body.String(), `"idle_only"`) != (query != "") {
 			t.Fatalf("read shape changed: %d %s", out.Code, out.Body.String())
 		}
 	}
 	echo = false
 	out := httptest.NewRecorder()
-	roomSwitchAt(out, httptest.NewRequest("GET", "/api/room-switch?idle_only=1", nil), engine.URL)
+	roomSwitchAt(out, httptest.NewRequest("GET", "/api/room-switch?idle_only=1", nil), engine.URL, relayOnly)
 	if out.Code != 502 || calls != 3 {
 		t.Fatal("old GET masqueraded as idle proof")
 	}
 	for _, query := range []string{"?idle_only=0", "?idle_only=true", "?idle_only=1&idle_only=1", "?idle_only=1&room=r0"} {
 		out = httptest.NewRecorder()
-		roomSwitchAt(out, httptest.NewRequest("GET", "/api/room-switch"+query, nil), engine.URL)
+		roomSwitchAt(out, httptest.NewRequest("GET", "/api/room-switch"+query, nil), engine.URL, relayOnly)
 		if out.Code != 400 || calls != 3 {
 			t.Fatal("malformed idle read reached owner")
 		}
 	}
 }
+
+// relayOnly: these tests are about the relay's validation; the room's output is
+// prepared separately (room_play_test.go).
+func relayOnly(string) error { return nil }
