@@ -79,7 +79,6 @@ load_body(
     names={"current"},
 )
 S = load_body("speakers.py")
-load_body("room_content.py", names={"canonical_list_track"})
 V = SimpleNamespace(
     Required=lambda key: key,
     Optional=lambda key: key,

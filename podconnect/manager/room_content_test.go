@@ -208,3 +208,20 @@ func TestRoomContentStartCarriesTheRoomsOwnLevel(t *testing.T) {
 		t.Fatal("start at 35 % accepted for a room offered at 8 %")
 	}
 }
+
+// The engine still offers a list of tracks; Control is offered only the room
+// START actions (one track, episode or context), never a list start.
+func TestContentStateNeverOffersAListStart(t *testing.T) {
+	state, binding := contentStateFixture(t)
+	state.Actions = []string{"play_track", "play_context", "play_episode", "play_tracks"}
+	q := url.Values{"account_user_id": {binding.Scope.Account}, "target_id": {binding.Scope.Target}, "room_id": {binding.Scope.Room}, "homepod_id": {binding.Scope.Homepod}}
+	w := httptest.NewRecorder()
+	roomContentStateHandler(w, httptest.NewRequest("GET", "/api/room-content/state?"+q.Encode(), nil))
+	var got struct {
+		Actions []string `json:"actions"`
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil ||
+		strings.Join(got.Actions, ",") != "play_track,play_context,play_episode" {
+		t.Fatal(w.Code, w.Body.String())
+	}
+}

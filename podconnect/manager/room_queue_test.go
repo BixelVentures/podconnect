@@ -683,8 +683,8 @@ func readOnlyQueue(out *httptest.ResponseRecorder) bool {
 		response.Actions != nil && len(response.Actions) == 0
 }
 
-// Green 30 Nov 09:18: paused (OwnTone stopped), the output's bound-state is refused, yet the room's queue is the
-// engine's and is shown at once: rows, read-only, with no further bound-state read for the unchanged pause.
+// Green 30 Nov 09:18: paused (OwnTone stopped), the room's queue is the engine's and is shown at once: rows,
+// read-only. A paused engine's HomePod has no session, so OwnTone's bound-state is never asked.
 func TestRoomQueuePausedShowsNativeQueueWithoutOutput(t *testing.T) {
 	f := newRoomQueueFixture(t)
 	outputReads := 0
@@ -699,14 +699,6 @@ func TestRoomQueuePausedShowsNativeQueueWithoutOutput(t *testing.T) {
 	f.Claim.RT.live.mu.Lock()
 	f.Claim.RT.live.st.Active, f.Claim.RT.live.st.Paused = true, true
 	f.Claim.RT.live.mu.Unlock()
-	quietBoundState.mu.Lock()
-	quietBoundState.refused = nil
-	quietBoundState.mu.Unlock()
-	t.Cleanup(func() {
-		quietBoundState.mu.Lock()
-		quietBoundState.refused = nil
-		quietBoundState.mu.Unlock()
-	})
 	for i := 0; i < 3; i++ {
 		read := f.read(t)
 		var response struct {
@@ -719,33 +711,10 @@ func TestRoomQueuePausedShowsNativeQueueWithoutOutput(t *testing.T) {
 			t.Fatal("paused queue not shown", i, read.Code, read.Body.String())
 		}
 	}
-	if outputReads != 1 {
-		t.Fatal("unchanged pause read OwnTone's bound-state again", outputReads)
+	if outputReads != 0 {
+		t.Fatal("a paused engine's route was read from OwnTone", outputReads)
 	}
 	if f.prepare(t, strings.Repeat("2", 24)).Code != 409 || len(f.Writes) != 0 {
 		t.Fatal("read-only queue staged a jump", f.Writes)
-	}
-}
-
-// A resume or reload in progress holds bound-state unread even when the engine already plays (Green 30 Nov 09:19:
-// three OwnTone 409s during one heal); the queue stays visible read-only meanwhile.
-func TestRoomQueueDuringHealReadsNoBoundState(t *testing.T) {
-	f := newRoomQueueFixture(t)
-	outputReads := 0
-	rpc := roomQueueRPC
-	roomQueueRPC = func(ctx context.Context, base, method, path string, body []byte, autoplay bool) ([]byte, error) {
-		if strings.HasSuffix(path, "/bound-state") {
-			outputReads++
-		}
-		return rpc(ctx, base, method, path, body, autoplay)
-	}
-	release := quietBoundState.hold()
-	read := f.read(t)
-	release()
-	if read.Code != 200 || !readOnlyQueue(read) || outputReads != 0 {
-		t.Fatal("heal read bound-state or hid the queue", read.Code, outputReads, read.Body.String())
-	}
-	if read := f.read(t); read.Code != 200 || readOnlyQueue(read) || outputReads != 1 {
-		t.Fatal("after the heal the jump is not offered again", read.Code, read.Body.String())
 	}
 }

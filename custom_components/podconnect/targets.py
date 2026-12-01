@@ -147,9 +147,50 @@ async def configured_alias_targets(speakers) -> list[dict]:
     return targets
 
 
-# A room choice refused before anything was sent is made again this often, for at most this long.
-MOVE_RETRY_S = 0.5
+# A room choice refused before anything was sent is made again after the next room or account event, for at most
+# this long. Never on a timer: the same refusal is not asked again until something changed.
 MOVE_RETRY_BUDGET_S = 8.0
+
+
+class _Events:
+    """Counts the account's room and account observations (each an event) while a room choice waits."""
+
+    def __init__(self, data) -> None:
+        self.count = 0
+        self._changed = asyncio.Event()
+        self._unsubs = [
+            listen(self._seen)
+            for source in (getattr(data, "rooms", None), getattr(data, "coordinator", None))
+            if callable(listen := getattr(source, "async_add_listener", None))
+        ]
+
+    def _seen(self) -> None:
+        self.count += 1
+        self._changed.set()
+
+    def wake(self) -> None:
+        """A newer room choice: the waiting one stops waiting (and finds itself superseded)."""
+        self._changed.set()
+
+    async def after(self, count: int, deadline: float, superseded) -> bool:
+        """Wait until an event newer than ``count`` (at once if one came already); False at the deadline."""
+        loop = asyncio.get_running_loop()
+        while self.count == count and not superseded():
+            self._changed.clear()
+            remaining = deadline - loop.time()
+            if remaining <= 0 or not self._unsubs:
+                return False
+            try:
+                async with asyncio.timeout(remaining):
+                    await self._changed.wait()
+            except TimeoutError:
+                return False
+        return True
+
+    def close(self) -> None:
+        for unsub in self._unsubs:
+            unsub()
+        self._unsubs = []
 
 
 class MoveNotReady(HomeAssistantError):
@@ -498,7 +539,7 @@ def _configured_ha_area(hass, entry, target) -> dict | None:
 
 def register_target_services(hass) -> None:
     """Register once; each invocation resolves its explicitly selected live entry."""
-    moves = {"latest": 0}
+    moves = {"latest": 0, "waiting": set()}
 
     def current(entry_id, expected=None):
         entries = [
@@ -640,6 +681,8 @@ def register_target_services(hass) -> None:
         # choice came meanwhile (owner, 30 Nov: »I can't switch speaker«).
         moves["latest"] += 1
         wish = moves["latest"]
+        for waiting in moves["waiting"]:
+            waiting.wake()
         deadline = asyncio.get_running_loop().time() + MOVE_RETRY_BUDGET_S
 
         def owner():
@@ -648,23 +691,30 @@ def register_target_services(hass) -> None:
 
         # A replaced owner (an options reload) still denies the choice: it is never made again on the new one.
         started_with = owner()
-        while True:
-            try:
-                return await select_playback_source(
-                    hass,
-                    call.data["config_entry_id"],
-                    kind=call.data["kind"],
-                    target_id=call.data["target_id"],
-                )
-            except MoveNotReady:
-                if (
-                    asyncio.get_running_loop().time() + MOVE_RETRY_S >= deadline
-                    or owner() is not started_with
-                ):
-                    raise
-            await asyncio.sleep(MOVE_RETRY_S)
-            if moves["latest"] != wish:
-                raise HomeAssistantError("Superseded by a newer room choice")
+        events = _Events(started_with)
+        moves["waiting"].add(events)
+        try:
+            while True:
+                seen = events.count
+                try:
+                    return await select_playback_source(
+                        hass,
+                        call.data["config_entry_id"],
+                        kind=call.data["kind"],
+                        target_id=call.data["target_id"],
+                    )
+                except MoveNotReady:
+                    # The refusal stands until a room or the account changes (Green 30 Nov: a refused move was
+                    # asked again every second). An event during the attempt counts: it is tried again at once.
+                    if owner() is not started_with or not await events.after(
+                        seen, deadline, lambda: moves["latest"] != wish
+                    ):
+                        raise
+                if moves["latest"] != wish:
+                    raise HomeAssistantError("Superseded by a newer room choice")
+        finally:
+            moves["waiting"].discard(events)
+            events.close()
 
     for name, handler, schema in (
         (

@@ -84,33 +84,7 @@ def valid_start_offer(value):
     )
 
 
-def canonical_list_track(uri):
-    if not isinstance(uri, str) or _TRACK.fullmatch(uri) is None:
-        return False
-    number = 0
-    for character in uri.rsplit(":", 1)[1]:
-        number = (
-            number * 62
-            + "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".index(
-                character
-            )
-        )
-    return number.bit_length() <= 128
-
-
 def valid_selected_arguments(action, value):
-    if action == "play_tracks":
-        return (
-            isinstance(value, dict)
-            and set(value) == {"track_uris", "shuffle", "library_source", "max_volume"}
-            and isinstance(value["track_uris"], list)
-            and 1 <= len(value["track_uris"]) <= 50
-            and all(canonical_list_track(uri) for uri in value["track_uris"])
-            and type(value["shuffle"]) is bool
-            and value["library_source"] in ("liked", "top_tracks", "recent")
-            and type(value["max_volume"]) is int
-            and 35 <= value["max_volume"] <= 100
-        )
     if not isinstance(action, str) or action not in {
         "play_track",
         "play_context",
@@ -141,7 +115,7 @@ def valid_selected_receipt(
     accepted_key="accepted_selected_content",
     operation_key="start_operation_id",
     volume_key="start_volume_percent",
-    actions=("play_track", "play_context", "play_episode", "play_tracks"),
+    actions=("play_track", "play_context", "play_episode"),
     volume_valid=None,
 ):
     if volume_valid is None:
@@ -278,7 +252,9 @@ class RoomContent:
     accepted_key = "accepted_selected_content"
     operation_key = "start_operation_id"
     volume_key = "start_volume_percent"
-    actions = ("play_track", "play_context", "play_episode", "play_tracks")
+    actions = ("play_track", "play_context", "play_episode")
+    # Offered by Speakers before 0.26.117 (a 50-track list start); accepted in its reply, never offered or sent.
+    retired_actions = ("play_tracks",)
     staging_timeout = STAGING_TIMEOUT_S
     valid_offer = staticmethod(valid_start_offer)
     valid_arguments = staticmethod(valid_selected_arguments)
@@ -484,12 +460,14 @@ class RoomContent:
             or result["physical_result_verified"] is not False
             or not isinstance(result["actions"], list)
             or any(
-                not isinstance(a, str) or a not in self.actions
+                not isinstance(a, str)
+                or a not in (*self.actions, *self.retired_actions)
                 for a in result["actions"]
             )
             or len(result["actions"]) != len(set(result["actions"]))
         ):
             raise CommandRejected("native_start_unavailable")
+        offered = [a for a in result["actions"] if a in self.actions]
         capacity = self.commands.command_sequence < 2**53 - 1
         ready = (
             capacity
@@ -509,7 +487,7 @@ class RoomContent:
             "target": {"kind": "spotify_device", "target_id": target},
             "room_id": room,
             "homepod_id": homepod,
-            "actions": copy.deepcopy(result["actions"]) if ready else [],
+            "actions": offered if ready else [],
             "status": "ready"
             if ready
             else "awaiting_observation"

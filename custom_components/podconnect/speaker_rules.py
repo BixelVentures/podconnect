@@ -57,7 +57,6 @@ MOVE = "move_existing_session"
 # PodConnect's own action names that are the same thing under PodVoice's name.
 _ALIASES = {
     "play_episode": "play_track",
-    "play_tracks": "play_track",
     "play": "resume",
     "volume_set": "volume",
 }

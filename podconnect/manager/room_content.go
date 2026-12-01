@@ -126,5 +126,13 @@ func roomContentStateHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "content unavailable", 409)
 		return
 	}
-	writeJSON(w, map[string]any{"schema": "podconnect.room_content_state.v1", "ok": true, "start_offer": state.Offer, "actions": state.Actions, "physical_result_verified": false})
+	// A start is one track, episode or context. The engine still offers a list of tracks ("play_tracks"); a list
+	// started that way became a context nothing could follow (K4), so it is not offered to Control.
+	actions := []string{}
+	for _, action := range state.Actions {
+		if action != "play_tracks" {
+			actions = append(actions, action)
+		}
+	}
+	writeJSON(w, map[string]any{"schema": "podconnect.room_content_state.v1", "ok": true, "start_offer": state.Offer, "actions": actions, "physical_result_verified": false})
 }

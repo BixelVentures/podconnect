@@ -1,7 +1,6 @@
 package main
 
 import (
-	"errors"
 	"net/http"
 	"os"
 	"strings"
@@ -153,43 +152,6 @@ func TestReloadAfterLongPauseResumesAtThePausedPosition(t *testing.T) {
 	}
 }
 
-// While a reload runs, the paused engine's bound-state is not read: OwnTone would only refuse it (409) and log it.
-func TestNoBoundStateReadDuringAReload(t *testing.T) {
-	rt := &roomRuntime{}
-	rt.live.st = glStatus{Active: true, Paused: true, SelAlias: 1, trackURI: resumeTrack}
-	quietBoundState = pausedBoundState{}
-	t.Cleanup(func() { quietBoundState = pausedBoundState{} })
-	calls := 0
-	busy := func() ([]byte, error) { calls++; return nil, errors.New("HTTP 409") }
-	release := quietBoundState.hold()
-	if _, err, suppressed := quietBoundState.read(rt, "47226606268305", busy); err == nil || !suppressed || calls != 0 {
-		t.Fatalf("read during a reload: err=%v suppressed=%t calls=%d", err, suppressed, calls)
-	}
-	release()
-	rt.live.st.Paused = false
-	if _, err, _ := quietBoundState.read(rt, "47226606268305", func() ([]byte, error) { calls++; return nil, nil }); err != nil || calls != 1 {
-		t.Fatalf("read after the reload: err=%v calls=%d", err, calls)
-	}
-}
-
-// Green 30 Nov 09:19: during a heal the engine already plays while OwnTone is not started yet; a hold keeps
-// bound-state unread then too (three OwnTone 409s were logged on the resume path).
-func TestNoBoundStateReadWhileAHealedEnginePlays(t *testing.T) {
-	rt := &roomRuntime{}
-	rt.live.st = glStatus{Active: true, SelAlias: 1, trackURI: resumeTrack}
-	quietBoundState = pausedBoundState{}
-	t.Cleanup(func() { quietBoundState = pausedBoundState{} })
-	calls := 0
-	release := quietBoundState.hold()
-	if _, err, suppressed := quietBoundState.read(rt, "47226606268305", func() ([]byte, error) {
-		calls++
-		return nil, errors.New("HTTP 409")
-	}); err == nil || !suppressed || calls != 0 {
-		t.Fatalf("read during a heal: err=%v suppressed=%t calls=%d", err, suppressed, calls)
-	}
-	release()
-}
-
 // The room-control reply for a healing resume comes well inside Control's HTTP timeout (9 s): a heal is never
 // reported as a failure (Green 30 Nov 09:19: HA answered 500 at 4 s, then the music played).
 func TestHealingResumeRepliesBeforeControlTimesOut(t *testing.T) {
@@ -270,39 +232,27 @@ func TestWatchdogReloadsANotStreamingRoomOnceThenPausesHonestly(t *testing.T) {
 	}
 }
 
-// While the engine is paused, OwnTone's bound-state is read once: a refusal
-// for the same paused state is not asked again (OwnTone logged a 409 every
-// 2 s for 54 min), and it is read again as soon as the engine plays.
-func TestNoBoundStatePollingWhilePaused(t *testing.T) {
+// A paused or stopped engine has no HomePod session (a pause stops OwnTone), so
+// its route is never asked of OwnTone: no refused read to repeat, no 409 line
+// (Green 29 Nov: a 409 every 2 s for 54 min). A playing engine's route is read.
+func TestPausedEngineRouteIsNotRead(t *testing.T) {
 	rt := &roomRuntime{}
-	rt.live.st = glStatus{Active: true, Paused: true, SelAlias: 1, trackURI: resumeTrack}
-	quietBoundState = pausedBoundState{}
-	t.Cleanup(func() { quietBoundState = pausedBoundState{} })
-	out := captureLog(t)
-	calls := 0
-	busy := func() ([]byte, error) { calls++; return nil, errors.New("HTTP 409") }
-	for i := 0; i < 30; i++ {
-		if _, err, _ := quietBoundState.read(rt, "47226606268305", busy); err == nil {
-			t.Fatal("a refused read reported success")
+	for _, tc := range []struct {
+		st     glStatus
+		paused bool
+	}{
+		{glStatus{Active: true, Paused: true}, true},
+		{glStatus{Active: true, Stopped: true}, true},
+		{glStatus{Active: true}, false},
+		{glStatus{}, false},
+	} {
+		rt.live.st = tc.st
+		if pausedEngine(rt) != tc.paused {
+			t.Fatalf("%+v: paused=%t", tc.st, !tc.paused)
 		}
 	}
-	if calls != 1 {
-		t.Fatalf("paused room asked OwnTone %d times, want once", calls)
-	}
-	if n := strings.Count(out.String(), "bound-state refused while the engine is paused"); n != 1 {
-		t.Fatalf("logged %d times, want once per state change", n)
-	}
-	rt.live.st.Paused = false // resume: read every time again
-	quietBoundState.read(rt, "47226606268305", busy)
-	quietBoundState.read(rt, "47226606268305", busy)
-	if calls != 3 {
-		t.Fatalf("playing room reads = %d, want every read", calls-1)
-	}
-	rt.live.st.Paused = true // a new pause is a new state: one read again
-	quietBoundState.read(rt, "47226606268305", busy)
-	quietBoundState.read(rt, "47226606268305", busy)
-	if calls != 4 {
-		t.Fatalf("new pause reads = %d, want one", calls-3)
+	if pausedEngine(nil) {
+		t.Fatal("no runtime counted as paused")
 	}
 }
 

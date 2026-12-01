@@ -424,9 +424,10 @@ func roomQueueStateHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	stateBody, _ := json.Marshal(map[string]any{"native_owner": n.Owner, "writer_proof": n.Writer})
-	raw, err, quiet := quietBoundState.read(claim.RT, scope.Homepod, func() ([]byte, error) {
-		return roomQueueRPC(ctx, claim.RT.room.OwnTone, http.MethodPost, "/api/outputs/"+url.PathEscape(scope.Homepod)+"/transport/bound-state", stateBody, false)
-	})
+	quiet := pausedEngine(claim.RT)
+	if !quiet {
+		raw, err = roomQueueRPC(ctx, claim.RT.room.OwnTone, http.MethodPost, "/api/outputs/"+url.PathEscape(scope.Homepod)+"/transport/bound-state", stateBody, false)
+	}
 	var o outputRoomQueueState
 	// The queue is the engine's own (its Connect state: what plays and what comes next). OwnTone's output only
 	// gates a jump: while it has no session (paused = OwnTone stopped, a resume still healing) the queue is

@@ -1457,6 +1457,9 @@ func startRoomBridge(room *Room) {
 		return
 	}
 	go runGLEvents(room, &rt.live, rt.stop)
+	if room.Idx == 0 {
+		go runOwnToneEvents(room.OTWSPort, rt.stop)
+	}
 	go roomBridge(room, &rt.tonePlaying, &rt.live, &rt.att)
 	startRoomWatchdog(rt)
 }

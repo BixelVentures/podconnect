@@ -237,9 +237,7 @@ func readRoomTransportState(ctx context.Context, s roomTransportScope) (startCla
 		return claim, n, o, startRouteUnknown, errTransportReceiver
 	}
 	boundState, _ := json.Marshal(map[string]any{"native_owner": n.Identity})
-	raw, err, _ = quietBoundState.read(claim.RT, s.Homepod, func() ([]byte, error) {
-		return roomTransportRPC(ctx, claim.RT.room.OwnTone, http.MethodPost, "/api/outputs/"+url.PathEscape(s.Homepod)+"/transport/bound-state", boundState)
-	})
+	raw, err = roomTransportRPC(ctx, claim.RT.room.OwnTone, http.MethodPost, "/api/outputs/"+url.PathEscape(s.Homepod)+"/transport/bound-state", boundState)
 	if err != nil || decodeQueueManagerJSON(raw, &o) != nil || o.Schema != "podconnect.output_transport_state.v2" || !o.OK || o.Physical || o.Busy || o.StartOwned && o.CleanAbsent || !validOutputTransportIdentity(o.Identity, s.Homepod) || o.Identity.InputDigest != configuredTransportInput(claim) || !validTransportActions(o.Actions) || !transportRouteClaimSnapshotCurrent(claim, s) {
 		return claim, n, o, startRouteUnknown, errTransportOutput
 	}

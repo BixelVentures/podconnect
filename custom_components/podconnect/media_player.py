@@ -14,7 +14,6 @@ import math
 import re
 import time
 
-import voluptuous as vol
 from aiohttp import ClientError
 from homeassistant.components.media_player import (
     BrowseMedia,
@@ -27,9 +26,7 @@ from homeassistant.components.media_player import (
 )
 from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
-from homeassistant.helpers import entity_platform
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -146,17 +143,6 @@ async def async_setup_entry(
         except (SpeakersError, ClientError, TimeoutError):
             pass  # An unavailable catalogue cannot grant a selection.
     known: set[str] = set()
-
-    # Taste/history "play something I like" tool for an AI assist (and the UI): play the user's
-    # Liked Songs, top tracks, or recently played on a speaker. Additive — doesn't touch playback.
-    entity_platform.async_get_current_platform().async_register_entity_service(
-        "play_from_library",
-        {
-            vol.Required("source"): vol.In(["liked", "top_tracks", "recent"]),
-            vol.Optional("shuffle", default=False): cv.boolean,
-        },
-        "async_play_from_library",
-    )
 
     engine: dict[str, str | None] = {"id": None}
     identity_task: list[asyncio.Task] = []
@@ -726,12 +712,6 @@ class PodConnectMediaPlayer(
         self,
         uri: str,
         source,
-        *,
-        track_uris=None,
-        shuffle=False,
-        library_source=None,
-        library_account=None,
-        native_identity=None,
     ) -> bool:
         """Admit selected tracks or contexts through the exact room-content owner."""
         from .commands import CommandRejected
@@ -763,7 +743,6 @@ class PodConnectMediaPlayer(
                 or data.speakers is not speakers
                 or data.commands is not commands
                 or hass.config_entries.async_get_entry(self._entry_id) is not entry
-                or (library_account is not None and entry.unique_id != library_account)
                 or self._device_id != target
                 or any(
                     now is not expected
@@ -783,8 +762,6 @@ class PodConnectMediaPlayer(
         try:
             native_id = await speakers.start_identity()
             owned()
-            if native_identity is not None and native_id != native_identity:
-                raise HomeAssistantError("Native library identity changed")
             if target != native_id:
                 return False
             if commands is None:
@@ -793,15 +770,7 @@ class PodConnectMediaPlayer(
             self._optimistic_shuffle = None
             self._optimistic_repeat = None
             self._optimistic_poll_floor = None
-            if track_uris is not None:
-                action = "play_tracks"
-                content_args = {
-                    "track_uris": list(track_uris),
-                    "shuffle": shuffle,
-                    "library_source": library_source,
-                    "max_volume": 100,
-                }
-            elif re.fullmatch(r"spotify:track:[A-Za-z0-9]{22}", uri):
+            if re.fullmatch(r"spotify:track:[A-Za-z0-9]{22}", uri):
                 action, key = "play_track", "track_uri"
                 content_args = {key: uri, "max_volume": 100}
             elif re.fullmatch(r"spotify:episode:[A-Za-z0-9]{22}", uri):
@@ -983,126 +952,6 @@ class PodConnectMediaPlayer(
                     async_execution_guard=native_ready,
                 )
             )
-
-    async def async_play_from_library(self, source: str, shuffle: bool = False) -> None:
-        """Play one of the user's own collections on THIS device — the AI tool for "play something
-        I like" / "play my recent". source: liked | top_tracks | recent. Fetches the tracks and
-        plays their URIs (up to 50); optional shuffle."""
-        from .observations import current
-        from .room_content import canonical_list_track
-        from .speakers import SpeakersError
-
-        if source not in {"liked", "top_tracks", "recent"} or type(shuffle) is not bool:
-            raise HomeAssistantError("Invalid library selection")
-        await self._rules("play_tracks")
-        hass = self.coordinator.hass
-        data = current(hass, self._entry_id)
-        coordinator, api = self.coordinator, self.coordinator.api
-        entry, target = coordinator.config_entry, self._device_id
-        account, epoch, poll = (
-            entry.unique_id,
-            coordinator.owner_epoch,
-            coordinator.poll_sequence,
-        )
-        speakers, commands = data.speakers, data.commands
-        binding_owner = (data.session, data.observations, api._session, api._web)
-        captured = (
-            data,
-            coordinator,
-            api,
-            speakers,
-            commands,
-            entry,
-            target,
-            epoch,
-            poll,
-            binding_owner,
-        )
-
-        def owned():
-            current(hass, self._entry_id, data)
-            if (
-                data.coordinator is not coordinator
-                or self.coordinator is not coordinator
-                or data.api is not api
-                or coordinator.api is not api
-                or data.speakers is not speakers
-                or data.commands is not commands
-                or hass.config_entries.async_get_entry(self._entry_id) is not entry
-                or entry.unique_id != account
-                or not account
-                or self._device_id != target
-                or coordinator.owner_epoch != epoch
-                or any(
-                    now is not before
-                    for now, before in zip(
-                        (data.session, data.observations, api._session, api._web),
-                        binding_owner,
-                    )
-                )
-            ):
-                raise HomeAssistantError("PodConnect library owner changed")
-
-        owned()
-        native_identity = None
-        if speakers is not None:
-            try:
-                native_identity = await speakers.start_identity()
-            except SpeakersError as err:
-                raise HomeAssistantError("Native library identity unavailable") from err
-            owned()
-        try:
-            if source == "liked":
-                items = await api.saved_tracks()
-            elif source == "top_tracks":
-                items = await api.top_tracks()
-            else:
-                items = await api.recently_played()
-        except SpotifyApiError as err:
-            raise HomeAssistantError("Could not read Spotify library") from err
-        owned()
-        if not isinstance(items, list) or not items:
-            raise HomeAssistantError("No playable tracks in Spotify library")
-        selected = items[:50]
-        if any(
-            not isinstance(row, dict) or not canonical_list_track(row.get("uri"))
-            for row in selected
-        ):
-            raise HomeAssistantError("Invalid Spotify library tracks")
-        uris = [row["uri"] for row in selected]
-        # The library response is metadata, not an execution offer. A routine
-        # poll may advance while reading it; admit once against the current
-        # observation only after the original account/owner checks above.
-        captured = (*captured[:8], coordinator.poll_sequence, binding_owner)
-        if await self._native_selected_content(
-            "",
-            captured,
-            track_uris=uris,
-            shuffle=shuffle,
-            library_source=source,
-            library_account=account,
-            native_identity=native_identity,
-        ):
-            return
-        owned()
-        if shuffle:
-            await self._send(api.set_shuffle(True, target))
-            owned()
-        guard, native_ready = start_guards(
-            self.coordinator.hass,
-            self._entry_id,
-            self.coordinator.config_entry.runtime_data,
-            self._device_id,
-            expected_api=self.coordinator.api,
-        )
-        await self._send(
-            api.play(
-                target,
-                uris=uris,
-                execution_guard=guard,
-                async_execution_guard=native_ready,
-            )
-        )
 
     async def _search_top_uri(self, query: str, media_type: str | None) -> str | None:
         """Use the first playable Spotify search result, preserving provider order."""

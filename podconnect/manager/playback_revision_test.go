@@ -28,53 +28,38 @@ type revisionHTTPFixture struct {
 	next         uint64
 	seekPosition int
 	holdRoute    func(context.Context)
+	account      string // the engine's logged-in account ("" = the scope's)
 	close        chan struct{}
 }
 
 func newRevisionHTTPFixture(t *testing.T, wait time.Duration) *revisionHTTPFixture {
 	t.Helper()
-	released, scope, native, route := releasedRoomRouteFixture(t)
+	released, scope, _, route := releasedRoomRouteFixture(t)
 	f := &revisionHTTPFixture{scope: scope, live: &released.rt.live, route: *route, close: make(chan struct{})}
 	oldRPC := roomTransportRPC
 	t.Cleanup(func() { roomTransportRPC = oldRPC })
+	// The revision reads only the engine's own /status (its account). Any other
+	// call, an OwnTone route probe included, counts as an unexpected effect.
 	roomTransportRPC = func(ctx context.Context, _ string, method, path string, body []byte) ([]byte, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		switch {
-		case method == http.MethodGet && strings.HasPrefix(path, "/player/room_transport/bound-state?"):
-			query, _ := url.ParseQuery(strings.SplitN(path, "?", 2)[1])
-			if query.Get("account_user_id") != scope.Account || query.Get("target_id") != scope.Target ||
-				query.Get("room_id") != scope.Room || query.Get("homepod_id") != scope.Homepod {
-				return nil, fmt.Errorf("foreign scope")
-			}
-			return json.Marshal(receiverTransportState{
-				Schema: "podconnect.native_room_transport_state.v2", Ready: true,
-				Identity: *native, Actions: []string{"pause"},
-			})
-		case method == http.MethodPost && path == "/api/outputs/42/transport/bound-state":
-			var request struct {
-				Owner roomTransportIdentity `json:"native_owner"`
-			}
-			if json.Unmarshal(body, &request) != nil || request.Owner != *native {
-				return nil, fmt.Errorf("foreign native proof")
-			}
-			f.reads.Add(1)
-			f.mu.Lock()
-			hold := f.holdRoute
-			current := f.route
-			f.mu.Unlock()
-			if hold != nil {
-				hold(ctx)
-			}
-			return json.Marshal(outputTransportState{
-				Schema: "podconnect.output_transport_state.v2", OK: true,
-				Identity: current, Actions: []string{"pause"}, StartOwned: true,
-			})
-		default:
+		if method != http.MethodGet || path != "/status" {
 			f.writes.Add(1)
-			return nil, fmt.Errorf("unexpected effect RPC")
+			return nil, fmt.Errorf("unexpected RPC %s %s", method, path)
 		}
+		f.reads.Add(1)
+		f.mu.Lock()
+		hold := f.holdRoute
+		account := f.account
+		f.mu.Unlock()
+		if hold != nil {
+			hold(ctx)
+		}
+		if account == "" {
+			account = scope.Account
+		}
+		return json.Marshal(map[string]any{"username": account, "device_id": scope.Target})
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/state", func(w http.ResponseWriter, r *http.Request) {
@@ -257,8 +242,9 @@ func TestPlaybackRevisionHTTPOldPhaseAndRouteBaseline(t *testing.T) {
 	old := f.source()
 	f.live.retirePhase(old)
 	code, _, err := f.request(ctx, http.MethodGet, initial.Cursor, nil)
-	if err != nil || code != 409 {
-		t.Fatalf("retired phase remained available: %d %v", code, err)
+	// A retired source (the engine's event stream reconnecting) is waited out, not refused.
+	if err != nil || code != 204 {
+		t.Fatalf("retired phase was answered: %d %v", code, err)
 	}
 	if _, ok := f.live.beginPhase(glSource{run: old.run, stop: old.stop}); !ok {
 		t.Fatal("new phase unavailable")
@@ -272,13 +258,25 @@ func TestPlaybackRevisionHTTPOldPhaseAndRouteBaseline(t *testing.T) {
 	if err != nil || code != 204 {
 		t.Fatalf("old phase event woke current route: %d %v", code, err)
 	}
+	// The HomePod's AirPlay session is not part of the scope: a new OwnTone
+	// session alone is an ordinary change in the same scope, not a new baseline.
 	f.mu.Lock()
 	f.route.Session = "3"
 	f.mu.Unlock()
 	f.track(false)
-	code, moved, err := f.request(ctx, http.MethodGet, fresh.Cursor, nil)
-	if err != nil || code != 200 || moved.Changed || moved.Cursor == fresh.Cursor || f.writes.Load() != 0 {
-		t.Fatalf("new output session crossed the old cursor: %d %+v %v", code, moved, err)
+	code, same, err := f.request(ctx, http.MethodGet, fresh.Cursor, nil)
+	if err != nil || code != 200 || !same.Changed || f.writes.Load() != 0 {
+		t.Fatalf("an OwnTone session change re-based the cursor: %d %+v %v", code, same, err)
+	}
+	// A room move (a new alias binding) is a new scope: a fresh baseline.
+	status := f.live.Get()
+	binding := *status.AliasBinding
+	binding.Incarnation += "-moved"
+	status.AliasBinding = &binding
+	f.live.set(status)
+	code, moved, err := f.request(ctx, http.MethodGet, same.Cursor, nil)
+	if err != nil || code != 200 || moved.Changed || moved.Cursor == same.Cursor || f.writes.Load() != 0 {
+		t.Fatalf("a room move crossed the old cursor: %d %+v %v", code, moved, err)
 	}
 }
 
@@ -299,7 +297,6 @@ func TestPlaybackRevisionHTTPInputCapacityAndCancellation(t *testing.T) {
 		{http.MethodGet, "bad", nil, 400},
 		{http.MethodGet, strings.Repeat("b", 32) + ":18446744073709551616", nil, 400},
 		{http.MethodGet, "seed", url.Values{"target_id": {f.scope.Target}, "account_user_id": {f.scope.Account, "extra"}}, 400},
-		{http.MethodGet, "seed", url.Values{"target_id": {f.scope.Target}, "account_user_id": {"foreign"}}, 409},
 	} {
 		if code, _, err := f.request(ctx, tc.method, tc.cursor, tc.query); err != nil || code != tc.want {
 			t.Fatalf("invalid/read request: got %d want %d %v", code, tc.want, err)
@@ -477,48 +474,81 @@ func TestPlaybackRevisionHTTPPauseSupersedesHeldSameOwnerProbe(t *testing.T) {
 	}
 }
 
-type playbackRevisionProbeContext struct {
-	context.Context
-	onErr func()
-}
-
-func (ctx *playbackRevisionProbeContext) Err() error {
-	if hook := ctx.onErr; hook != nil {
-		ctx.onErr = nil
-		hook()
-	}
-	return ctx.Context.Err()
-}
-
-func TestPlaybackRevisionRetiresBetweenOwnerProbes(t *testing.T) {
+// An event that lands while the engine's account is read is never answered
+// from the older snapshot: the read reports waiting on a wake that has already
+// fired, so the caller reads again at once.
+func TestPlaybackRevisionEventDuringAccountReadReadsAgain(t *testing.T) {
 	f := newRevisionHTTPFixture(t, playbackRevisionWait)
-	ctx := &playbackRevisionProbeContext{Context: context.Background()}
 	f.mu.Lock()
 	f.holdRoute = func(context.Context) {
 		f.mu.Lock()
 		f.holdRoute = nil
 		f.mu.Unlock()
 		f.transportEvent("paused")
-		// The owner check calls Err after it captures the first after-snapshot.
-		// Replace the phase before the retry can acquire its next before-snapshot.
-		ctx.onErr = func() {
-			old := f.source()
-			f.live.retirePhase(old)
-			if _, ok := f.live.beginPhase(glSource{run: old.run, stop: old.stop}); !ok {
-				t.Fatal("could not replace source phase")
-			}
-		}
 	}
 	f.mu.Unlock()
+	_, wake, _, read := currentPlaybackRevision(context.Background(), f.scope.Target, f.scope.Account)
+	if read != revisionWaiting || f.reads.Load() != 1 {
+		t.Fatalf("an event during the read was answered: read=%d reads=%d", read, f.reads.Load())
+	}
+	select {
+	case <-wake:
+	default:
+		t.Fatal("the reader would wait for another event although one already came")
+	}
+	if _, _, _, read := currentPlaybackRevision(context.Background(), f.scope.Target, f.scope.Account); read != revisionReady || f.writes.Load() != 0 {
+		t.Fatalf("the next read was not ready: %d", read)
+	}
+}
 
-	if _, _, _, ok := currentPlaybackRevision(ctx, f.scope.Target, f.scope.Account); ok || f.reads.Load() != 1 {
-		t.Fatalf("retired request crossed into a new phase: valid=%t route reads=%d", ok, f.reads.Load())
+// Green 30 Nov: while the room was paused (no HomePod session) or moving (no
+// bound alias), every wait was answered 409 at once and Control asked again
+// every 2 s. Now the wait holds until the next engine event, and it never
+// asks OwnTone for the route.
+func TestPlaybackRevisionUnboundEngineWaitsForTheNextEvent(t *testing.T) {
+	f := newRevisionHTTPFixture(t, 2*time.Second)
+	ctx := context.Background()
+	_, initial, _ := f.request(ctx, http.MethodGet, "seed", nil)
+	status := f.live.Get()
+	bound := *status.AliasBinding
+	unbound := bound
+	unbound.Ready = false
+	status.AliasBinding = &unbound
+	f.live.set(status)
+	done := make(chan int, 1)
+	started := time.Now()
+	go func() {
+		code, _, err := f.request(ctx, http.MethodGet, initial.Cursor, nil)
+		if err != nil {
+			t.Error(err)
+		}
+		done <- code
+	}()
+	select {
+	case code := <-done:
+		t.Fatalf("an unbound engine answered at once (%d) instead of waiting", code)
+	case <-time.After(150 * time.Millisecond):
 	}
-	if code, baseline, err := f.request(context.Background(), http.MethodGet, "seed", nil); err != nil || code != 200 || baseline.Changed {
-		t.Fatalf("new request could not establish a clean baseline: %d %+v %v", code, baseline, err)
+	// The move completes: the engine's alias event binds the room again.
+	f.live.mu.Lock()
+	f.live.st.AliasBinding = &bound
+	f.live.aliasRevision++
+	f.live.signalPlaybackRevisionLocked()
+	f.live.mu.Unlock()
+	if code := <-done; code != 200 || time.Since(started) > time.Second || f.writes.Load() != 0 {
+		t.Fatalf("the bound engine was not answered on its event: %d after %s", code, time.Since(started))
 	}
-	if f.writes.Load() != 0 {
-		t.Fatal("revision probes dispatched an effect")
+}
+
+// Another Spotify login on the speaker never wakes this account; it waits, it
+// is not refused (no 409 for the caller to repeat).
+func TestPlaybackRevisionOtherAccountWaits(t *testing.T) {
+	f := newRevisionHTTPFixture(t, 80*time.Millisecond)
+	f.mu.Lock()
+	f.account = "someone-else"
+	f.mu.Unlock()
+	if code, _, err := f.request(context.Background(), http.MethodGet, "seed", nil); err != nil || code != 204 {
+		t.Fatalf("another account was answered: %d %v", code, err)
 	}
 }
 
