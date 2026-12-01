@@ -1456,7 +1456,7 @@ def register_command_services(hass):
         **command_schema,
         **room_identity,
         vol.Required("action"): vol.In(
-            ("play_track", "play_context", "play_episode", "play_tracks")
+            ("play_track", "play_context", "play_episode")
         ),
         vol.Required("start_offer"): dict,
     }

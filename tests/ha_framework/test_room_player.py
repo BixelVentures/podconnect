@@ -9,6 +9,8 @@ from aiohttp import web
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry, entity_registry
 
+from custom_components.podconnect.room_player import ROOM_POLL
+
 
 class RoomPlayerFrameworkTests(unittest.IsolatedAsyncioTestCase):
     engine_identity = "spotify-one"
@@ -92,6 +94,11 @@ class RoomPlayerFrameworkTests(unittest.IsolatedAsyncioTestCase):
 
     def controls(self):
         return [body for method, path, body, _ in self.calls if path == "/api/room-control"]
+
+    async def test_a_speakers_without_room_events_is_read_on_the_timer(self):
+        # Speakers before 0.26.117 sends no rooms revision: the rows are read every ROOM_POLL, as before.
+        status = self.hass.config_entries.async_get_entry("account-alpha").runtime_data.rooms
+        self.assertEqual(status.update_interval, ROOM_POLL)
 
     async def test_every_configured_room_is_one_entity(self):
         for room_id in ("room-alpha", "room-beta"):
@@ -224,14 +231,14 @@ class RoomPlayerFrameworkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self._read_rooms()).attributes["podconnect_revision"], before)
 
         started, gate = asyncio.Event(), asyncio.Event()
-        real = status.speakers.rooms
+        real = status.speakers.rooms_read
 
-        async def slow_rooms():
+        async def slow_rooms(*args, **kwargs):
             started.set()
             await gate.wait()
-            return await real()
+            return await real(*args, **kwargs)
 
-        with unittest.mock.patch.object(status.speakers, "rooms", slow_rooms):
+        with unittest.mock.patch.object(status.speakers, "rooms_read", slow_rooms):
             stale = asyncio.ensure_future(status.async_refresh())
             await started.wait()
             status.acknowledge("room-alpha")

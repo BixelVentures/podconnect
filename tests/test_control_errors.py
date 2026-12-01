@@ -70,25 +70,6 @@ class ControlErrorTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(entity._optimistic_playing)
 
 
-    async def test_library_errors_and_empty_results_do_not_play(self):
-        for result in (SpotifyApiError('HTTP 403'), []):
-            entity = Mock()
-            _, runtime, _, _ = services()
-            entity.coordinator = runtime.coordinator
-            entity._entry_id, entity._device_id = "account-A", "entity-device"
-            entity._command_generation = 0
-            entity.coordinator.poll_sequence = 0
-            entity.coordinator.api.saved_tracks = AsyncMock()
-            if isinstance(result, Exception):
-                entity.coordinator.api.saved_tracks.side_effect = result
-            else:
-                entity.coordinator.api.saved_tracks.return_value = result
-            entity._send = AsyncMock()
-            entity._rules = AsyncMock()  # No speaker rules on this account.
-            with self.assertRaises(HomeAssistantError):
-                await load_send('async_play_from_library')(entity, 'liked')
-            entity._send.assert_not_awaited()
-
     async def test_search_errors_propagate(self):
         entity = Mock()
         entity._command_generation = 0

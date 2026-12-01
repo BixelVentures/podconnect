@@ -98,46 +98,31 @@ class RoomContentFrameworkTests(RoomVolumeFrameworkTests):
             data.commands.receipts.pop(request["command_sequence"])
             self.assertEqual((await read())["status"], "unknown")
 
-    async def test_content_library_closed_arguments_and_full_list_replay(self):
+    async def test_a_list_start_is_never_offered_or_accepted(self):
+        """A start is the room START path (one track, episode or context); a list of tracks is not a start.
+
+        Speakers before 0.26.117 still offers »play_tracks«: its reply is read, the action is never offered on.
+        """
         args = {
             "track_uris": ["spotify:track:0" + ch * 21 for ch in "ABA"],
             "shuffle": False,
             "library_source": "liked",
             "max_volume": 35,
         }
-        self.assertTrue(valid_selected_arguments("play_tracks", args))
-        for mutation in (
-            {"track_uris": []},
-            {"track_uris": args["track_uris"] * 17},
-            {"track_uris": ["spotify:track:" + "Z" * 22]},
-            {"shuffle": 0},
-            {"shuffle": None},
-            {"library_source": "playlist"},
-            {"context_uri": ""},
-            {"track_uri": args["track_uris"][0]},
-        ):
-            self.assertFalse(
-                valid_selected_arguments("play_tracks", {**args, **mutation})
-            )
-        boundary = {**args, "track_uris": [args["track_uris"][0]] * 50}
-        self.assertTrue(valid_selected_arguments("play_tracks", boundary))
-        request = self.content_request(action="play_tracks", args=args)
-        original = copy.deepcopy(request)
-        result = await self.content_invoke("prepare_room_selected_content", request)
-        self.assertEqual(result["state"], "staged")
-        request["args"]["track_uris"][0:2] = reversed(
-            request["args"]["track_uris"][0:2]
+        self.assertFalse(valid_selected_arguments("play_tracks", args))
+        self.content_actions = ["play_track", "play_context", "play_tracks"]
+        value = await self.content_invoke(
+            "get_room_content_controls",
+            {
+                "config_entry_id": "account-alpha",
+                "kind": "spotify_device",
+                "target_id": self.content_target,
+                "room_id": "room-beta",
+                "homepod_id": "456",
+            },
         )
-        result = await self.content_invoke("prepare_room_selected_content", request)
-        self.assertEqual(result["state"], "rejected")
-        self.assertEqual(len(self.prepares()), 1)
-        self.assertEqual(self.prepares()[0]["args"], original["args"])
-        result = await self.content_invoke("start_room_selected_content", original)
-        self.assertTrue(result["ok"])
-        self.assertEqual(result["action"], "play_tracks")
-        result = await self.content_invoke("start_room_selected_content", original)
-        self.assertTrue(result["ok"])
-        self.assertEqual(len(self.content_commits()), 1)
+        self.assertEqual(value["actions"], ["play_track", "play_context"])
+        self.assertEqual(self.content_posts, [])
 
     def test_exact_context_kind_arguments_match_native_owner(self):
         for kind in ("playlist", "album", "artist", "show"):

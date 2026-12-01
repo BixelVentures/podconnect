@@ -135,7 +135,11 @@ func (s *roomStore) saveLocked(rf *roomsFile) error {
 	if err := os.WriteFile(tmp, b, 0o644); err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.path)
+	if err := os.Rename(tmp, s.path); err != nil {
+		return err
+	}
+	roomsChanged.signal()
+	return nil
 }
 
 // load returns the current rooms (filled). Triggers first-boot migration if rooms.json is absent.

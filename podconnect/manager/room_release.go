@@ -297,6 +297,21 @@ func roomsStateHandler(w http.ResponseWriter, r *http.Request) {
 		roomsItemHandler(w, r)
 		return
 	}
+	if since := r.Header.Values(roomsRevisionHeader); len(since) > 0 {
+		if includeRelease || r.Method != http.MethodGet || len(since) != 1 {
+			http.Error(w, "rooms wait", http.StatusBadRequest)
+			return
+		}
+		serveRoomsWait(w, r, since[0], roomsWaitTimeout)
+		return
+	}
+	out := roomRows(r, includeRelease)
+	w.Header().Set(roomsRevisionHeader, roomsRevision(out))
+	writeJSON(w, map[string]any{"rooms": out})
+}
+
+// roomRows is what every room reports now: its source, state, track and volume.
+func roomRows(r *http.Request, includeRelease bool) []roomInfo {
 	rooms := loadRooms()
 	// Audio follows the single Spotify engine's active OwnTone route, so the
 	// playing room and its volume come from that route, never from a room's own
@@ -368,7 +383,7 @@ func roomsStateHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, info)
 	}
-	writeJSON(w, map[string]any{"rooms": out})
+	return out
 }
 
 // roomSource is the one room status every client shows: which source owns the room

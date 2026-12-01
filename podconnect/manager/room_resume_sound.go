@@ -163,8 +163,6 @@ func resumeWithSound(primary *Room, t healTicket) error {
 		}
 		return resumeGiveUp(primary, reason)
 	}
-	// OwnTone is started only at the end of a resume: nothing reads its bound-state meanwhile.
-	defer quietBoundState.hold()()
 	before := librespotStatus(base)
 	pausedFor := spotifyPause.pausedFor(time.Now())
 	var snap playbackSnapshot
@@ -267,9 +265,6 @@ func reloadAtPosition(base string, snap playbackSnapshot, t healTicket) bool {
 	if !resumeTrackURI.MatchString(snap.TrackURI) {
 		return false
 	}
-	// The engine is paused on a fresh track while it loads: OwnTone has no session, and a bound-state read would
-	// only be refused (and logged by OwnTone). Nothing reads it until the reload is done.
-	defer quietBoundState.hold()()
 	loaded := false
 	if snap.ContextURI != "" {
 		loaded = enginePost(base, "/player/play", map[string]any{"uri": snap.ContextURI, "skip_to_uri": snap.TrackURI, "paused": true})
@@ -378,77 +373,17 @@ func resumeGiveUp(primary *Room, reason string) error {
 	return fmt.Errorf("resume gave no sound")
 }
 
-// --- bound-state while paused ------------------------------------------------
+// --- the HomePod route of a paused engine ------------------------------------
 
-// pausedBoundState keeps OwnTone's output bound-state quiet while the engine
-// is paused: a suspended or stopped OwnTone has no AirPlay session, so every
-// read answers 409, and OwnTone logs each one (every 2 s from PodView's
-// playback read, every 30 s from its queue read). After one refusal for an
-// unchanged paused engine the answer is known; it is read again as soon as the
-// engine, its track, alias or the output changes.
-type pausedBoundState struct {
-	mu      sync.Mutex
-	refused map[string]bool
-	// Reloads in progress (reloadAtPosition): a paused engine's bound-state is not read meanwhile.
-	holds int
-}
-
-// hold keeps a paused engine's bound-state unread until the returned release is called.
-func (q *pausedBoundState) hold() func() {
-	q.mu.Lock()
-	q.holds++
-	q.mu.Unlock()
-	return func() {
-		q.mu.Lock()
-		q.holds--
-		q.mu.Unlock()
-	}
-}
-
-var quietBoundState pausedBoundState
-
-func pausedBoundStateKey(rt *roomRuntime, homepod string) string {
+// pausedEngine reports an engine that is paused or stopped. A pause stops
+// OwnTone (0.26.111), so its HomePod has no AirPlay session: the room's queue
+// is shown read-only without asking OwnTone for the route (no refused read
+// every time the queue is shown, no OwnTone log line). A jump needs the room to
+// play; a transport command still asks OwnTone, once per tap.
+func pausedEngine(rt *roomRuntime) bool {
 	if rt == nil {
-		return ""
+		return false
 	}
 	gl := rt.live.Get()
-	if !gl.Active || !gl.Paused && !gl.Stopped {
-		return ""
-	}
-	binding := ""
-	if gl.AliasBinding != nil {
-		binding = gl.AliasBinding.RoomID + "/" + gl.AliasBinding.Incarnation
-	}
-	return fmt.Sprintf("%s|%t|%t|%d|%s|%s", homepod, gl.Paused, gl.Stopped, gl.SelAlias, binding, gl.trackURI)
+	return gl.Active && (gl.Paused || gl.Stopped)
 }
-
-// read calls OwnTone's bound-state unless the same paused state was refused
-// already. suppressed reports a skipped call; first reports the first refusal
-// for this state (the one rejection worth a log line).
-func (q *pausedBoundState) read(rt *roomRuntime, homepod string, call func() ([]byte, error)) (raw []byte, err error, suppressed bool) {
-	key := pausedBoundStateKey(rt, homepod)
-	q.mu.Lock()
-	// A hold (a resume or reload in progress) keeps bound-state unread whether the engine already plays or not:
-	// OwnTone has no session until the heal starts it, and each refused read is an OwnTone error line (Green 30
-	// Nov 09:19: three 409s during one heal).
-	if q.holds > 0 || key != "" && q.refused[key] {
-		q.mu.Unlock()
-		return nil, errQuietBoundState, true
-	}
-	q.mu.Unlock()
-	raw, err = call()
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if key == "" || err == nil {
-		// Playing, or answered: the next paused refusal is new again.
-		q.refused = nil
-		return raw, err, false
-	}
-	if !q.refused[key] {
-		log.Printf("output bound-state refused while the engine is paused; not read again until the state changes")
-	}
-	q.refused = map[string]bool{key: true}
-	return raw, err, false
-}
-
-var errQuietBoundState = fmt.Errorf("output bound-state refused for this paused state")

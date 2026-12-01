@@ -6,6 +6,7 @@ source is Spotify or radio. Every control is one direct Speakers call; last comm
 
 from __future__ import annotations
 
+import asyncio
 import time
 from datetime import datetime, timedelta
 
@@ -30,7 +31,11 @@ from .const import DOMAIN, LOGGER
 from .speaker_rules import enforce, room_account
 from .speakers import SpeakersError
 
+# Only for a Speakers without room events (older than 0.26.117, or while it does not answer): then rooms are read
+# this often. A Speakers with events answers a waiting read when a room changes, and nothing polls.
 ROOM_POLL = timedelta(seconds=2)
+# One waiting read lasts at most ~20 s at Speakers; the budget covers it.
+ROOM_WAIT_BUDGET_S = 25
 # A playing room's reported position within this of where its last anchor counted to is the same clock (read
 # jitter); only a real jump (seek, new track, pause, resume) moves media_position_updated_at.
 POSITION_JITTER_S = 1.5
@@ -60,7 +65,12 @@ def room_device_key(room_id: str) -> str:
 
 
 class RoomStatus(DataUpdateCoordinator[dict[str, dict]]):
-    """Speakers' room rows by room id: the one source of room state."""
+    """Speakers' room rows by room id: the one source of room state.
+
+    Speakers sends a revision with the rows. While it does, the rows follow its events: one waiting read at a
+    time, answered when a room changes (an engine or OwnTone event), and no timer. Without a revision (an older
+    Speakers) or while Speakers does not answer, the rows are read every ROOM_POLL instead.
+    """
 
     def __init__(self, hass, entry, speakers) -> None:
         super().__init__(
@@ -80,6 +90,9 @@ class RoomStatus(DataUpdateCoordinator[dict[str, dict]]):
         self._commands_base = time.time_ns() // 1_000_000
         self._commands: dict[str, int] = {}
         self.revisions: dict[str, int] = {}
+        # Speakers' revision of the rows last read, and the task that waits for the next change.
+        self._rooms_revision: str | None = None
+        self._watch = None
 
     def acknowledge(self, room_id: str) -> None:
         """Speakers answered a command for this room: the next read that begins now shows its effect."""
@@ -91,13 +104,51 @@ class RoomStatus(DataUpdateCoordinator[dict[str, dict]]):
     async def _async_update_data(self) -> dict[str, dict]:
         issued = dict(self._commands)
         try:
-            rows = await self.speakers.rooms()
+            rows, revision = await self.speakers.rooms_read()
         except SpeakersError as err:
             raise UpdateFailed(str(err)) from err
+        data = self._publish(issued, rows, revision)
+        self._follow_events()
+        return data
+
+    def _publish(self, issued: dict[str, int], rows: list[dict], revision: str | None) -> dict[str, dict]:
         self.read_at = dt_util.utcnow()
         self.revisions = issued
+        self._rooms_revision = revision
         self._follow_account(rows)
         return {row["id"]: row for row in rows}
+
+    def _follow_events(self) -> None:
+        """Speakers sends room events: wait for them instead of reading on a timer."""
+        if self._rooms_revision is None or (self._watch is not None and not self._watch.done()):
+            return
+        if self.config_entry is None or self.config_entry.pref_disable_polling or self.hass.is_stopping:
+            return  # Automatic updates are off for this entry: rows are read on demand only, as before.
+        self.update_interval = None
+        self._watch = self.config_entry.async_create_background_task(
+            self.hass, self._watch_rooms(), "podconnect room events"
+        )
+
+    async def _watch_rooms(self) -> None:
+        """One waiting read at a time. A change answers it at once; a quiet one ends empty and waits again."""
+        while self._rooms_revision is not None and not self.hass.is_stopping:
+            issued = dict(self._commands)
+            started = self.hass.loop.time()
+            try:
+                reply = await self.speakers.rooms_read(self._rooms_revision, budget=ROOM_WAIT_BUDGET_S)
+            except SpeakersError:
+                # Speakers does not answer (a restart): the next read is a timed one, ROOM_POLL from now; the first
+                # one that brings a revision goes back to events.
+                break
+            if reply is None:
+                if self.hass.loop.time() - started < 1:
+                    await asyncio.sleep(1)  # A quiet wait lasts ~20 s; never a hot loop on a broken server.
+                continue
+            rows, revision = reply
+            self.async_set_updated_data(self._publish(issued, rows, revision))
+        self.update_interval = ROOM_POLL
+        if not self.hass.is_stopping:
+            self._schedule_refresh()
 
     def _follow_account(self, rows: list[dict]) -> None:
         """A room's Spotify music changed (a start, a new track, pause or stop): read the account now.
@@ -240,8 +291,9 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
     def _position_anchor(self) -> tuple[tuple, float, datetime] | None:
         """The room's position as one anchor that moves only when the position jumps (HA's media_position rule).
 
-        Speakers is read every 2 s; a new anchor on every read made the state change every 2 s and, read a little
-        late each time, put the clock a fraction of a second back each time (the panel's timeline stalled).
+        Speakers was read every 2 s; a new anchor on every read made the state change every 2 s and, read a little
+        late each time, put the clock a fraction of a second back each time (the panel's timeline stalled). Rows
+        now come on events, but a read after a command carries the position too: the same clock keeps its anchor.
         """
         position = self._track.get("position_ms")
         read_at = self.coordinator.read_at
@@ -354,9 +406,6 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
             # The account observation follows the start soon, not at its next 10 s poll (transport, moves).
             if data.coordinator is not None:
                 data.coordinator.async_request_account_read()
-
-    async def async_play_from_library(self, source: str, shuffle: bool = False) -> None:
-        raise HomeAssistantError("Library starts run through play_media on a room")
 
 
 async def _search_top_uri(api, query: str, media_type: str | None) -> str:

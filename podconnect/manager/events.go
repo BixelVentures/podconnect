@@ -260,6 +260,13 @@ func (l *glLive) acceptStatus(request glStatusRequest, st glStatus) bool {
 		return false
 	}
 	accepted := false
+	transport, alias := l.transportRevision, l.aliasRevision
+	defer func() {
+		// A status read that changed the engine's state (the event was missed) is a room change too.
+		if l.transportRevision != transport || l.aliasRevision != alias {
+			roomsChanged.signal()
+		}
+	}()
 	if request.wire[0] == l.wireRevision[0] {
 		if st.Active != l.st.Active || st.Paused != l.st.Paused || st.Stopped != l.st.Stopped {
 			l.transportRevision++
@@ -330,6 +337,8 @@ func (l *glLive) applySourceEvent(source glSource, typ string, data map[string]a
 			return
 		}
 		l.applyEventLocked(typ, data)
+		// Every engine event can change what a room reports (/api/rooms waiters).
+		roomsChanged.signal()
 	} else if typ == "connect_transfer" {
 		log.Printf("connect-recovery manager reason=source_retired")
 	}

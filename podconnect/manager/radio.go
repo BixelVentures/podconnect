@@ -247,6 +247,7 @@ func (p *radioPlayer) run(ctx context.Context) {
 	}
 	if p.launch != nil {
 		go p.launch(ctx)
+		go runOwnToneEvents(p.cfg.WSPort, ctx.Done())
 	}
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
@@ -653,6 +654,7 @@ func (p *radioPlayer) setStopped(errText string) {
 	p.state.VolumePercent = nil
 	p.state.Error = errText
 	p.state.Revision++
+	roomsChanged.signal() // the radio's room changes what /api/rooms reports
 	p.stampLocked()
 }
 
@@ -697,6 +699,7 @@ func (p *radioPlayer) execute(ctx context.Context, q radioCommand) (radioState, 
 	p.state.Generation++
 	generation := p.state.Generation
 	p.state.Revision++
+	roomsChanged.signal() // the radio's room changes what /api/rooms reports
 	before := p.state
 	p.mu.Unlock()
 
@@ -707,6 +710,7 @@ func (p *radioPlayer) execute(ctx context.Context, q radioCommand) (radioState, 
 	p.mu.Lock()
 	p.pending = false
 	p.state.Revision++
+	roomsChanged.signal() // the radio's room changes what /api/rooms reports
 	p.stampLocked()
 	result := radioActionResult{Schema: "podconnect.radio-result.v1", ProcessID: p.state.ProcessID, ActionID: q.ActionID, Generation: generation, Terminal: true, Outcome: "committed", err: err}
 	if err != nil {

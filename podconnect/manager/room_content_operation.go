@@ -8,12 +8,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math/big"
 	"net/http"
 	"net/url"
 	"regexp"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 )
@@ -196,24 +194,6 @@ func decodeRoomContentRequest(raw []byte) (roomContentRequest, error) {
 	fields, err := contentFields(raw, "scope", "start_offer", "action", "args")
 	if err != nil || decodeQueueManagerJSON(fields["scope"], &request.Scope) != nil || decodeQueueManagerJSON(fields["start_offer"], &request.Offer) != nil || json.Unmarshal(fields["action"], &request.Action) != nil || !validTransportScope(request.Scope) || !validRoomContentOffer(request.Offer) {
 		return request, fmt.Errorf("invalid content request")
-	}
-	if request.Action == "play_tracks" {
-		args, err := contentFields(fields["args"], "track_uris", "shuffle", "library_source", "max_volume")
-		var uris []string
-		var shuffle *bool
-		var source string
-		var ceiling int
-		if err != nil || json.Unmarshal(args["track_uris"], &uris) != nil || len(uris) < 1 || len(uris) > 50 || json.Unmarshal(args["shuffle"], &shuffle) != nil || shuffle == nil || json.Unmarshal(args["library_source"], &source) != nil || !slices.Contains([]string{"liked", "top_tracks", "recent"}, source) || json.Unmarshal(args["max_volume"], &ceiling) != nil || ceiling < 35 || ceiling > 100 {
-			return request, fmt.Errorf("invalid content arguments")
-		}
-		for _, uri := range uris {
-			id, valid := new(big.Int).SetString(strings.TrimPrefix(uri, "spotify:track:"), 62)
-			if !contentTrackURI.MatchString(uri) || !valid || id.BitLen() > 128 {
-				return request, fmt.Errorf("invalid content track")
-			}
-		}
-		request.Args = map[string]any{"track_uris": uris, "shuffle": *shuffle, "library_source": source, "max_volume": ceiling}
-		return request, nil
 	}
 	key, uriPattern := "track_uri", contentTrackURI
 	if request.Action == "play_context" {

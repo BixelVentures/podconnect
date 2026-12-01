@@ -13,6 +13,8 @@ from aiohttp import ClientError, ClientTimeout
 ROOM_CONTROL_BUDGET_S = 10
 
 PLAYBACK_CURSOR = re.compile(r"^[0-9a-f]{32}:(0|[1-9][0-9]{0,19})$")
+ROOMS_REVISION_HEADER = "X-Podconnect-Rooms-Revision"
+ROOMS_REVISION = re.compile(r"^[0-9a-f]{32}$")
 ROOM_READ_REASONS = frozenset(
     {
         "claim_unavailable",
@@ -302,21 +304,42 @@ class SpeakersClient:
         return result
 
     async def rooms(self) -> list:
-        data = await self._request("GET", "/api/rooms")
-        rows = data.get("rooms") if isinstance(data, dict) else None
-        if not isinstance(rows, list):
-            raise SpeakersError("Invalid configured rooms")
-        seen = set()
-        for row in rows:
-            if (
-                not isinstance(row, dict)
-                or not _text(row.get("id"))
-                or row["id"] in seen
-                or not isinstance(row.get("homepod_id"), str)
-            ):
-                raise SpeakersError("Invalid configured rooms")
-            seen.add(row["id"])
-        return rows
+        return _rooms(await self._request("GET", "/api/rooms"))
+
+    async def rooms_read(self, since: str | None = None, *, budget: int = 5):
+        """The rooms and Speakers' revision of them (None from a Speakers without room events).
+
+        With ``since`` the read waits until a room changes (an engine or OwnTone event) and answers then; a quiet
+        wait ends with None after ~20 s. Rooms are never asked for on a timer while Speakers sends events.
+        """
+        headers = {"Accept": "application/json"}
+        if since is not None:
+            headers[ROOMS_REVISION_HEADER] = since
+            headers["Cache-Control"] = "no-store"
+        try:
+            async with asyncio.timeout(budget):
+                async with self._web.request(
+                    "GET",
+                    self._base + "/api/rooms",
+                    headers=headers,
+                    allow_redirects=False,
+                    timeout=ClientTimeout(total=budget - 1),
+                ) as response:
+                    if since is not None and response.status == 204:
+                        return None
+                    if response.status != 200:
+                        raise SpeakersError(f"Speakers returned HTTP {response.status}")
+                    raw = bytearray()
+                    async for chunk in response.content.iter_chunked(8192):
+                        raw.extend(chunk)
+                        if len(raw) > 65536:
+                            raise SpeakersError("Speakers response exceeds budget")
+                    revision = response.headers.get(ROOMS_REVISION_HEADER)
+                    if revision is not None and not ROOMS_REVISION.fullmatch(revision):
+                        raise SpeakersError("Invalid rooms revision")
+                    return _rooms(json.loads(raw)), revision
+        except (ClientError, TimeoutError, ValueError) as err:
+            raise SpeakersError("Speakers rooms unavailable") from err
 
     async def room_control(
         self,
@@ -762,3 +785,20 @@ def _start_proof(value, room_id, target_id) -> bool:
         and (value["mode"] != "same_session" or binding["room_id"] == room_id)
         and all(_text(binding.get(key)) for key in ("incarnation", "registry"))
     )
+
+
+def _rooms(data) -> list:
+    rows = data.get("rooms") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        raise SpeakersError("Invalid configured rooms")
+    seen = set()
+    for row in rows:
+        if (
+            not isinstance(row, dict)
+            or not _text(row.get("id"))
+            or row["id"] in seen
+            or not isinstance(row.get("homepod_id"), str)
+        ):
+            raise SpeakersError("Invalid configured rooms")
+        seen.add(row["id"])
+    return rows

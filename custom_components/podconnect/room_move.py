@@ -72,6 +72,7 @@ class RoomMove(RoomContent):
     operation_key = "move_operation_id"
     volume_key = "session_volume_percent"
     actions = ("move_existing_session",)
+    retired_actions = ()
     staging_timeout = 8
     valid_offer = staticmethod(valid_move_offer)
     valid_arguments = staticmethod(valid_move_arguments)

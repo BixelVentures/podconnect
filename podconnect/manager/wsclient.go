@@ -48,7 +48,10 @@ type wsConn struct {
 
 // dialWebsocket performs the RFC 6455 §4.1 opening handshake over a plain TCP connection (ws://,
 // not wss:// — this only ever targets localhost go-librespot) and returns a ready wsConn.
-func dialWebsocket(rawURL string) (*wsConn, error) {
+func dialWebsocket(rawURL string) (*wsConn, error) { return dialWebsocketProtocol(rawURL, "") }
+
+// dialWebsocketProtocol is dialWebsocket with a Sec-WebSocket-Protocol (OwnTone's "notify").
+func dialWebsocketProtocol(rawURL, protocol string) (*wsConn, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, err
@@ -84,8 +87,11 @@ func dialWebsocket(rawURL string) (*wsConn, error) {
 		"Upgrade: websocket\r\n" +
 		"Connection: Upgrade\r\n" +
 		"Sec-WebSocket-Key: " + key + "\r\n" +
-		"Sec-WebSocket-Version: 13\r\n" +
-		"\r\n"
+		"Sec-WebSocket-Version: 13\r\n"
+	if protocol != "" {
+		req += "Sec-WebSocket-Protocol: " + protocol + "\r\n"
+	}
+	req += "\r\n"
 	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	if _, err := conn.Write([]byte(req)); err != nil {
 		conn.Close()
@@ -278,6 +284,14 @@ func (c *wsConn) writeControl(opcode byte, payload []byte) error {
 	_, err := c.conn.Write(buf)
 	_ = c.conn.SetWriteDeadline(time.Time{})
 	return err
+}
+
+// WriteText sends one short client TEXT message (OwnTone's notify subscription).
+func (c *wsConn) WriteText(payload []byte) error {
+	if len(payload) > 125 {
+		return fmt.Errorf("wsclient: text message too long")
+	}
+	return c.writeControl(wsOpText, payload)
 }
 
 // Ping sends a client PING (§5.5.2) — the keepalive go-librespot needs (no server heartbeat).

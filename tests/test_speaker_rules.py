@@ -130,7 +130,6 @@ class DecisionTests(unittest.TestCase):
 
     def test_podconnect_action_names_map_to_podvoice_names(self):
         self.assertIsNone(rules.decide(self.rules, "beta", "play_episode"))
-        self.assertIsNone(rules.decide(self.rules, "beta", "play_tracks"))
         self.assertEqual(rules.decide(self.rules, "beta", "play"), rules.DENIED)
         # Shuffle and repeat are not part of today's rules.
         self.assertIsNone(rules.decide(self.rules, "beta", "shuffle"))

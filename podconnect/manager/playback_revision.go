@@ -127,89 +127,91 @@ type playbackRevisionSnapshot struct {
 	wake   <-chan struct{}
 }
 
+// The wake channel is returned also when the revision is not observable now
+// (no bound alias, a retired source): the caller waits for the next engine
+// event instead of answering a refusal it would only be asked again.
 func (l *glLive) playbackRevisionSnapshot() (playbackRevisionSnapshot, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.observeStopLocked()
-	if l.sourceRetired || l.runEpoch == 0 || l.phaseEpoch == 0 || !l.st.AliasBinding.valid() {
-		return playbackRevisionSnapshot{}, false
-	}
 	if l.playbackRevisionWake == nil {
 		l.playbackRevisionWake = make(chan struct{})
 	}
 	intent := glTransportIntent{l.runEpoch, l.phaseEpoch, l.aliasRevision, l.transportRevision, l.st.SelAlias}
-	return playbackRevisionSnapshot{l.st, intent, l.playbackRevision, l.playbackRevisionWake}, true
+	ok := !l.sourceRetired && l.runEpoch != 0 && l.phaseEpoch != 0 && l.st.AliasBinding.valid()
+	return playbackRevisionSnapshot{l.st, intent, l.playbackRevision, l.playbackRevisionWake}, ok
 }
 
 func samePlaybackRevisionSource(a, b glTransportIntent) bool {
 	return a.run == b.run && a.phase == b.phase && a.aliasRevision == b.aliasRevision && a.alias == b.alias
 }
 
-func currentPlaybackRevision(ctx context.Context, target, account string) (playbackRevisionCursor, <-chan struct{}, <-chan struct{}, bool) {
+type playbackRevisionRead int
+
+const (
+	revisionReady   playbackRevisionRead = iota
+	revisionWaiting                      // not observable now: wait for the next engine event
+	revisionGone                         // no such engine here: the caller stops asking
+)
+
+// currentPlaybackRevision is the engine's own revision for the account. It reads
+// only the engine (its in-memory events and its /status account); it never asks
+// OwnTone for the HomePod route, so a paused room or a room move is not a 409
+// that the caller turns into a retry loop (Green 30 Nov: bound-state 409 every 2 s).
+func currentPlaybackRevision(ctx context.Context, target, account string) (playbackRevisionCursor, <-chan struct{}, <-chan struct{}, playbackRevisionRead) {
 	if ctx.Err() != nil || mgr == nil || store == nil {
-		return playbackRevisionCursor{}, nil, nil, false
+		return playbackRevisionCursor{}, nil, nil, revisionGone
 	}
 	primary := primaryRoom()
 	if configuredEngineID(primary) != target {
-		return playbackRevisionCursor{}, nil, nil, false
+		return playbackRevisionCursor{}, nil, nil, revisionGone
 	}
 	runtime := mgr.runtime(primary.ID)
 	if runtime == nil {
-		return playbackRevisionCursor{}, nil, nil, false
+		return playbackRevisionCursor{}, nil, nil, revisionGone
 	}
-	var source glTransportIntent
-	for attempt := range 2 {
-		before, ok := runtime.live.playbackRevisionSnapshot()
-		if !ok || attempt > 0 && !samePlaybackRevisionSource(source, before.intent) {
-			return playbackRevisionCursor{}, nil, nil, false
-		}
-		if attempt == 0 {
-			source = before.intent
-		}
-		selected := roomByID(before.status.AliasBinding.RoomID)
-		if selected == nil || selected.HomepodID == "" {
-			return playbackRevisionCursor{}, nil, nil, false
-		}
-		claim, native, output, err := readRoomTransport(ctx, roomTransportScope{target, selected.ID, selected.HomepodID, account})
-		after, ok := runtime.live.playbackRevisionSnapshot()
-		if !ok || ctx.Err() != nil || !samePlaybackRevisionSource(before.intent, after.intent) {
-			return playbackRevisionCursor{}, nil, nil, false
-		}
-		if after.seq != before.seq {
-			// A native event can supersede a held probe. Only this same source may
-			// receive one fresh owner/route check; a different owner retires it.
-			continue
-		}
-		if err != nil || claim.RT != runtime || claim.Intent != before.intent || after.intent != before.intent {
-			return playbackRevisionCursor{}, nil, nil, false
-		}
-		key, err := playbackRevisionKey()
-		if err != nil {
-			return playbackRevisionCursor{}, nil, nil, false
-		}
-		// The read above joins the exact current OwnTone route, including its input.
-		// A new item may change its input and route revisions within the same output
-		// session, so only stable route custody belongs in the cursor scope.
-		route := output.Identity
-		material, _ := json.Marshal([]any{
-			before.intent.run, before.intent.phase, before.intent.aliasRevision, native.Identity,
-			route.Process, route.Device, route.Incarnation, route.Session, route.Selection, route.InputDigest,
-		})
-		digest := hmac.New(sha256.New, key[:])
-		_, _ = digest.Write(material)
-		scope := hex.EncodeToString(digest.Sum(nil)[:16])
-		return playbackRevisionCursor{scope, before.seq}, before.wake, runtime.stop, true
+	before, ok := runtime.live.playbackRevisionSnapshot()
+	if !ok {
+		return playbackRevisionCursor{}, before.wake, runtime.stop, revisionWaiting
 	}
-	return playbackRevisionCursor{}, nil, nil, false
+	// The engine's logged-in account, read from the engine itself: another
+	// Spotify login on the speaker never wakes this account's reads.
+	engineAccount := currentNativeAccount(ctx, primary.Librespot, target)
+	after, ok := runtime.live.playbackRevisionSnapshot()
+	if ctx.Err() != nil {
+		return playbackRevisionCursor{}, nil, nil, revisionGone
+	}
+	if !ok || after.seq != before.seq || !samePlaybackRevisionSource(before.intent, after.intent) ||
+		engineAccount == "" || canonicalUsernameDigest(engineAccount) != canonicalUsernameDigest(account) {
+		// An event during the read closed before.wake: the caller reads again at once.
+		// Otherwise (another account, no account yet) it waits for the next event.
+		return playbackRevisionCursor{}, before.wake, runtime.stop, revisionWaiting
+	}
+	key, err := playbackRevisionKey()
+	if err != nil {
+		return playbackRevisionCursor{}, nil, nil, revisionGone
+	}
+	binding := before.status.AliasBinding
+	material, _ := json.Marshal([]any{
+		before.intent.run, before.intent.phase, before.intent.aliasRevision,
+		binding.RoomID, binding.Incarnation, binding.Registry, canonicalUsernameDigest(account),
+	})
+	digest := hmac.New(sha256.New, key[:])
+	_, _ = digest.Write(material)
+	scope := hex.EncodeToString(digest.Sum(nil)[:16])
+	return playbackRevisionCursor{scope, before.seq}, before.wake, runtime.stop, revisionReady
 }
 
 func awaitPlaybackRevision(ctx context.Context, target, account string, previous playbackRevisionCursor) (int, playbackRevisionReply) {
 	for {
-		current, wake, stopped, ok := currentPlaybackRevision(ctx, target, account)
-		if !ok {
+		current, wake, stopped, read := currentPlaybackRevision(ctx, target, account)
+		if read == revisionGone {
+			if ctx.Err() != nil {
+				return http.StatusNoContent, playbackRevisionReply{}
+			}
 			return http.StatusConflict, playbackRevisionReply{}
 		}
-		if previous != current {
+		if read == revisionReady && previous != current {
 			return http.StatusOK, playbackRevisionReply{
 				"podconnect.playback_revision.v1",
 				current.scope + ":" + strconv.FormatUint(current.seq, 10),
@@ -222,7 +224,7 @@ func awaitPlaybackRevision(ctx context.Context, target, account string, previous
 		case <-stopped:
 			return http.StatusConflict, playbackRevisionReply{}
 		case <-wake:
-			// Wake is a hint. Prove the live owner and route again before replying.
+			// Wake is a hint. Read the engine again before replying.
 		}
 	}
 }

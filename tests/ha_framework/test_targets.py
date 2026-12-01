@@ -471,26 +471,49 @@ class TargetFrameworkTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status, 401)
 
     async def test_room_choice_refused_before_any_send_is_made_again_and_the_latest_wins(self):
-        """Owner, 30 Nov: »I can't switch speaker« was refused while a start, heal or queue preparation ran."""
+        """Owner, 30 Nov: »I can't switch speaker« was refused while a start, heal or queue preparation ran.
+
+        A refused choice is made again after the next room or account event, never on a timer (Green 30 Nov: the
+        move state was refused every second)."""
         targets = importlib.import_module("custom_components.podconnect.targets")
+        rooms = self.hass.config_entries.async_get_entry("account-alpha").runtime_data.rooms
         calls = []
 
         async def flaky(hass, entry_id, **kwargs):
             calls.append(kwargs["target_id"])
             if len(calls) < 3:
+                # Speakers' room event lands while the choice is refused (the start it waited for finished).
+                rooms.async_update_listeners()
                 raise targets.MoveNotReady("Native move admission unavailable")
             return {"kind": "configured_alias", "target_id": kwargs["target_id"], "accepted_local": True}
 
         data = {"config_entry_id": "account-alpha", "kind": "configured_alias", "target_id": "room-beta"}
-        with (
-            patch.object(targets, "select_playback_source", flaky),
-            patch.object(targets, "MOVE_RETRY_S", 0.01),
-        ):
+        with patch.object(targets, "select_playback_source", flaky):
             result = await self.hass.services.async_call(
                 DOMAIN, "move_playback", data, blocking=True, return_response=True
             )
         self.assertEqual(result["target_id"], "room-beta")
         self.assertEqual(calls, ["room-beta"] * 3)
+
+        # Without an event the same refusal is not asked again; the choice fails when its time is up.
+        calls.clear()
+
+        async def refused(hass, entry_id, **kwargs):
+            calls.append(kwargs["target_id"])
+            raise targets.MoveNotReady("Native move preparation unavailable")
+
+        loop = asyncio.get_running_loop()
+        with (
+            patch.object(targets, "select_playback_source", refused),
+            patch.object(targets, "MOVE_RETRY_BUDGET_S", 0.4),
+        ):
+            started = loop.time()
+            with self.assertRaises(HomeAssistantError):
+                await self.hass.services.async_call(
+                    DOMAIN, "move_playback", data, blocking=True, return_response=True
+                )
+        self.assertEqual(calls, ["room-beta"])
+        self.assertGreaterEqual(loop.time() - started, 0.35)
 
         calls.clear()
         gate = asyncio.Event()
@@ -502,10 +525,7 @@ class TargetFrameworkTests(unittest.IsolatedAsyncioTestCase):
                 raise targets.MoveNotReady("Native move preparation unavailable")
             return {"kind": "configured_alias", "target_id": kwargs["target_id"]}
 
-        with (
-            patch.object(targets, "select_playback_source", blocked),
-            patch.object(targets, "MOVE_RETRY_S", 0.05),
-        ):
+        with patch.object(targets, "select_playback_source", blocked):
             older = asyncio.create_task(
                 self.hass.services.async_call(
                     DOMAIN, "move_playback", data, blocking=True, return_response=True
@@ -516,8 +536,10 @@ class TargetFrameworkTests(unittest.IsolatedAsyncioTestCase):
                 DOMAIN, "move_playback", {**data, "target_id": "room-gamma"}, blocking=True,
                 return_response=True,
             )
-            with self.assertRaises(HomeAssistantError):
-                await older
+            # The newer choice ends the older one's wait at once, not after its 8 s.
+            async with asyncio.timeout(1):
+                with self.assertRaises(HomeAssistantError):
+                    await older
         self.assertEqual(newer["target_id"], "room-gamma")
         self.assertEqual(calls.count("room-beta"), 1)
 
