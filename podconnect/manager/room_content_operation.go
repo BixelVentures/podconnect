@@ -373,6 +373,8 @@ func roomContentOperation(w http.ResponseWriter, r *http.Request, endpoint, offe
 		}
 		record.Dispatched = true
 		record.Result.State = "committing"
+		// A start of new content in the room (reconciler).
+		defer desiredCommand(record.Request.Scope.Room, sourceSpotify, true, "room-content")
 	} else if endpoint == "cancel" {
 		record.Cancelled = true
 	}

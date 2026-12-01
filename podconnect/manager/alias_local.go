@@ -236,6 +236,10 @@ func roomSwitchAt(w http.ResponseWriter, r *http.Request, base string, prepare f
 			w.WriteHeader(http.StatusConflict)
 			return
 		}
+		if r.Method == http.MethodPost {
+			// The first half of a start in that room (reconciler).
+			desiredCommand(body.RoomID, sourceSpotify, true, "room-switch")
+		}
 		if r.Method == http.MethodGet && (idleRead && !reply.IdleOnly || len(reply.Aliases) == 0 || aliasRegistryHash(reply.Aliases) != reply.Binding.Registry) {
 			w.WriteHeader(http.StatusBadGateway)
 			return
