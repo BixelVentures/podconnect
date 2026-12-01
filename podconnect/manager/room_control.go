@@ -50,6 +50,7 @@ func roomControlHandler(w http.ResponseWriter, r *http.Request) {
 		roomControlFail(w, http.StatusNotFound, "", "unknown_room")
 		return
 	}
+	desiredFromRoomControl(room.ID, q.Action, q.Volume, radioOwner.playingOn(room.ID))
 	if radioOwner.playingOn(room.ID) {
 		roomControlRadio(w, r, q)
 		return

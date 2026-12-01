@@ -691,6 +691,7 @@ func (p *radioPlayer) execute(ctx context.Context, q radioCommand) (radioState, 
 	if err != nil {
 		return p.snapshot(), err
 	}
+	desiredFromRadio(q, room, p.snapshot())
 
 	p.op.Lock()
 	defer p.op.Unlock()
@@ -955,6 +956,7 @@ func (managerSpotify) endSession() {
 	rt.freshNative("radio took the speaker", func() {
 		if stopSpotifyOwnTone(base) {
 			log.Printf("radio: Spotify's OwnTone stopped for the radio")
+			reconcileDid(room.ID, "owntone_stop", playerSpotify, "", "radio", true)
 		}
 	})
 }
@@ -1001,11 +1003,13 @@ func readySpotifyOwnToneAfterRadio(base string, takeover bool) {
 	if takeover {
 		if owntoneTransport(base, "play") == nil {
 			log.Printf("radio: Spotify's suspended OwnTone resumed for Spotify")
+			reconcileDid("", "owntone_play", playerSpotify, "", "radio", true)
 		}
 		return
 	}
 	if owntoneStop(base) {
 		log.Printf("radio: Spotify's suspended OwnTone stopped after the radio")
+		reconcileDid("", "owntone_stop", playerSpotify, "", "radio", true)
 	}
 }
 

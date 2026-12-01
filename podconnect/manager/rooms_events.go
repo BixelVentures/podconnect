@@ -136,6 +136,7 @@ func runOwnToneEvents(wsPort int, stop <-chan struct{}) {
 		}
 		backoff = time.Second
 		// Whatever changed while it was not connected is read now.
+		owntoneNotified(wsPort, nil)
 		roomsChanged.signal()
 		closed := make(chan struct{})
 		go func() {
@@ -146,9 +147,11 @@ func runOwnToneEvents(wsPort int, stop <-chan struct{}) {
 			}
 		}()
 		for {
-			if _, err := conn.ReadMessage(); err != nil {
+			msg, err := conn.ReadMessage()
+			if err != nil {
 				break
 			}
+			owntoneNotified(wsPort, msg)
 			roomsChanged.signal()
 		}
 		close(closed)

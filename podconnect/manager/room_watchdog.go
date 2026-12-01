@@ -152,17 +152,21 @@ func (w *roomWatchdog) tick() {
 			w.act.logf("watchdog[%s]: %s for %ds; engine reset skipped (last reset %ds ago)", w.roomID, reason, int(held.Seconds()), int(now.Sub(w.lastReset).Seconds()))
 			// Never a silent "playing": nothing healed it, so the room pauses honestly.
 			if w.act.giveUp != nil {
+				reconcileDid(watchdogRoom(w.roomID, obs), "librespot_pause", "", "", "watchdog", true)
+				reconcileDid(watchdogRoom(w.roomID, obs), "owntone_stop", playerSpotify, "", "watchdog", true)
 				w.act.giveUp(reason)
 			}
 			return
 		}
 		w.lastReset = now
 		w.act.logf("watchdog[%s]: %s for %ds; resetting the room's engines", w.roomID, reason, int(held.Seconds()))
+		reconcileDid(watchdogRoom(w.roomID, obs), "engine_reset", "", "", "watchdog", true)
 		w.act.reset()
 	case held >= watchdogReloadAfter && !w.reloaded && reason == "output_not_streaming" && w.act.reload != nil:
 		w.reloaded = true
 		ok := w.act.reload(obs)
 		w.act.logf("watchdog[%s]: %s for %ds; reloaded the track at its position, sound=%t", w.roomID, reason, int(held.Seconds()), ok)
+		reconcileDid(watchdogRoom(w.roomID, obs), "librespot_load", "", "", "watchdog", ok)
 	case held >= watchdogRebindAfter && !w.rebound:
 		w.rebound = true
 		selected := obs.OutputID != "" && w.act.reselect(obs)
@@ -175,10 +179,19 @@ func (w *roomWatchdog) tick() {
 			resumed = w.act.resume(obs)
 		}
 		w.act.logf("watchdog[%s]: %s for %ds; re-selected=%t re-bound=%t resumed=%t", w.roomID, reason, int(held.Seconds()), selected, bound, resumed)
+		room := watchdogRoom(w.roomID, obs)
+		if obs.OutputID != "" {
+			reconcileDid(room, "select_output", playerSpotify, obs.OutputID, "watchdog", selected)
+		}
+		reconcileDid(room, "rebind_route", "", "", "watchdog", bound)
+		if w.act.resume != nil && obs.State != "play" && obs.OutputID != "" {
+			reconcileDid(room, "owntone_play", playerSpotify, "", "watchdog", resumed)
+		}
 	case held >= watchdogSelectAfter && !w.selected && reason == "output_not_selected":
 		w.selected = true
 		ok := w.act.reselect(obs)
 		w.act.logf("watchdog[%s]: room plays but its output is not selected; selection tick re-selected=%t", w.roomID, ok)
+		reconcileDid(watchdogRoom(w.roomID, obs), "select_output", playerSpotify, obs.OutputID, "watchdog", ok)
 	}
 }
 
@@ -193,6 +206,18 @@ func (w *roomWatchdog) run(stop <-chan struct{}) {
 			w.tick()
 		}
 	}
+}
+
+// watchdogRoom names the room an action is for: the room whose output plays,
+// else the watchdog's own (primary) room.
+func watchdogRoom(roomID string, obs watchdogObservation) string {
+	if reconcileRunning.Load() == nil {
+		return roomID
+	}
+	if id := roomIDForOutput(obs.OutputID); id != "" {
+		return id
+	}
+	return roomID
 }
 
 // --- bound-state 409 signal --------------------------------------------------

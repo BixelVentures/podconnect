@@ -70,6 +70,8 @@ type stateResp struct {
 	// The watchdog's last engine reset in the past 10 minutes: "resumed" the
 	// same playback, or "stopped" when it could not (absent otherwise).
 	Recovery *roomRecovery `json:"recovery,omitempty"`
+	// The desired-state reconciler's counters (shadow mode: it never sends).
+	Reconcile *reconcileCounters `json:"reconcile,omitempty"`
 }
 
 func selectionPath() string { return filepath.Join(dataDir, "selected_output.json") }
@@ -906,6 +908,7 @@ func routeAliasOutputWithGuardOutcome(primaryOwnTone string, aliasId int, live *
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		diagnostic("selection_http_rejected")
 		log.Printf("alias-route: alias %d output selection failed; recovery remains pending", aliasId)
+		reconcileDid(target.ID, "select_output", playerSpotify, devs[idx].ID, "bridge", false)
 		return false, true
 	}
 	if len(protectStart) > 0 && protectStart[0] {
@@ -925,6 +928,7 @@ func routeAliasOutputWithGuardOutcome(primaryOwnTone string, aliasId int, live *
 		}
 	}
 	log.Printf("alias-route: alias %d -> room %q -> HomePod %q", aliasId, target.Name, devs[idx].Name)
+	reconcileDid(target.ID, "select_output", playerSpotify, devs[idx].ID, "bridge", true)
 	return true, true
 }
 
@@ -1087,6 +1091,7 @@ func roomBridge(room *Room, tone *boolFlag, live *glLive, att *attention) {
 					time.Sleep(spotifyStartResumeGrace)
 					if resumeSuspendedSpotifyOwnTone(base, func() bool { g := live.Get(); return g.Active && !g.Paused && !g.Stopped }) {
 						log.Printf("rooms[%s]: Spotify start resumed a suspended OwnTone", room.ID)
+						reconcileDid(bridgeRoomID(live.Get(), room.ID), "owntone_play", playerSpotify, "", "bridge", true)
 					}
 				}(room.OwnTone)
 			}
@@ -1154,7 +1159,9 @@ func roomBridge(room *Room, tone *boolFlag, live *glLive, att *attention) {
 						// The current alias is accepted; never first select primary A.
 						_ = os.Remove(releasedPath(room))
 					} else {
-						if !selectOnOwntoneAt(room.OwnTone, preprimeID) {
+						selected := selectOnOwntoneAt(room.OwnTone, preprimeID)
+						reconcileDid(bridgeRoomID(gl, room.ID), "select_output", playerSpotify, preprimeID, "bridge", selected)
+						if !selected {
 							prevActive = gl.Active
 							time.Sleep(200 * time.Millisecond)
 							continue
@@ -1191,6 +1198,7 @@ func roomBridge(room *Room, tone *boolFlag, live *glLive, att *attention) {
 				if v, id, ok := owntoneOutputVolume(room.OwnTone); ok && id != "" {
 					if level := startLevelForRoomVolume(roomIDForOutput(id), v); abs(v-level) > volTol {
 						setOwntoneOutputVolume(room.OwnTone, id, level)
+						reconcileDidVolume(roomIDForOutput(id), playerSpotify, id, level, "bridge")
 					}
 				}
 			}
@@ -1224,6 +1232,7 @@ func roomBridge(room *Room, tone *boolFlag, live *glLive, att *attention) {
 					level := startLevelForOutput(outputID)
 					if abs(gl.VolPct-level) > volTol {
 						setLibrespotVolumePctOwned(room.Librespot, level)
+						reconcileDidVolume(bridgeRoomID(gl, room.ID), "engine", "", level, "bridge")
 						volCanon = -1
 						prevActive = gl.Active
 						time.Sleep(200 * time.Millisecond)
@@ -1245,10 +1254,12 @@ func roomBridge(room *Room, tone *boolFlag, live *glLive, att *attention) {
 				if vGl && !boundNativeRoute {
 					setLibrespotVolumePctOwned(room.Librespot, vc)
 					log.Printf("volume [%s]: -> Spotify %d%%", room.Name, vc)
+					reconcileDidVolume(bridgeRoomID(gl, room.ID), "engine", "", vc, "bridge")
 				}
 				if vOt && otID != "" && !boundNativeRoute && !live.nativeManualSupported() {
 					setOwntoneOutputVolume(room.OwnTone, otID, vc)
 					log.Printf("volume [%s]: -> HomePod %d%%", room.Name, vc)
+					reconcileDidVolume(bridgeRoomID(gl, room.ID), playerSpotify, otID, vc, "bridge")
 				}
 				// Remember the level only while truly playing — a transferred-away/paused tick reports a
 				// foreign volume we must NOT adopt as "yours" (that's what the re-arm above keys off).
@@ -1285,17 +1296,25 @@ func roomBridge(room *Room, tone *boolFlag, live *glLive, att *attention) {
 					if sg == 1 {
 						action = "resume"
 					}
-					if err := librespotTransport(room.Librespot, action); err != nil {
+					err := librespotTransport(room.Librespot, action)
+					if err != nil {
 						log.Printf("transport [%s]: Spotify %s not acknowledged: %v", room.Name, playWord(sg), err)
 					} else {
 						log.Printf("transport [%s]: -> Spotify %s", room.Name, playWord(sg))
 					}
+					kind := "librespot_pause"
+					if sg == 1 {
+						kind = "librespot_play"
+					}
+					reconcileDid(bridgeRoomID(gl, room.ID), kind, "", "", "bridge", err == nil)
 				} else if so >= 0 {
-					if err := owntoneTransport(room.OwnTone, playWord(so)); err != nil {
+					err := owntoneTransport(room.OwnTone, playWord(so))
+					if err != nil {
 						log.Printf("transport [%s]: HomePod %s not acknowledged: %v", room.Name, playWord(so), err)
 					} else {
 						log.Printf("transport [%s]: -> HomePod %s", room.Name, playWord(so))
 					}
+					reconcileDid(bridgeRoomID(gl, room.ID), "owntone_"+playWord(so), playerSpotify, "", "bridge", err == nil)
 				}
 			}
 			prevActive = gl.Active
@@ -1489,6 +1508,8 @@ func main() {
 	go radioOwner.run(signals)
 	// Session volume: the 35 % start level returns only after 15 min of silence in a room.
 	go sessionVolumeKeeper(signals.Done())
+	// Desired-state reconciler: shadow mode plans and logs, never sends.
+	startReconciler(readReconcileMode(), signals.Done())
 
 	lastCount := -1
 
@@ -1522,6 +1543,9 @@ func main() {
 			resp.Released = fileExists(releasedPath(rm))
 			resp.NowPlaying = nowPlaying(rm.Librespot)
 			resp.Recovery = lastRoomRecovery(rm.ID)
+			if rc := reconcileRunning.Load(); rc != nil {
+				resp.Reconcile = rc.counters()
+			}
 			if gl.HasVol {
 				resp.Volume = gl.VolPct
 			}

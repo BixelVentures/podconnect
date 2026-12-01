@@ -339,6 +339,8 @@ func (l *glLive) applySourceEvent(source glSource, typ string, data map[string]a
 		l.applyEventLocked(typ, data)
 		// Every engine event can change what a room reports (/api/rooms waiters).
 		roomsChanged.signal()
+		// The Spotify app's play, pause and volume are commands (reconciler).
+		queueEngineEvent(typ, l.st)
 	} else if typ == "connect_transfer" {
 		log.Printf("connect-recovery manager reason=source_retired")
 	}
