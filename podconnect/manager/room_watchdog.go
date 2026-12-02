@@ -141,6 +141,11 @@ func (w *roomWatchdog) tick() {
 		w.since, w.selected, w.reloaded, w.rebound, w.resetDone = time.Time{}, false, false, false, false
 		return
 	}
+	if reconcileOwnsAny() && reconcileStandsDown("watchdog", watchdogRoom(w.roomID, obs)) {
+		// single_owner: the reconciler is the only writer for this room.
+		w.since, w.selected, w.reloaded, w.rebound, w.resetDone = time.Time{}, false, false, false, false
+		return
+	}
 	if w.since.IsZero() {
 		w.since = now
 	}

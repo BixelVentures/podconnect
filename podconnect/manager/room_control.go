@@ -121,6 +121,11 @@ func (q roomControlRequest) invalid() string {
 // long pause) stops at its next step when a newer command comes, so a pause
 // pressed meanwhile is never overtaken by the heal (function review 30 Nov §3.3).
 func roomControlSpotify(primary, room *Room, q roomControlRequest) error {
+	// single_owner: the room's volume is local. The HomePod gets it now and
+	// Spotify once, ~1 s after the last change; no gap, no engine round trip.
+	if q.Action == "volume" && reconcileVolumeCommand(room.ID, *q.Volume) {
+		return nil
+	}
 	my := roomControlOrder.gen.Add(1)
 	if q.Action == "resume" {
 		return roomControlResume(primary, room, healTicket(my))

@@ -47,6 +47,8 @@ import (
 const (
 	reconcileModeShadow = "shadow"
 	reconcileModeOff    = "off"
+	// reconcileModeAct is reported (never configured) while single_owner names rooms.
+	reconcileModeAct = "act"
 
 	sourceSpotify = "spotify"
 	sourceRadio   = "radio"
@@ -94,6 +96,11 @@ type desiredRoom struct {
 	Playing bool      `json:"playing"`
 	Volume  int       `json:"volume"` // 0..100, -1 = no wish
 	Since   time.Time `json:"since"`  // last change of source or playing
+
+	// PausePending: the engine reported a pause in an owned room less than
+	// pauseDebounce ago. A Spotify track change is a pause and a play within
+	// ~1 s, so the pause is not a command yet (never persisted).
+	PausePending bool `json:"-"`
 }
 
 func noDesire() desiredRoom { return desiredRoom{Source: sourceNone, Volume: -1} }
@@ -121,12 +128,16 @@ type desiredStore struct {
 	now     func() time.Time
 	logf    func(format string, args ...any)
 	changes atomic.Uint64
+
+	// pausePending holds the engine pauses of owned rooms that are not a
+	// command yet (see pauseDebounce), by room.
+	pausePending map[string]time.Time
 }
 
 func desiredPath() string { return filepath.Join(dataDir, "reconcile_desired.json") }
 
 func newDesiredStore(path string, now func() time.Time, logf func(string, ...any)) *desiredStore {
-	s := &desiredStore{path: path, rooms: map[string]desiredRoom{}, now: now, logf: logf}
+	s := &desiredStore{path: path, rooms: map[string]desiredRoom{}, now: now, logf: logf, pausePending: map[string]time.Time{}}
 	if raw, err := os.ReadFile(path); err == nil {
 		var saved map[string]desiredRoom
 		if json.Unmarshal(raw, &saved) == nil {
@@ -148,6 +159,7 @@ func (s *desiredStore) get(roomID string) desiredRoom {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if d, ok := s.rooms[roomID]; ok {
+		_, d.PausePending = s.pausePending[roomID]
 		return d
 	}
 	return noDesire()
@@ -158,6 +170,7 @@ func (s *desiredStore) snapshot() map[string]desiredRoom {
 	defer s.mu.Unlock()
 	out := make(map[string]desiredRoom, len(s.rooms))
 	for id, d := range s.rooms {
+		_, d.PausePending = s.pausePending[id]
 		out[id] = d
 	}
 	return out
@@ -172,6 +185,7 @@ func (s *desiredStore) command(roomID, source string, playing bool, by string) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	delete(s.pausePending, roomID) // an explicit command decides
 	now := s.now()
 	changed := false
 	if playing {
@@ -197,6 +211,50 @@ func (s *desiredStore) command(roomID, source string, playing bool, by string) {
 	if changed {
 		s.changes.Add(1)
 		s.saveLocked()
+	}
+}
+
+// pendPause holds an engine pause of a room that wants Spotify playing: it
+// becomes a command only when no "playing" follows within pauseDebounce.
+func (s *desiredStore) pendPause(roomID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, ok := s.rooms[roomID]
+	if !ok || d.Source != sourceSpotify || !d.Playing {
+		return
+	}
+	if _, pending := s.pausePending[roomID]; !pending {
+		s.pausePending[roomID] = s.now()
+		s.logf("reconcile[%s] pause pending (a track change plays again within %s)", roomID, pauseDebounce)
+	}
+}
+
+// cancelPause drops a pending pause: "playing" came back (a track change).
+func (s *desiredStore) cancelPause(roomID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, pending := s.pausePending[roomID]; !pending {
+		return false
+	}
+	delete(s.pausePending, roomID)
+	s.logf("reconcile[%s] pause was a track change, not a command", roomID)
+	return true
+}
+
+// commitPauses turns the pauses that held pauseDebounce into commands.
+func (s *desiredStore) commitPauses() {
+	s.mu.Lock()
+	now := s.now()
+	var due []string
+	for id, at := range s.pausePending {
+		if now.Sub(at) >= pauseDebounce {
+			due = append(due, id)
+		}
+	}
+	s.mu.Unlock()
+	sort.Strings(due)
+	for _, id := range due {
+		s.command(id, sourceSpotify, false, "spotify")
 	}
 }
 
@@ -407,6 +465,8 @@ func planReconcile(want desiredRoom, have reconcileHave) reconcileStep {
 		return step("wait", "", "", "unobserved")
 	}
 	switch {
+	case want.Source == sourceSpotify && want.Playing && want.PausePending:
+		return step("wait", "", "", "pause_debounce")
 	case want.Source == sourceSpotify && want.Playing:
 		return planSpotifyPlaying(want, have)
 	case want.Source == sourceSpotify:
@@ -536,6 +596,7 @@ type reconcileRoomPlan struct {
 	committed    string // want + next last logged
 	pending      string
 	pendingSince time.Time
+	since        time.Time // when the committed plan was first seen
 	want         string
 	next         string
 	have         string
@@ -544,6 +605,10 @@ type reconcileRoomPlan struct {
 type reconcileRoomState struct {
 	Want string `json:"want"`
 	Next string `json:"next"`
+	// Owner is "reconciler" for a room the single_owner option names (its
+	// only writer), State "acting", "holding" or "gave_up" there.
+	Owner string `json:"owner,omitempty"`
+	State string `json:"state,omitempty"`
 }
 
 type reconcileCounters struct {
@@ -554,6 +619,9 @@ type reconcileCounters struct {
 	Actual         uint64                        `json:"actual"`
 	DesiredChanges uint64                        `json:"desired_changes"`
 	Sent           uint64                        `json:"sent"` // always 0 in shadow mode
+	Failed         uint64                        `json:"failed,omitempty"`
+	GaveUp         uint64                        `json:"gave_up,omitempty"`
+	Owned          []string                      `json:"owned,omitempty"` // the single_owner rooms
 	Rooms          map[string]reconcileRoomState `json:"rooms"`
 }
 
@@ -566,6 +634,9 @@ type reconciler struct {
 	logf    func(format string, args ...any)
 
 	engineEvents chan engineEvent
+
+	// owners are the rooms the reconciler acts for (nil: shadow everywhere).
+	owners *reconcileOwners
 
 	mu          sync.Mutex
 	plans       map[string]*reconcileRoomPlan
@@ -582,9 +653,13 @@ func newReconciler(mode string, desired *desiredStore, observe func(time.Time, m
 	return &reconciler{mode: mode, desired: desired, observe: observe, now: time.Now, logf: log.Printf, plans: map[string]*reconcileRoomPlan{}, engineEvents: make(chan engineEvent, 64)}
 }
 
-// evaluate plans every room once. Shadow mode only logs and counts.
+// evaluate plans every room once. Shadow mode only logs and counts; a room
+// the single_owner option names gets its step sent (reconcile_act.go).
 func (r *reconciler) evaluate() {
 	r.desired.expire()
+	if r.owners != nil {
+		r.desired.commitPauses()
+	}
 	now := r.now()
 	desired := r.desired.snapshot()
 	haves := r.observe(now, desired)
@@ -593,6 +668,8 @@ func (r *reconciler) evaluate() {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
+	var acts []reconcileAct
+	defer func() { r.dispatch(acts) }() // after the lock is released
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.evaluations++
@@ -615,8 +692,12 @@ func (r *reconciler) evaluate() {
 		}
 		p.have = have.String()
 		key := want.String() + "|" + next.String()
+		owned := r.owners.owns(id)
 		if key == p.committed {
 			p.pending = ""
+			if owned {
+				acts = append(acts, reconcileAct{room: id, want: want, step: next, held: now.Sub(p.since)})
+			}
 			continue
 		}
 		if key != p.pending {
@@ -625,13 +706,16 @@ func (r *reconciler) evaluate() {
 		if now.Sub(p.pendingSince) < reconcileSettle {
 			continue
 		}
-		p.committed, p.pending = key, ""
+		p.committed, p.pending, p.since = key, "", p.pendingSince
 		p.want, p.next = want.String(), next.String()
 		r.planChanges++
 		if next.acts() {
 			r.wouldAct++
 		}
 		r.logf("reconcile[%s] want=%s have=%s next=%s", id, want, have, next)
+		if owned {
+			acts = append(acts, reconcileAct{room: id, want: want, step: next, held: now.Sub(p.since)})
+		}
 	}
 }
 
@@ -662,6 +746,7 @@ func (r *reconciler) counters() *reconcileCounters {
 		}
 		c.Rooms[id] = reconcileRoomState{Want: want, Next: next}
 	}
+	r.owners.count(c)
 	return c
 }
 
@@ -697,6 +782,11 @@ func desiredCommand(roomID, source string, playing bool, by string) {
 
 func desiredVolume(roomID string, volume int, by string) {
 	if rc := reconcileRunning.Load(); rc != nil {
+		// In an owned room the HomePod's own level is checked against the
+		// owner's writes first: its echo is no command.
+		if by == "homepod" && rc.owners.owns(roomID) && !rc.owners.volumeFrom(roomID, volume, volumeByHomePod) {
+			return
+		}
 		rc.desired.volume(roomID, volume, by)
 	}
 }
@@ -753,6 +843,34 @@ func queueEngineEvent(typ string, st glStatus, roomID string) {
 	}
 }
 
+// queueVolumeAction hands an explicit engine volume (the Spotify app's slider
+// or another API caller, never the manager's own write and never a restored
+// level) to the reconciler. Only while single_owner names rooms: it is the
+// owned room's volume command. Called under the live state's lock.
+func queueVolumeAction(data map[string]any, st glStatus, roomID string) {
+	rc := reconcileRunning.Load()
+	if rc == nil || rc.owners == nil {
+		return
+	}
+	origin, _ := data["origin"].(string)
+	process, _ := data["manager_process"].(string)
+	request, _ := data["request_id"].(string)
+	value, ok := numField(data, "value")
+	if origin != "spotify_connect" && origin != "api" || process != "" || request != "" || !ok || value < 0 || value > 100 {
+		return
+	}
+	if st.AliasBinding != nil {
+		binding := *st.AliasBinding
+		st.AliasBinding = &binding
+	}
+	st.HasVol, st.VolPct = true, int(value)
+	select {
+	case rc.engineEvents <- engineEvent{"volume_action", st, roomID}:
+	default:
+		rc.logf("reconcile: engine event volume_action dropped (queue full)")
+	}
+}
+
 // consumeEngineEvents records the queued engine events, one at a time.
 func (r *reconciler) consumeEngineEvents(stop <-chan struct{}) {
 	for {
@@ -784,24 +902,46 @@ func desiredFromEngineEvent(typ string, st glStatus, engineRoomID string) {
 	if rc == nil {
 		return
 	}
-	applyEngineEvent(rc.desired, bridgeRoomID(st, engineRoomID), typ, st, typ == "volume" && duckActive())
+	roomID := bridgeRoomID(st, engineRoomID)
+	owned := rc.owners.owns(roomID)
+	if typ == "volume_action" {
+		// The Spotify app moved the level in an owned room: the owner puts it on
+		// the HomePod now; the engine (and Spotify) already have it.
+		if owned && !duckActive() && rc.desired.get(roomID).Source != sourceRadio && rc.owners.volumeFrom(roomID, st.VolPct, volumeBySpotify) {
+			rc.desired.volume(roomID, st.VolPct, "spotify")
+		}
+		return
+	}
+	applyEngineEvent(rc.desired, roomID, typ, st, typ == "volume" && duckActive(), owned)
 }
 
 // applyEngineEvent records one engine event for roomID (the engine's room).
-func applyEngineEvent(s *desiredStore, roomID, typ string, st glStatus, duck bool) {
+// debounce (an owned room): a pause is a command only when no "playing"
+// follows within pauseDebounce (a track change is pause + play within ~1 s).
+func applyEngineEvent(s *desiredStore, roomID, typ string, st glStatus, duck bool, debounce ...bool) {
 	if roomID == "" {
 		return
 	}
+	held := len(debounce) > 0 && debounce[0]
 	switch typ {
 	case "playing":
+		if held && s.cancelPause(roomID) {
+			return // the same wish as before the track change
+		}
 		s.command(roomID, sourceSpotify, true, "spotify")
 	case "paused", "stopped", "not_playing", "inactive":
 		// A Spotify pause does not undo a newer radio start in the room.
 		if s.get(roomID).Source == sourceSpotify {
+			if held && typ != "inactive" && s.get(roomID).Playing {
+				s.pendPause(roomID)
+				return
+			}
 			s.command(roomID, sourceSpotify, false, "spotify")
 		}
 	case "volume":
-		if st.HasVol && !duck && s.get(roomID).Source != sourceRadio {
+		// An owned room takes only explicit volume actions as wishes: a generic
+		// volume event also carries a restored or remembered level (often 100 %).
+		if st.HasVol && !duck && !held && s.get(roomID).Source != sourceRadio {
 			s.volume(roomID, st.VolPct, "spotify")
 		}
 	}

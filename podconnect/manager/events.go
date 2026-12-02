@@ -342,6 +342,9 @@ func (l *glLive) applySourceEvent(source glSource, typ string, data map[string]a
 		roomsChanged.signal()
 		// The Spotify app's play, pause and volume are commands (reconciler).
 		queueEngineEvent(typ, l.st, l.roomID)
+		if typ == "volume_action" {
+			queueVolumeAction(data, l.st, l.roomID)
+		}
 	} else if typ == "connect_transfer" {
 		log.Printf("connect-recovery manager reason=source_retired")
 	}
