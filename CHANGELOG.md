@@ -1,3 +1,7 @@
+## Speakers 0.26.119 — skygge-reconcileren hører nu Spotify-appen i rummet med Native-ruten
+
+- Rettet: Spotify-appens play, pause og lydstyrke blev ikke til et ønske, når rummet spiller over Native-ruten (uden alias, som Køkkenalrum). Hændelsen kendte ikke sit rum, så den blev smidt væk. På Green stod `desired_changes` derfor på 0 efter et døgn. Nu bruger hændelsen samme regel som rum-broens egne logninger: rummet, motoren dirigerer til, ellers motorens eget rum. Ingen ændret adfærd; reconcileren er stadig i skygge-tilstand og sender intet.
+
 ## Speakers 0.26.118 — en skygge-reconciler logger, hvad rummet burde gøre (ingen ændret adfærd)
 
 - Nyt: én ønsket tilstand pr. rum, `desired[rum] = {kilde: spotify|radio|none, spiller, lydstyrke, siden}`, gemt atomisk i `/data/reconcile_desired.json`. Den ændres kun af eksplicitte kommandoer, og sidste kommando vinder: `/api/room-control`, `/api/room-switch`, start af indhold (room-content commit), radioens handlinger, Spotify-appen (motorens play/pause/lydstyrke) og HomePod'ens egen lydstyrke (OwnTones volume-besked). En kilde, der starter i ét rum, spiller ikke længere i et andet (én motor, én radio). En Spotify-pause fortryder ikke en nyere radiostart. Efter 10 minutter uden afspilning går rummet tilbage til `none`.

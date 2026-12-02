@@ -470,3 +470,25 @@ func TestReconcileModeOption(t *testing.T) {
 		t.Fatal("off mode wrote desired state")
 	}
 }
+
+// The Native route has no alias: the Spotify app's play, pause and volume are the
+// wish of the room whose engine reported them (live on Green, 0 wishes were
+// recorded while the kitchen played, because the room came back empty).
+func TestEngineEventNativeRouteUsesEngineRoom(t *testing.T) {
+	oldDir, oldStore := dataDir, store
+	dataDir = t.TempDir()
+	store = newRoomStore()
+	t.Cleanup(func() { dataDir, store = oldDir, oldStore })
+	s := newDesiredStore(filepath.Join(t.TempDir(), "d.json"), time.Now, func(string, ...any) {})
+	reconcileRunning.Store(newReconciler(reconcileModeShadow, s, nil))
+	t.Cleanup(func() { reconcileRunning.Store(nil) })
+	desiredFromEngineEvent("playing", glStatus{}, "r6")
+	desiredFromEngineEvent("volume", glStatus{HasVol: true, VolPct: 9}, "r6")
+	if got := s.get("r6").String(); got != "spotify/playing/vol=9" {
+		t.Fatalf("r6 = %s, want spotify/playing/vol=9", got)
+	}
+	desiredFromEngineEvent("paused", glStatus{}, "r6")
+	if got := s.get("r6").String(); got != "spotify/paused/vol=9" {
+		t.Fatalf("r6 = %s, want spotify/paused/vol=9", got)
+	}
+}

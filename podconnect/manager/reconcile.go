@@ -725,13 +725,14 @@ func reconcileDidVolume(roomID, player, output string, volume int, by string) {
 }
 
 type engineEvent struct {
-	typ string
-	st  glStatus
+	typ    string
+	st     glStatus
+	roomID string // the engine's own room
 }
 
 // queueEngineEvent hands an engine event to the reconciler in order (called
 // under the live state's lock: never blocks, never reads files).
-func queueEngineEvent(typ string, st glStatus) {
+func queueEngineEvent(typ string, st glStatus, roomID string) {
 	rc := reconcileRunning.Load()
 	if rc == nil {
 		return
@@ -746,7 +747,7 @@ func queueEngineEvent(typ string, st glStatus) {
 		st.AliasBinding = &binding
 	}
 	select {
-	case rc.engineEvents <- engineEvent{typ, st}:
+	case rc.engineEvents <- engineEvent{typ, st, roomID}:
 	default:
 		rc.logf("reconcile: engine event %s dropped (queue full)", typ)
 	}
@@ -759,7 +760,7 @@ func (r *reconciler) consumeEngineEvents(stop <-chan struct{}) {
 		case <-stop:
 			return
 		case e := <-r.engineEvents:
-			desiredFromEngineEvent(e.typ, e.st)
+			desiredFromEngineEvent(e.typ, e.st, e.roomID)
 		}
 	}
 }
@@ -776,13 +777,14 @@ func bridgeRoomID(gl glStatus, fallback string) string {
 }
 
 // desiredFromEngineEvent turns the Spotify app's play/pause/volume (go-librespot
-// events) into commands for the room the engine routes to.
-func desiredFromEngineEvent(typ string, st glStatus) {
+// events) into commands for the room the engine routes to, else the engine's own
+// room (the Native route has no alias), the same rule as the bridge's hooks.
+func desiredFromEngineEvent(typ string, st glStatus, engineRoomID string) {
 	rc := reconcileRunning.Load()
 	if rc == nil {
 		return
 	}
-	applyEngineEvent(rc.desired, spotifyRouteRoomID(st, loadRooms()), typ, st, typ == "volume" && duckActive())
+	applyEngineEvent(rc.desired, bridgeRoomID(st, engineRoomID), typ, st, typ == "volume" && duckActive())
 }
 
 // applyEngineEvent records one engine event for roomID (the engine's room).
