@@ -1010,6 +1010,16 @@ func roomBridge(room *Room, tone *boolFlag, live *glLive, att *attention) {
 				time.Sleep(200 * time.Millisecond)
 				continue
 			}
+			// single_owner: the reconciler is the only writer for the room the
+			// engine plays to. The bridge keeps only a voice duck's own cleanup.
+			if room.Idx == 0 && reconcileOwnsAny() && reconcileStandsDown("bridge", bridgeRoomID(gl, room.ID)) {
+				bridgeOwnedTick(room, live, att, gl)
+				volCanon, capped = -1, false
+				trans = transState{canon: -1, otTarget: -1}
+				prevActive, prevPlaying = gl.Active, gl.Active && !gl.Paused && !gl.Stopped
+				time.Sleep(200 * time.Millisecond)
+				continue
+			}
 			aliasRoutedThisTick := false
 
 			// Device-aliases routing: when the primary engine reports a newly-selected alias, point THIS

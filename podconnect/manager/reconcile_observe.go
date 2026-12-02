@@ -298,6 +298,9 @@ func roomForOutput(rooms []*Room, d device) string {
 func startReconciler(mode string, stop <-chan struct{}) *reconciler {
 	if mode != reconcileModeShadow {
 		log.Printf("reconcile: off")
+		if ids := readSingleOwner(); len(ids) > 0 {
+			log.Printf("reconcile: single_owner %s ignored (reconcile_mode off)", strings.Join(ids, ","))
+		}
 		return nil
 	}
 	primary := primaryRoom()
@@ -309,8 +312,13 @@ func startReconciler(mode string, stop <-chan struct{}) *reconciler {
 		obs.radio = registerOwnToneCache(radioOwner.cfg.WSPort, playerRadio, radioOwner.base)
 	}
 	rc := newReconciler(mode, newDesiredStore(desiredPath(), time.Now, log.Printf), obs.observe)
+	rc.owners = newReconcileOwners(readSingleOwner(), productionReconcileActions(), time.Now, log.Printf)
 	reconcileRunning.Store(rc)
-	log.Printf("reconcile: shadow (plans and logs, sends nothing)")
+	if rc.owners != nil {
+		log.Printf("reconcile: act for %s (the only writer there: watchdog and bridge stand down, volume is local); shadow elsewhere", strings.Join(rc.owners.ids, ","))
+	} else {
+		log.Printf("reconcile: shadow (plans and logs, sends nothing)")
+	}
 	go rc.consumeEngineEvents(stop)
 	go rc.run(stop)
 	return rc
