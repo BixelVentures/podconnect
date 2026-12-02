@@ -26,6 +26,7 @@ type glLive struct {
 	connectRecoverySeen  map[string]uint64
 	mu                   sync.Mutex
 	st                   glStatus
+	roomID               string // the room whose engine this is (reconciler fallback)
 	trackURI             string
 	contextURI           string // the playing context, from the engine's own playback events
 	trackChangeSeq       uint64 // bumped whenever metadata.uri changes
@@ -340,7 +341,7 @@ func (l *glLive) applySourceEvent(source glSource, typ string, data map[string]a
 		// Every engine event can change what a room reports (/api/rooms waiters).
 		roomsChanged.signal()
 		// The Spotify app's play, pause and volume are commands (reconciler).
-		queueEngineEvent(typ, l.st)
+		queueEngineEvent(typ, l.st, l.roomID)
 	} else if typ == "connect_transfer" {
 		log.Printf("connect-recovery manager reason=source_retired")
 	}
@@ -558,6 +559,9 @@ func runGLEvents(room *Room, live *glLive, stop <-chan struct{}) {
 	if len(wsURL) > 7 && wsURL[:7] == "http://" {
 		wsURL = "ws://" + wsURL[7:]
 	}
+	live.mu.Lock()
+	live.roomID = room.ID
+	live.mu.Unlock()
 	backoff := glEventBackoffMin
 	run := live.beginRun(stop)
 	defer live.retireRun(run)
