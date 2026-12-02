@@ -125,8 +125,25 @@ func roomControlSpotify(primary, room *Room, q roomControlRequest) error {
 	if q.Action == "resume" {
 		return roomControlResume(primary, room, healTicket(my))
 	}
+	vol := uint64(0)
+	if q.Action == "volume" {
+		vol = roomVolumeLatest.Add(1)
+	}
 	roomControlOrder.mu.Lock()
 	defer roomControlOrder.mu.Unlock()
+	if q.Action == "volume" {
+		// Latest wins: a level a newer drag step has replaced is never sent, so a
+		// drag never plays its backlog late; and the engine (which tells Spotify
+		// each change) gets at most one level per roomVolumeGap (owner 2 Dec: lag
+		// while dragging, Spotify 429 »Too many requests« on put state).
+		if wait := time.Until(roomVolumeSent.Add(roomVolumeGap)); wait > 0 {
+			time.Sleep(wait)
+		}
+		if roomVolumeLatest.Load() != vol {
+			return nil
+		}
+		defer func() { roomVolumeSent = time.Now() }()
+	}
 	base := primary.Librespot
 	switch q.Action {
 	case "pause":
@@ -144,6 +161,16 @@ func roomControlSpotify(primary, room *Room, q roomControlRequest) error {
 	}
 	return fmt.Errorf("unsupported action %q", q.Action)
 }
+
+// roomVolumeLatest numbers volume commands (the newest wins); roomVolumeSent is
+// when the last level was sent (guarded by roomControlOrder.mu).
+var (
+	roomVolumeLatest atomic.Uint64
+	roomVolumeSent   time.Time
+)
+
+// roomVolumeGap is the least time between two volume levels sent to the engine.
+const roomVolumeGap = 300 * time.Millisecond
 
 // roomControlOrder serialises the Spotify room controls; gen is the latest command's place.
 var roomControlOrder struct {

@@ -1,3 +1,7 @@
+## Speakers 0.26.120 — lydstyrken følger fingeren uden efterslæb
+
+- Rettet: når man trak i lydstyrken på væggen, stillede hvert lille skridt sig i kø bag det, der var på vej, og blev spillet bagefter. HomePod'en kom derfor for sent frem til, hvor fingeren allerede var, og hvert skridt blev meldt til Spotify (»429 Too many requests« i loggen). Nu vinder det nyeste niveau: et skridt, som et nyere har erstattet, sendes aldrig, og motoren får højst ét niveau pr. 0,3 sekund. Det sidste niveau når altid frem.
+
 ## Speakers 0.26.119 — skygge-reconcileren finder altid rummet for Spotify-appens hændelser
 
 - Sikring: Spotify-appens play, pause og lydstyrke finder nu altid et rum. Hvis motoren ikke melder et alias, bruges motorens eget rum, samme regel som rum-broens egne logninger. Før blev hændelsen da smidt væk. I Køkkenalrum virkede det i forvejen, fordi rummet findes via sit alias. At Green viste `desired_changes` 0, skyldtes kun, at intet var startet siden genstarten. Ingen ændret adfærd: reconcileren er stadig i skygge-tilstand og sender intet.
