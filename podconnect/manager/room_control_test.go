@@ -598,3 +598,28 @@ func TestQuietVolumeWithinASessionIsTheNextStartLevel(t *testing.T) {
 		t.Fatalf("next start at %d %% after 60 %% while quiet, want the 35 %% ceiling", got)
 	}
 }
+
+// Owner 2 Dec: dragging the volume lagged, because every step queued behind the
+// one in flight and played late, and each step told Spotify (429). The newest
+// level wins: steps a newer one replaced are never sent.
+func TestRoomControlVolumeDragSendsOnlyTheNewestLevel(t *testing.T) {
+	f := newControlFixture(t)
+	roomVolumeSent = time.Time{}
+	roomControlOrder.mu.Lock() // a command in flight
+	var wg sync.WaitGroup
+	for _, level := range []int{20, 30, 40, 50} {
+		wg.Add(1)
+		go func(level int) {
+			defer wg.Done()
+			if code, reply := roomControl(t, fmt.Sprintf(`{"room_id":"r7","action":"volume","volume":%d}`, level)); code != 200 || !reply.OK {
+				t.Errorf("volume %d: %d %+v", level, code, reply)
+			}
+		}(level)
+		time.Sleep(20 * time.Millisecond) // the drag's order
+	}
+	roomControlOrder.mu.Unlock()
+	wg.Wait()
+	if got := f.sent(); len(got) != 1 || got[0] != `POST localhost:3678/player/volume {"volume":50}` {
+		t.Fatalf("sent %q, want only the newest level", got)
+	}
+}
