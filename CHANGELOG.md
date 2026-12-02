@@ -1,6 +1,6 @@
-## Speakers 0.26.119 — skygge-reconcileren hører nu Spotify-appen i rummet med Native-ruten
+## Speakers 0.26.119 — skygge-reconcileren finder altid rummet for Spotify-appens hændelser
 
-- Rettet: Spotify-appens play, pause og lydstyrke blev ikke til et ønske, når rummet spiller over Native-ruten (uden alias, som Køkkenalrum). Hændelsen kendte ikke sit rum, så den blev smidt væk. På Green stod `desired_changes` derfor på 0 efter et døgn. Nu bruger hændelsen samme regel som rum-broens egne logninger: rummet, motoren dirigerer til, ellers motorens eget rum. Ingen ændret adfærd; reconcileren er stadig i skygge-tilstand og sender intet.
+- Sikring: Spotify-appens play, pause og lydstyrke finder nu altid et rum. Hvis motoren ikke melder et alias, bruges motorens eget rum, samme regel som rum-broens egne logninger. Før blev hændelsen da smidt væk. I Køkkenalrum virkede det i forvejen, fordi rummet findes via sit alias. At Green viste `desired_changes` 0, skyldtes kun, at intet var startet siden genstarten. Ingen ændret adfærd: reconcileren er stadig i skygge-tilstand og sender intet.
 
 ## Speakers 0.26.118 — en skygge-reconciler logger, hvad rummet burde gøre (ingen ændret adfærd)
 
