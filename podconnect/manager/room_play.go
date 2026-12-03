@@ -14,7 +14,8 @@ package main
 //  1. the engine's alias is the addressed room. Without a Native route binding,
 //     paused content of another room moves here with it; with one, a session
 //     that belongs to another room's route is refused (never resumed there);
-//  2. (an engine without a Native route binding) the room's saved HomePod is
+//  2. (an engine without a Native route binding, or one whose engine proves it
+//     is idle: nothing a start could move) the room's saved HomePod is
 //     the ONLY selected output on Spotify's OwnTone
 //     (others deselected), seated at the room's start level before selection,
 //     and confirmed by reading the outputs back;
@@ -25,7 +26,10 @@ package main
 // already-playing sound where playInRoom put it.
 
 import (
+	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
 	"time"
 )
 
@@ -78,6 +82,19 @@ func prepareRoomOutput(primary, room *Room) error {
 			// room's start level, exactly as the released-resume barrier did.
 			return selectRoomOutputAlone(primary.OwnTone, room.HomepodID, true)
 		}
+		if nativeEngineProvenIdle(primary.Librespot, room.ID, gl.AliasBinding) {
+			// Green 3 Dec 13:06: the engine had no session, but OwnTone still had
+			// Frida's HomePod selected from a pause three hours earlier. A start
+			// in Køkkenalrum is then an ordinary pipe start (no move, no route of
+			// its own) and sounded in Frida's room until the watchdog re-selected.
+			// The engine's own idle proof (no session, no START/MOVE custody, no
+			// writer) rules out the move that 0.26.116 protects, so the room's
+			// HomePod is made the only output before the start answers. A START
+			// that follows deselects everything and selects the same HomePod.
+			// No level hold here: a START owns the level (it seats 35 itself), and a
+			// manual level write during it would reject it (base revision).
+			return selectRoomOutputAloneHold(primary.OwnTone, room.HomepodID, false, false)
+		}
 		return nil
 	}
 	if err := alignEngineAlias(primary, room); err != nil {
@@ -116,6 +133,12 @@ func alignEngineAlias(primary, room *Room) error {
 // room's start level, so the room never starts loud; an already selected one
 // keeps its level.
 func selectRoomOutputAlone(base, outputID string, released bool) error {
+	return selectRoomOutputAloneHold(base, outputID, released, true)
+}
+
+// selectRoomOutputAloneHold is selectRoomOutputAlone; hold=false leaves out the
+// level hold after a fresh selection.
+func selectRoomOutputAloneHold(base, outputID string, released, holdLevel bool) error {
 	devs, ok := fetchOutputsFrom(base)
 	if !ok {
 		return errRoomOutput
@@ -143,11 +166,43 @@ func selectRoomOutputAlone(base, outputID string, released bool) error {
 	if !exact || !selected || (fresh && !startLevelAccepted(volume, level)) {
 		return errRoomOutput
 	}
-	if fresh {
+	if fresh && holdLevel {
 		// A HomePod can come back at its own earlier level a moment after its
 		// selection (Green check 29 Nov): hold it at the room's level meanwhile.
 		hold := roomSelectHold
 		go hold(base, outputID, level)
 	}
 	return nil
+}
+
+// nativeEngineProvenIdle asks the engine for its own idle proof (GET
+// /player/aliases?idle_only=1): no session, no stream, no START or MOVE
+// custody, no opened writer, and C's absence predicate. Only then can a plain
+// output write not bypass a Native route (0.26.116: a write ahead of a MOVE
+// left the kitchen silent). Any other answer, an old engine included, is "not
+// proven" and nothing is written.
+func nativeEngineProvenIdle(base, roomID string, binding *aliasBinding) bool {
+	if binding == nil || !binding.valid() || roomID == "" {
+		return false
+	}
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get(base + "/player/aliases?idle_only=1")
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16385))
+	if err != nil || len(raw) > 16384 {
+		return false
+	}
+	var reply struct {
+		IdleOnly bool          `json:"idle_only"`
+		Binding  *aliasBinding `json:"binding"`
+	}
+	return json.Unmarshal(raw, &reply) == nil && reply.IdleOnly && reply.Binding.valid() &&
+		reply.Binding.RoomID == roomID && reply.Binding.Registry == binding.Registry &&
+		reply.Binding.Incarnation == binding.Incarnation
 }

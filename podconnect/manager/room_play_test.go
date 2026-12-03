@@ -280,3 +280,133 @@ func resetRooms(t *testing.T, engineURL string) (*Room, *fakeOutputs) {
 	t.Cleanup(server.Close)
 	return &Room{ID: "r0", Idx: 0, Librespot: engineURL, OwnTone: server.URL}, outputs
 }
+
+// startInRoom is Control's start: room-switch (the first half), then Spotify
+// plays on the engine (here the engine's own /player/play).
+func startInRoom(t *testing.T, f *controlFixture, roomID string) int {
+	t.Helper()
+	rooms := loadRooms()
+	entries, ok := aliasEntriesForRooms(rooms, connectAliasesForRooms(rooms))
+	if !ok {
+		t.Fatal("no registry")
+	}
+	f.mu.Lock()
+	f.registry = aliasRegistryHash(entries)
+	f.mu.Unlock()
+	primary := primaryRoom()
+	prepare := func(id string) error { return prepareRoomOutput(primary, roomByID(id)) }
+	body := fmt.Sprintf(`{"room_id":%q,"expected_incarnation":"inc","expected_registry":%q}`, roomID, f.registry)
+	out := httptest.NewRecorder()
+	roomSwitchAt(out, httptest.NewRequest(http.MethodPost, "/api/room-switch", strings.NewReader(body)), primary.Librespot, prepare)
+	if out.Code != http.StatusOK {
+		return out.Code
+	}
+	resp, err := http.Post(primary.Librespot+"/player/play", "application/json", strings.NewReader(`{"uri":"spotify:track:x"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	return out.Code
+}
+
+// Green 3 Dec 13:06: Frida's room (r7) was paused at 10:03 and went idle at
+// 10:13 (desired none), but OwnTone kept Frida's HomePod selected. The engine
+// then had no session. A start in Køkkenalrum played for 3-5 s in Frida's room
+// before the watchdog selected the kitchen (13:06:33 »engine=playing@here
+// out=off+1«). With the engine's idle proof, the kitchen's HomePod is the only
+// output before the start answers: Frida's is never selected while the engine
+// plays.
+func TestStartAfterIdleNeverSoundsOnAStaleForeignOutput(t *testing.T) {
+	f := newControlFixture(t)
+	f.bindingRoom, f.alias, f.selected = "r7", 3, map[string]bool{"107": true}
+	f.ownTone, f.engineStopped, f.engineIdle = "pause", true, true
+	if code := startInRoom(t, f, "r0"); code != http.StatusOK {
+		t.Fatalf("start in the kitchen answered %d", code)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.selectedAtPlay) != 1 {
+		t.Fatalf("engine played %d times", len(f.selectedAtPlay))
+	}
+	if at := f.selectedAtPlay[0]; at["107"] || !at["101"] || len(at) != 1 {
+		t.Fatalf("the engine played with outputs %v selected, want the kitchen's HomePod alone", at)
+	}
+	if !writesBefore(f.writes, "/api/player/volume?output_id=101", `/api/outputs/set {"outputs":["101"]}`) ||
+		!writesBefore(f.writes, `/api/outputs/set {"outputs":["101"]}`, "/player/play") {
+		t.Fatalf("the kitchen was not seated at its level and selected alone before the engine played: %q", f.writes)
+	}
+	if f.volumes["101"] > 35 {
+		t.Fatalf("the kitchen started at %d%%", f.volumes["101"])
+	}
+}
+
+// 0.26.116 regression guard: the engine has no playing session but holds a
+// START/MOVE custody (it refuses the idle proof). Its start then moves the
+// route itself and needs the old output selected and the kitchen not: a plain
+// write first left the kitchen silent (Green 30 Nov 16:10: alias_conflict,
+// »START state rejected: move_source«). No output is written.
+func TestStartWithNativeCustodyWritesNoOutput(t *testing.T) {
+	f := newControlFixture(t)
+	f.bindingRoom, f.alias, f.selected = "r7", 3, map[string]bool{"107": true}
+	f.ownTone, f.engineStopped, f.engineIdle = "pause", true, false
+	if code := startInRoom(t, f, "r0"); code != http.StatusOK {
+		t.Fatalf("start in the kitchen answered %d", code)
+	}
+	got := f.sent()
+	if countWrites(got, "/api/outputs/set") != 0 || countWrites(got, "/api/player/volume") != 0 {
+		t.Fatalf("a plain output write ahead of the engine's own move: %q", got)
+	}
+	if countWrites(got, "/player/play") != 1 {
+		t.Fatalf("the kitchen start was not sent: %q", got)
+	}
+}
+
+// An idle engine whose room's HomePod already is the only output gets no write.
+func TestStartOnAnIdleEngineAlreadyOnTheRoomWritesNothing(t *testing.T) {
+	f := newControlFixture(t)
+	f.bindingRoom, f.alias, f.selected = "r0", 1, map[string]bool{"101": true}
+	f.ownTone, f.engineStopped, f.engineIdle = "stop", true, true
+	if code := startInRoom(t, f, "r0"); code != http.StatusOK {
+		t.Fatalf("start answered %d", code)
+	}
+	got := f.sent()
+	if countWrites(got, "/api/outputs/set") != 0 || countWrites(got, "/api/player/volume") != 0 {
+		t.Fatalf("writes %q", got)
+	}
+}
+
+// Only the engine's exact idle proof for this room and binding counts.
+func TestNativeEngineProvenIdleIsExact(t *testing.T) {
+	binding := &aliasBinding{Incarnation: "inc", Registry: "reg", RoomID: "r7", Ready: true}
+	proof := func(room, inc string, idle bool) string {
+		return fmt.Sprintf(`{"binding":{"incarnation":%q,"registry":"reg","room_id":%q,"ready":true},"aliases":[],"idle_only":%t}`, inc, room, idle)
+	}
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   bool
+	}{
+		{"proof", 200, proof("r0", "inc", true), true},
+		{"refused", 409, proof("r0", "inc", true), false},
+		{"old engine", 200, `{}`, false},
+		{"plain catalog", 200, proof("r0", "inc", false), false},
+		{"other room", 200, proof("r7", "inc", true), false},
+		{"other incarnation", 200, proof("r0", "new", true), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/player/aliases" || r.URL.RawQuery != "idle_only=1" {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.body)
+			}))
+			defer srv.Close()
+			if got := nativeEngineProvenIdle(srv.URL, "r0", binding); got != tc.want {
+				t.Fatalf("proven idle %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
