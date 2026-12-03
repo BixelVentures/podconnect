@@ -1,3 +1,7 @@
+## Speakers 0.26.121 — en start lyder kun i det valgte rum
+
+- Rettet: når et rum havde spillet og var gået i ro, kunne dets HomePod forblive valgt i baggrunden. Startede man så musik i et andet rum, lød den et par sekunder i det gamle rum (3. december: Fridas værelse, da Køkkenalrum blev startet), indtil vagthunden valgte det rigtige. Nu gør Speakers rummets HomePod til den eneste valgte, før starten svarer, men kun når motoren selv bekræfter, at den ikke har nogen session at flytte. Så kan den gamle fejl med et tavst køkken (0.26.115) ikke komme igen. Svarer motoren noget andet, skrives intet, som før.
+
 ## Speakers 0.26.120 — lydstyrken følger fingeren uden efterslæb
 
 - Rettet: når man trak i lydstyrken på væggen, stillede hvert lille skridt sig i kø bag det, der var på vej, og blev spillet bagefter. HomePod'en kom derfor for sent frem til, hvor fingeren allerede var, og hvert skridt blev meldt til Spotify (»429 Too many requests« i loggen). Nu vinder det nyeste niveau: et skridt, som et nyere har erstattet, sendes aldrig, og motoren får højst ét niveau pr. 0,3 sekund. Det sidste niveau når altid frem.
