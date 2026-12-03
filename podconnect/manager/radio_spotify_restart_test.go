@@ -450,6 +450,14 @@ func (f *fakeFreshEngine) handler(t *testing.T) http.Handler {
 				st["track"] = map[string]any{"uri": f.playingURI, "position": f.positionMS}
 			}
 			_ = json.NewEncoder(w).Encode(st)
+		case r.Method == http.MethodGet && r.URL.Path == "/player/aliases" && r.URL.RawQuery == "idle_only=1":
+			// The engine's idle proof: a fresh engine without a session.
+			if f.playingURI != "" || f.bindingRoom == "" {
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"idle_only": true, "aliases": []any{},
+				"binding": map[string]any{"incarnation": "inc", "registry": "reg", "room_id": f.bindingRoom, "ready": true}})
 		case r.Method == http.MethodPost && r.URL.Path == "/player/aliases":
 			var body aliasSelectionRequest
 			_ = json.NewDecoder(r.Body).Decode(&body)
@@ -521,11 +529,14 @@ func TestEngineResetResumesTheSamePlayback(t *testing.T) {
 	if len(engine.aliases) != 1 || engine.aliases[0] != "r0" {
 		t.Fatalf("room not re-selected before playing: %v", engine.aliases)
 	}
-	// The fresh engine holds a Native route binding: it routes its own start,
-	// and Speakers writes no output around it.
+	// The fresh engine proves it is idle (no session, no custody): nothing a
+	// start could move. It plays only on the room's HomePod: Svend's (selected
+	// before the reset) is deselected before any audio, the kitchen seated at
+	// its level first (Green 3 Dec 13:06: a stale selection sounded in Frida's
+	// room).
 	outputs.mu.Lock()
-	if len(outputs.effects) != 0 {
-		t.Errorf("output writes %v around a Native route", outputs.effects)
+	if !outputs.selected["101"] || outputs.selected["106"] || strings.Join(outputs.effects, "|") != "level 101|select 101" {
+		t.Errorf("outputs %v effects %v, want the kitchen's HomePod alone at its level", outputs.selected, outputs.effects)
 	}
 	outputs.mu.Unlock()
 	if len(engine.plays) != 1 || engine.plays[0]["uri"] != xmasPlaylist || engine.plays[0]["skip_to_uri"] != lastChristmas || engine.plays[0]["paused"] != false {

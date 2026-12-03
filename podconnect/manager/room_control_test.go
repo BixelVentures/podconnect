@@ -65,6 +65,13 @@ type controlFixture struct {
 	bindingRoom   string // non-empty: the engine reports an alias binding for this room
 	aliasRefused  bool
 	registry      string // the alias registry the engine reports
+	// The engine's idle proof (GET /player/aliases?idle_only=1): no session, no
+	// START/MOVE custody, no writer. False answers 409 like the engine's
+	// ErrAliasConflict.
+	engineIdle bool
+	// The OwnTone outputs selected when the engine was told to play (/player/play,
+	// /player/resume): where its first PCM sounds.
+	selectedAtPlay []map[string]bool
 }
 
 // newControlFixture: Spotify plays on Frida's HomePod (r7) through the one engine.
@@ -107,6 +114,13 @@ func newControlFixture(t *testing.T) *controlFixture {
 			}
 			body = fmt.Sprintf(`{"username":"u","volume":40,"volume_steps":100,"paused":%t,"stopped":%t,`+
 				`%s%s"selected_alias_id":%d}`, reported, f.engineStopped, track, binding, f.alias)
+		case r.Method == http.MethodGet && r.URL.Path == "/player/aliases" && r.URL.Query().Get("idle_only") == "1":
+			if !f.engineIdle || f.bindingRoom == "" {
+				status = 409
+			} else {
+				body = fmt.Sprintf(`{"binding":{"incarnation":"inc","registry":%q,"room_id":%q,"ready":true},"aliases":[],"idle_only":true}`,
+					f.registry, f.bindingRoom)
+			}
 		case r.Method == http.MethodGet && r.URL.Path == "/api/player":
 			body = `{"state":"` + f.ownTone + `"}`
 		case r.Method == http.MethodGet && r.URL.Path == "/api/outputs":
@@ -125,6 +139,15 @@ func newControlFixture(t *testing.T) *controlFixture {
 				target += "?" + r.URL.RawQuery
 			}
 			f.writes = append(f.writes, strings.TrimSpace(r.Method+" "+target+" "+sent))
+			if r.Method == http.MethodPost && (r.URL.Path == "/player/play" || r.URL.Path == "/player/resume") {
+				at := map[string]bool{}
+				for id, on := range f.selected {
+					if on {
+						at[id] = true
+					}
+				}
+				f.selectedAtPlay = append(f.selectedAtPlay, at)
+			}
 			status = f.apply(r.Method, r.URL.Path)
 			if r.Method == http.MethodPost && r.URL.Path == "/player/play" {
 				var play struct {
