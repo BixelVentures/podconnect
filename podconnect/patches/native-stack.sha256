@@ -58,3 +58,5 @@ a0e97cfebffe856d371cc004e00960f79ef64019626348dcb2e611c2bd7b83d0  /patches/pause
 ec508b91a276d3655121d0249a71ed2f38f00201e203fccfe038b8527d8bb1bf  /patches/unresolvable-context-fallback-native.patch
 f147a29826d7825a2cc1eeeadd37ee719f1d030bb964d2e47dea7ddf8a4cffd1  /patches/alias-reselect-noop-native.patch
 244c386fae59392dab938b9c3c36244ed1f1ae7d45988f5b1f3aa262c1519306  /patches/alias-reselect-noop-native-tests.patch
+42ff9a617042b40ff3d712c3bd3dbadcacbb0aa4f1eb8555ac6c1a737e270c24  /patches/fresh-engine-play-start-native.patch
+0c2743f1c8ed50cc0d16fe00683dd5d89c7d9e885723f3a08321c2573176cd12  /patches/fresh-engine-play-start-native-tests.patch

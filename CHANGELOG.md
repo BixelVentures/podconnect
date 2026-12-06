@@ -1,3 +1,8 @@
+## Speakers 0.26.123 — en start efter radio får sin faste rute
+
+- Rettet: når radioen havde haft højttaleren, blev Spotify-motoren skiftet ud, og den næste start fra væggen spillede uden fast rute til rummet. Musikken lød, men køen kunne ikke ændres (»Køen kan ikke ændres lige nu«), og pause stoppede kun motoren lokalt (6. december, Køkkenalrum kl. 10:16). Nu starter den første afspilning på en ny motor gennem samme bundne start som et rumskift, så køen og pausen virker.
+- Sikring: afviser højttaleren den bundne start, før noget er oprettet, spiller musikken som før uden fast rute, og loggen skriver én linje (`play start: bound START refused reason=…; ordinary writer`). Musikken bliver aldrig stille, fordi bindingen ikke lykkedes.
+
 ## Speakers 0.26.122 — køen og pause holder, når rummet vælges igen
 
 - Rettet: Control vælger rummets HomePod før hver start, også når rummet allerede spiller. Spotify-motoren talte det som et ejerskifte og afviste derfor rummets kø og pause fra da af (»Køen svarer ikke lige nu«, pause faldt tilbage til at stoppe motoren lokalt). Fejlen gik ikke væk af sig selv (6. december, Køkkenalrum). Nu ændrer det intet at vælge det rum, der allerede er valgt, ligesom når Spotify-appen gør det. Et rigtigt rumskift virker som før.
