@@ -1,0 +1,59 @@
+diff --git a/daemon/room_alias_reselect_test.go b/daemon/room_alias_reselect_test.go
+new file mode 100644
+index 0000000..eaa7b62
+--- /dev/null
++++ b/daemon/room_alias_reselect_test.go
+@@ -0,0 +1,53 @@
++package daemon
++
++import (
++	"context"
++	"testing"
++)
++
++// Green 6 Dec 2026 09:49: PodView started new content in Køkkenalrum. Control
++// always selects the room first (POST /api/room-switch), also when the engine
++// already plays there. That local selection of the room's own alias advanced
++// the alias revision, so the completed START custody (stamped with the old
++// revision) never matched again: every bound queue read, pause and seek answered
++// alias_conflict until the engine restarted, while the music played on.
++func TestLocalReselectOfCurrentRoomKeepsCompletedRouteBound(t *testing.T) {
++	p, op := contentFixture(t)
++	owned := op.Intended
++	p.aliasRevision = owned.AliasRevision
++	p.state.device.SelectedAliasId = 2 // r1, the room of the completed START
++	p.hasInitialConnectState = true
++	op.Actual = &owned
++	op.Capture.Session, op.Capture.Player = p.sess, p.player
++	op.CReceipt = &contentCReceipt{Phase: "completed", Actual: &owned, WriterEpoch: "1", Pipe: &outputPipeIdentity{Device: "1", Inode: "2", Type: "fifo"}}
++	op.Epoch, op.Terminal, op.State = "1", true, "complete"
++	p.app.startCustody = op
++	p.app.openedWriter.Device, p.app.openedWriter.Inode, p.app.openedWriter.Type, p.app.openedWriter.FD = "1", "2", "fifo", "9"
++	if _, err := p.app.completedWriterCurrent(p, owned); err != nil {
++		t.Fatal("fixture: completed START not current", err)
++	}
++	binding := p.aliasBinding()
++	reply, err := p.selectLocalAlias(ApiRequestDataSelectAlias{RoomID: "r1", ExpectedIncarnation: binding.Incarnation, ExpectedRegistry: binding.Registry}, context.Background())
++	if err != nil || !reply.AcceptedLocal || reply.ID != 2 || reply.Binding.RoomID != "r1" {
++		t.Fatal("same-room selection was not accepted locally", reply, err)
++	}
++	if p.aliasRevision != owned.AliasRevision {
++		t.Fatalf("same-room selection advanced the owner revision %d -> %d", owned.AliasRevision, p.aliasRevision)
++	}
++	if _, err := p.app.completedWriterCurrent(p, owned); err != nil {
++		t.Fatal("same-room selection unbound the completed route", err)
++	}
++	// A real room change is still a new owner: the old route must not survive it.
++	binding = p.aliasBinding()
++	if _, err := p.selectLocalAlias(ApiRequestDataSelectAlias{RoomID: "r0", ExpectedIncarnation: binding.Incarnation, ExpectedRegistry: binding.Registry}, context.Background()); err != nil {
++		t.Fatal(err)
++	}
++	if p.aliasRevision != owned.AliasRevision+1 || p.state.device.SelectedAliasId != 1 {
++		t.Fatal("real room change did not advance the owner revision")
++	}
++	moved := owned
++	moved.RoomID, moved.HomePodID, moved.AliasRevision = "r0", "101", p.aliasRevision
++	if _, err := p.app.completedWriterCurrent(p, moved); err == nil {
++		t.Fatal("completed route of the old room survived a real room change")
++	}
++}
