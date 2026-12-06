@@ -1,0 +1,81 @@
+diff --git a/daemon/room_content_test.go b/daemon/room_content_test.go
+index c13463b..7384de6 100644
+--- a/daemon/room_content_test.go
++++ b/daemon/room_content_test.go
+@@ -603,7 +603,7 @@ func TestStart35ElapsedDeadlineCannotOpenOwnerReplacementGap(t *testing.T) {
+ // synthetic AP welcome seeds only the existing account getter; no provider
+ // authentication, HomePod or physical audio is claimed by this regression.
+ func TestPreparedDealerSTARTUsesRealFIFOAndPreservesTransfer(t *testing.T) {
+-	modes := []string{"playing", "paused", "dealer-playing", "dealer-stale-paused-resume", "dealer-paused", "dealer-lazy404", "dealer-lazy404-paused", "cancel", "alias-aba", "unknown", "foreign-pipe", "complete-fails", "writer-lost", "prior-generation", "foreign-owner", "start-custody", "move-custody", "pending-retirement", "start-permit", "queue-custody", "late-generation", "direct-pause-current", "direct-pause-unknown-state", "direct-pause-route", "direct-pause-foreign-prepare", "direct-pause-late-generation", "direct-pause-late-intent", "direct-pause-unknown-commit", "direct-pause-unknown-confirm", "episode-stage", "episode-metadata404", "episode-decode404", "episode-wrongmetadata", "episode-owner-stale", "episode-owner-late", "episode-wronggid", "episode-commit", "episode-invalid-overflow", "episode-invalid-maxplus", "episode-invalid-malformed", "episode-resolved-overflow", "episode-missinggid", "episode-malformedgid"}
++	modes := []string{"playing", "paused", "dealer-playing", "dealer-play", "dealer-stale-paused-resume", "dealer-paused", "dealer-lazy404", "dealer-lazy404-paused", "cancel", "alias-aba", "unknown", "foreign-pipe", "complete-fails", "writer-lost", "prior-generation", "foreign-owner", "start-custody", "move-custody", "pending-retirement", "start-permit", "queue-custody", "late-generation", "direct-pause-current", "direct-pause-unknown-state", "direct-pause-route", "direct-pause-foreign-prepare", "direct-pause-late-generation", "direct-pause-late-intent", "direct-pause-unknown-commit", "direct-pause-unknown-confirm", "episode-stage", "episode-metadata404", "episode-decode404", "episode-wrongmetadata", "episode-owner-stale", "episode-owner-late", "episode-wronggid", "episode-commit", "episode-invalid-overflow", "episode-invalid-maxplus", "episode-invalid-malformed", "episode-resolved-overflow", "episode-missinggid", "episode-malformedgid"}
+ 	if mode := os.Getenv("PC_NATIVE_START_MODE"); mode != "" {
+ 		if mode != "actual-c-paused" && mode != "actual-c-playing" && mode != "actual-c-eof" && mode != "actual-c-selected" && mode != "actual-c-selected-stage" && mode != "actual-c-selected-successor" && mode != "actual-c-selected-rtp" && mode != "selected-sustained" && mode != "actual-c-native-pause" {
+ 			t.Fatal("invalid C compose mode")
+@@ -785,7 +785,12 @@ func TestPreparedDealerSTARTUsesRealFIFOAndPreservesTransfer(t *testing.T) {
+ 						_ = json.Unmarshal(body["native_revision"], &receipt.Revision)
+ 						_ = json.Unmarshal(body["intended_native_owner"], &receipt.Intended)
+ 						_ = json.Unmarshal(body["expected_input_path_digest"], &receipt.InputDigest)
+-						if mode != "episode-commit" && (receipt.Intended.SessionID != sessionID || receipt.Intended.AliasRevision != p.aliasRevision) {
++						wantSession := sessionID
++						if mode == "dealer-play" {
++							// A dealer play starts a new semantic session; START binds that one.
++							wantSession = p.state.player.SessionId
++						}
++						if mode != "episode-commit" && (receipt.Intended.SessionID != wantSession || receipt.Intended.AliasRevision != p.aliasRevision) {
+ 							t.Error("transfer semantic session/alias reset")
+ 						}
+ 						if mode == "cancel" {
+@@ -955,17 +960,28 @@ func TestPreparedDealerSTARTUsesRealFIFOAndPreservesTransfer(t *testing.T) {
+ 						transfer.CurrentSession.Context.Pages = []*connectpb.ContextPage{{Tracks: []*connectpb.ContextTrack{{Uri: "spotify:track:0000000000000000000004"}}, NextPageUrl: "hm://fixture/later"}}
+ 					}
+ 					req := pc13PlayRequest(t)
+-					req.Command.Endpoint = "transfer"
+-					if mode == "dealer-stale-paused-resume" {
+-						transfer.Playback.IsPaused = true
+-						transfer.Playback.Timestamp = time.Now().Add(-3 * time.Hour).UnixMilli()
+-						req.Command.Options.RestorePaused = "resume"
+-					}
+-					req.TargetAliasId = proto.Uint32(2)
+-					req.Command.Data, _ = proto.Marshal(transfer)
+-					err = p.handleTransferCommand(ctx, req, transfer, sp)
+-					if mode == "dealer-stale-paused-resume" && !bufferingPublished {
+-						t.Fatal("no actual buffering state publication observed")
++					if mode == "dealer-play" {
++						// Green 6 Dec 2026 10:16:06: after the radio a fresh engine got
++						// Control's Web API play (endpoint play, not transfer). It opened an
++						// ordinary writer without a C START, so the room had no bound route.
++						req.Command.Context = transfer.CurrentSession.Context
++						req.Command.Options.InitiallyPaused = false
++						req.Command.Options.PlayerOptionsOverride = nil
++						req.SentByDeviceId = ""
++						err = p.handlePlayCommand(ctx, req, sp)
++					} else {
++						req.Command.Endpoint = "transfer"
++						if mode == "dealer-stale-paused-resume" {
++							transfer.Playback.IsPaused = true
++							transfer.Playback.Timestamp = time.Now().Add(-3 * time.Hour).UnixMilli()
++							req.Command.Options.RestorePaused = "resume"
++						}
++						req.TargetAliasId = proto.Uint32(2)
++						req.Command.Data, _ = proto.Marshal(transfer)
++						err = p.handleTransferCommand(ctx, req, transfer, sp)
++						if mode == "dealer-stale-paused-resume" && !bufferingPublished {
++							t.Fatal("no actual buffering state publication observed")
++						}
+ 					}
+ 					if strings.HasPrefix(mode, "dealer-lazy404") && err == nil {
+ 						if lazyReads.Load() != 1 || p.state.player.Track.Uri != transfer.Playback.CurrentTrack.Uri || p.state.player.ContextUri != transfer.CurrentSession.Context.Uri || p.state.player.Index.Page != 0 || p.state.player.Index.Track != 0 {
+@@ -994,6 +1010,13 @@ func TestPreparedDealerSTARTUsesRealFIFOAndPreservesTransfer(t *testing.T) {
+ 					}
+ 					t.Fatal("prepared START failed", err, calls)
+ 				}
++				if mode == "dealer-play" {
++					// A play starts at the track's beginning in a new session.
++					if p.state.player.SessionId == sessionID || p.state.player.SessionId == "" || p.state.player.PositionAsOfTimestamp > 1000 {
++						t.Fatal("dealer play did not start its own session at the beginning", calls)
++					}
++					sessionID, position = p.state.player.SessionId, p.state.player.PositionAsOfTimestamp
++				}
+ 				if p.primaryStream != stream || (!strings.HasPrefix(mode, "dealer-") && p.state.tracks != tracks) || p.state.player.SessionId != sessionID || p.state.player.PositionAsOfTimestamp < position || p.state.player.PositionAsOfTimestamp > position+1000 || p.state.player.IsPaused != paused || creates.Load() != 1 || p.app.startCustody == nil || p.roomContentReservation != nil {
+ 					t.Fatal("prepared transfer replaced/reset", calls)
+ 				}

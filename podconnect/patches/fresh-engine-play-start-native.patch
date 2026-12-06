@@ -1,0 +1,93 @@
+diff --git a/daemon/controls.go b/daemon/controls.go
+index e287b00..0435a11 100644
+--- a/daemon/controls.go
++++ b/daemon/controls.go
+@@ -278,6 +278,12 @@ func (p *AppPlayer) loadContext(ctx context.Context, spotCtx *connectpb.Context,
+ }
+ 
+ func (p *AppPlayer) loadPreparedContext(ctx context.Context, spotCtx *connectpb.Context, ctxTracks *tracks.List, skipTo skipToFunc, paused, drop, ordered bool) error {
++	return p.loadPreparedContextWithStart(ctx, spotCtx, ctxTracks, skipTo, paused, drop, ordered, false)
++}
++
++// preparedDealer admits the first writer of a fresh engine through C START
++// (startPreparedDealerTransfer), exactly as a dealer transfer does.
++func (p *AppPlayer) loadPreparedContextWithStart(ctx context.Context, spotCtx *connectpb.Context, ctxTracks *tracks.List, skipTo skipToFunc, paused, drop, ordered, preparedDealer bool) error {
+ 	p.state.setPaused(paused)
+ 
+ 	sessionId := make([]byte, 16)
+@@ -324,7 +330,7 @@ func (p *AppPlayer) loadPreparedContext(ctx context.Context, spotCtx *connectpb.
+ 	p.state.player.Index = ctxTracks.Index()
+ 
+ 	// load current track into stream
+-	if err := p.loadCurrentTrack(ctx, paused, drop); err != nil {
++	if err := p.loadCurrentTrackWithStart(ctx, paused, drop, false, preparedDealer); err != nil {
+ 		return fmt.Errorf("failed loading current track (load context): %w", err)
+ 	}
+ 
+diff --git a/daemon/player.go b/daemon/player.go
+index a059ded..3ecf71f 100644
+--- a/daemon/player.go
++++ b/daemon/player.go
+@@ -657,6 +657,8 @@ func (p *AppPlayer) handleTransferCommand(ctx context.Context, req dealer.Reques
+ }
+ 
+ func (p *AppPlayer) handlePlayCommand(ctx context.Context, req dealer.RequestPayload, sp *spclient.Spclient) error {
++	// Decided before any state changes: is this the fresh engine's first writer?
++	bootstrap := p.dealerPlayStartRequired(req)
+ 	ctxTracks, err := tracks.NewTrackListFromContext(ctx, p.app.log, sp, req.Command.Context)
+ 	if err != nil {
+ 		return fmt.Errorf("failed creating track list: %w", err)
+@@ -697,7 +699,7 @@ func (p *AppPlayer) handlePlayCommand(ctx context.Context, req dealer.RequestPay
+ 		}
+ 	}
+ 
+-	return p.loadPreparedContext(ctx, req.Command.Context, ctxTracks, skipTo, req.Command.Options.InitiallyPaused, true, false)
++	return p.loadPreparedContextWithStart(ctx, req.Command.Context, ctxTracks, skipTo, req.Command.Options.InitiallyPaused, true, false, bootstrap)
+ }
+ 
+ func (p *AppPlayer) handleDealerRequest(ctx context.Context, req dealer.Request) error {
+diff --git a/daemon/room_content.go b/daemon/room_content.go
+index d87ee16..2cf502b 100644
+--- a/daemon/room_content.go
++++ b/daemon/room_content.go
+@@ -616,6 +616,40 @@ func (p *AppPlayer) dealerTransferStartRequired(req dealer.RequestPayload) (bool
+ 	return true, nil
+ }
+ 
++// dealerPlayStartRequired reports whether a dealer play is the first writer of
++// a fresh engine with a ready room binding. Such a play is admitted through C
++// START like a dealer transfer, so the room gets a bound route. Green 6 Dec
++// 2026 10:16: after the radio took the speaker the engine was replaced, and
++// Control's Web API play opened an ordinary writer: no START custody, so queue
++// jumps were refused and every pause fell back to a local engine pause until
++// the engine was replaced again. Any other play keeps its ordinary path.
++func (p *AppPlayer) dealerPlayStartRequired(req dealer.RequestPayload) bool {
++	if req.Command.Endpoint != "play" || p.app == nil || p.app.cfg == nil || p.app.cfg.AudioBackend != "pipe" || !p.app.cfg.ExternalVolume || p.app.cfg.RoomTransportOwnToneURL == "" {
++		return false
++	}
++	p.app.moveCustodyMu.Lock()
++	p.app.recoverUncertainCustodyLocked()
++	fresh := p.app.openedWriterGeneration == 0 && p.app.openedWriterOwner == nil &&
++		p.app.startCustody == nil && p.app.moveCustody == nil && !p.app.moveCustodyUnknown &&
++		p.app.retirementPending == nil && p.app.startOutputPermit == nil && !p.app.queueWriterBusyLocked()
++	p.app.moveCustodyMu.Unlock()
++	if !fresh {
++		return false
++	}
++	p.aliasMu.Lock()
++	defer p.aliasMu.Unlock()
++	binding := p.aliasBindingLocked()
++	if binding == nil || !binding.Ready || binding.RoomID == "" || p.state == nil || p.state.device == nil || p.state.device.SelectedAliasId == 0 {
++		return false
++	}
++	for _, requested := range []*uint32{req.TargetAliasId, req.Command.TargetAliasId} {
++		if requested != nil && *requested != 0 && *requested != p.state.device.SelectedAliasId {
++			return false
++		}
++	}
++	return true
++}
++
+ // startPreparedDealerTransfer never resolves, seeks or reloads content. It
+ // admits exactly the stream/context/session already prepared by the dealer
+ // actor through the same C and native START steps as selected-content playback.

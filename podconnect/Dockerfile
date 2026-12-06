@@ -143,6 +143,10 @@ RUN git clone --depth 1 --branch "${GO_LIBRESPOT_VERSION}" https://github.com/de
   && git apply /patches/alias-reselect-noop-native.patch \
   && git apply --check /patches/alias-reselect-noop-native-tests.patch \
   && git apply /patches/alias-reselect-noop-native-tests.patch \
+  && git apply --check /patches/fresh-engine-play-start-native.patch \
+  && git apply /patches/fresh-engine-play-start-native.patch \
+  && git apply --check /patches/fresh-engine-play-start-native-tests.patch \
+  && git apply /patches/fresh-engine-play-start-native-tests.patch \
   && go test ./ap ./daemon ./player ./output ./tracks ./audio ./session ./zeroconf ./spclient ./vorbis \
   && go build -trimpath -ldflags="-s -w" -o /go-librespot ./cmd/daemon
 
