@@ -56,3 +56,5 @@ b0b63d6944e0f9a1a72beeab16d00b3fac3f7579676d12afe4c3659f7b55c9b0  /patches/statu
 3a3aa6c23777e65611a99fa0a87934b731490192b6a7d096b5e37e02fcce6432  /patches/room-start-level-native.patch
 a0e97cfebffe856d371cc004e00960f79ef64019626348dcb2e611c2bd7b83d0  /patches/pause-local-fallback-native.patch
 ec508b91a276d3655121d0249a71ed2f38f00201e203fccfe038b8527d8bb1bf  /patches/unresolvable-context-fallback-native.patch
+f147a29826d7825a2cc1eeeadd37ee719f1d030bb964d2e47dea7ddf8a4cffd1  /patches/alias-reselect-noop-native.patch
+244c386fae59392dab938b9c3c36244ed1f1ae7d45988f5b1f3aa262c1519306  /patches/alias-reselect-noop-native-tests.patch

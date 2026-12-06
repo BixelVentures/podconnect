@@ -1,3 +1,7 @@
+## Speakers 0.26.122 — køen og pause holder, når rummet vælges igen
+
+- Rettet: Control vælger rummets HomePod før hver start, også når rummet allerede spiller. Spotify-motoren talte det som et ejerskifte og afviste derfor rummets kø og pause fra da af (»Køen svarer ikke lige nu«, pause faldt tilbage til at stoppe motoren lokalt). Fejlen gik ikke væk af sig selv (6. december, Køkkenalrum). Nu ændrer det intet at vælge det rum, der allerede er valgt, ligesom når Spotify-appen gør det. Et rigtigt rumskift virker som før.
+
 ## Speakers 0.26.121 — en start lyder kun i det valgte rum
 
 - Rettet: når et rum havde spillet og var gået i ro, kunne dets HomePod forblive valgt i baggrunden. Startede man så musik i et andet rum, lød den et par sekunder i det gamle rum (3. december: Fridas værelse, da Køkkenalrum blev startet), indtil vagthunden valgte det rigtige. Nu gør Speakers rummets HomePod til den eneste valgte, før starten svarer, men kun når motoren selv bekræfter, at den ikke har nogen session at flytte. Så kan den gamle fejl med et tavst køkken (0.26.115) ikke komme igen. Svarer motoren noget andet, skrives intet, som før.

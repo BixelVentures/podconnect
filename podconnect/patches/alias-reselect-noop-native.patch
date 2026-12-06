@@ -1,0 +1,18 @@
+diff --git a/daemon/device_alias.go b/daemon/device_alias.go
+index 99f02f1..4cc50a0 100644
+--- a/daemon/device_alias.go
++++ b/daemon/device_alias.go
+@@ -129,7 +129,12 @@ func (p *AppPlayer) selectLocalAlias(data ApiRequestDataSelectAlias, contexts ..
+ 		p.aliasMu.Unlock()
+ 		return nil, ErrAliasConflict
+ 	}
+-	p.advanceAliasRevisionLocked()
++	// Re-selecting the room that is already selected changes no owner: keep the
++	// revision, as the dealer path does, so a completed START/MOVE stays bound
++	// (Green 6 Dec 2026: Control selects the room before every start).
++	if p.state.device.SelectedAliasId != id {
++		p.advanceAliasRevisionLocked()
++	}
+ 	p.state.device.SelectedAliasId = id
+ 	binding := p.aliasBindingLocked()
+ 	p.aliasMu.Unlock()
