@@ -1,5 +1,5 @@
 diff --git a/daemon/controls.go b/daemon/controls.go
-index e287b00..0435a11 100644
+index e287b00..cbdebed 100644
 --- a/daemon/controls.go
 +++ b/daemon/controls.go
 @@ -278,6 +278,12 @@ func (p *AppPlayer) loadContext(ctx context.Context, spotCtx *connectpb.Context,
@@ -20,10 +20,51 @@ index e287b00..0435a11 100644
  
  	// load current track into stream
 -	if err := p.loadCurrentTrack(ctx, paused, drop); err != nil {
-+	if err := p.loadCurrentTrackWithStart(ctx, paused, drop, false, preparedDealer); err != nil {
++	if err := p.loadCurrentTrackStart(ctx, paused, drop, false, preparedDealer, preparedDealer); err != nil {
  		return fmt.Errorf("failed loading current track (load context): %w", err)
  	}
  
+@@ -364,7 +370,13 @@ func (p *AppPlayer) loadCurrentTrackAttempt(ctx context.Context, paused, drop, a
+ 	return p.loadCurrentTrackWithStart(ctx, paused, drop, allowUnplayableFallback, false)
+ }
+ 
+-func (p *AppPlayer) loadCurrentTrackWithStart(ctx context.Context, paused, drop, allowUnplayableFallback, preparedDealer bool) (loadErr error) {
++func (p *AppPlayer) loadCurrentTrackWithStart(ctx context.Context, paused, drop, allowUnplayableFallback, preparedDealer bool) error {
++	return p.loadCurrentTrackStart(ctx, paused, drop, allowUnplayableFallback, preparedDealer, false)
++}
++
++// playFallback: a dealer play whose START C refused before admission plays on
++// the ordinary writer in the same request (music always plays), as before.
++func (p *AppPlayer) loadCurrentTrackStart(ctx context.Context, paused, drop, allowUnplayableFallback, preparedDealer, playFallback bool) (loadErr error) {
+ 	if p.primaryStream != nil {
+ 		p.sess.Events().OnPrimaryStreamUnload(p.primaryStream, p.player.PositionMs())
+ 
+@@ -462,13 +474,22 @@ func (p *AppPlayer) loadCurrentTrackWithStart(ctx context.Context, paused, drop,
+ 	}
+ 	p.primaryLoadOrdinal++
+ 	if preparedDealer {
++		quarantined := p.contentQuarantined()
+ 		var err error
+ 		preparedStart, err = p.startPreparedDealerTransfer(ctx, paused, trackPosition)
+ 		if err != nil {
+-			return fmt.Errorf("failed admitting transfer stream for %s: %w", spotId, err)
++			reason, clean := p.playStartRefusedCleanly(preparedStart, err, quarantined)
++			if !playFallback || !clean {
++				return fmt.Errorf("failed admitting transfer stream for %s: %w", spotId, err)
++			}
++			p.app.log.Warnf("play start: bound START refused reason=%s; ordinary writer", reason)
++			preparedStart, preparedDealer = nil, false
++		}
++	}
++	if !preparedDealer {
++		if err := p.player.SetPrimaryStreamObserved(p.primaryStream.Source, paused, drop, p.primaryLoadOrdinal); err != nil {
++			return fmt.Errorf("failed setting stream for %s: %w", spotId, err)
+ 		}
+-	} else if err := p.player.SetPrimaryStreamObserved(p.primaryStream.Source, paused, drop, p.primaryLoadOrdinal); err != nil {
+-		return fmt.Errorf("failed setting stream for %s: %w", spotId, err)
+ 	}
+ 
+ 	p.sess.Events().PostPrimaryStreamLoad(p.primaryStream, paused)
 diff --git a/daemon/player.go b/daemon/player.go
 index a059ded..3ecf71f 100644
 --- a/daemon/player.go
@@ -47,10 +88,39 @@ index a059ded..3ecf71f 100644
  
  func (p *AppPlayer) handleDealerRequest(ctx context.Context, req dealer.Request) error {
 diff --git a/daemon/room_content.go b/daemon/room_content.go
-index d87ee16..2cf502b 100644
+index d87ee16..6e38293 100644
 --- a/daemon/room_content.go
 +++ b/daemon/room_content.go
-@@ -616,6 +616,40 @@ func (p *AppPlayer) dealerTransferStartRequired(req dealer.RequestPayload) (bool
+@@ -6,6 +6,7 @@ import (
+ 	"encoding/base64"
+ 	"encoding/hex"
+ 	"encoding/json"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"math/big"
+@@ -117,6 +118,9 @@ type contentCapture struct {
+ 	OldOwner                                                                        *roomTransportIdentity
+ }
+ type contentOperation struct {
++	// C answered the prepare with 409: it refused before creating any START
++	// slot. The dealer caller keeps its prepared stream (see discard).
++	prepareRefused bool
+ 	// Set only by the authenticated dealer actor for its already prepared stream.
+ 	preparedDealer     bool
+ 	preparedPaused     bool
+@@ -234,7 +238,9 @@ func (op *contentOperation) finish(state string) {
+ func (op *contentOperation) discard() {
+ 	op.mu.Lock()
+ 	stream := op.Stream
+-	adopted := op.Published
++	// A dealer load owns its prepared stream when C refused before admission:
++	// it either plays it on the ordinary writer or closes it in its own cleanup.
++	adopted := op.Published || (op.preparedDealer && op.prepareRefused)
+ 	if !adopted {
+ 		op.Stream = nil
+ 	}
+@@ -616,6 +622,86 @@ func (p *AppPlayer) dealerTransferStartRequired(req dealer.RequestPayload) (bool
  	return true, nil
  }
  
@@ -88,6 +158,91 @@ index d87ee16..2cf502b 100644
 +	return true
 +}
 +
++func (p *AppPlayer) contentQuarantined() bool {
++	p.aliasMu.Lock()
++	defer p.aliasMu.Unlock()
++	return p.roomContentQuarantined
++}
++
++// playStartRefusedCleanly reports whether a failed prepared START left nothing
++// behind: it failed before C admission (op == nil: Native checks or C's state
++// read refused) or C refused its prepare with 409 (no START slot exists), and
++// no writer, custody or retirement was made. Only then may the play use the
++// ordinary writer. The quarantine this attempt set is lifted again; one that
++// existed before it stays.
++func (p *AppPlayer) playStartRefusedCleanly(op *contentOperation, err error, quarantinedBefore bool) (string, bool) {
++	reason := "native_precheck"
++	var state *contentStateError
++	if errors.As(err, &state) {
++		reason = "c_state_" + state.stage
++	}
++	if op != nil {
++		op.mu.Lock()
++		refused := op.Terminal && op.State == "rejected" && op.prepareRefused && !op.Possible && !op.Published && op.CReceipt == nil && op.Actual == nil
++		op.mu.Unlock()
++		if !refused {
++			return "", false
++		}
++		reason = "c_prepare_409"
++	}
++	p.app.moveCustodyMu.Lock()
++	clean := p.app.openedWriterGeneration == 0 && p.app.openedWriterOwner == nil && p.app.openedWriter.FD == "" &&
++		p.app.startCustody == nil && p.app.moveCustody == nil &&
++		!p.app.moveCustodyUnknown && p.app.retirementPending == nil && p.app.startOutputPermit == nil && !p.app.queueWriterBusyLocked()
++	p.app.moveCustodyMu.Unlock()
++	if !clean {
++		return "", false
++	}
++	p.aliasMu.Lock()
++	defer p.aliasMu.Unlock()
++	if p.roomContentReservation != nil {
++		return "", false
++	}
++	if !quarantinedBefore {
++		p.roomContentQuarantined = false
++	}
++	return reason, !p.roomContentQuarantined
++}
++
  // startPreparedDealerTransfer never resolves, seeks or reloads content. It
  // admits exactly the stream/context/session already prepared by the dealer
  // actor through the same C and native START steps as selected-content playback.
+diff --git a/daemon/room_content_c.go b/daemon/room_content_c.go
+index a17f7ca..8eb7be9 100644
+--- a/daemon/room_content_c.go
++++ b/daemon/room_content_c.go
+@@ -255,8 +255,13 @@ func (op *contentOperation) cValid(reply contentCReceipt, endpoint string) bool
+ 	return true
+ }
+ func (op *contentOperation) cCall(ctx context.Context, method, endpoint string, payload any) (contentCReceipt, error) {
++	return op.cCallStage(ctx, method, endpoint, payload, nil)
++}
++
++// cCallStage is cCall that also reports the transport failure stage.
++func (op *contentOperation) cCallStage(ctx context.Context, method, endpoint string, payload any, stage *string) (contentCReceipt, error) {
+ 	var reply contentCReceipt
+-	err := contentHTTP(ctx, method, op.Capture.endpoint(endpoint), payload, &reply)
++	err := contentHTTPStage(ctx, method, op.Capture.endpoint(endpoint), payload, &reply, stage)
+ 	schemaEndpoint := strings.Split(endpoint, "/")[0]
+ 	if err != nil || !op.cValid(reply, schemaEndpoint) {
+ 		return reply, ErrAliasConflict
+diff --git a/daemon/room_content_execute.go b/daemon/room_content_execute.go
+index 04b0494..ce804b5 100644
+--- a/daemon/room_content_execute.go
++++ b/daemon/room_content_execute.go
+@@ -134,7 +134,14 @@ func (op *contentOperation) commit(ctx context.Context, server *ConcreteApiServe
+ 		failed("admission", "context_done", "")
+ 		return
+ 	}
+-	prepared, err := op.cCall(ctx, "POST", "prepare", op.cPrepareBody())
++	prepareStage := ""
++	prepared, err := op.cCallStage(ctx, "POST", "prepare", op.cPrepareBody(), &prepareStage)
++	if err != nil && prepareStage == "status_409" {
++		// OwnTone answers 409 only before it creates a START slot.
++		op.mu.Lock()
++		op.prepareRefused = true
++		op.mu.Unlock()
++	}
+ 	if err != nil || prepared.Phase != "prepared" {
+ 		failed("c_prepare", cFailure(err), "")
+ 		return
