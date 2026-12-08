@@ -153,6 +153,43 @@ func TestRadioStationChangeKeepsTheCurrentVolume(t *testing.T) {
 	}
 }
 
+// Owner, 8 Dec: switching station while the radio plays must keep the level
+// the owner set, also when it was turned down; only a cold start uses the
+// start level. Repeated quick station changes keep it too.
+func TestRadioStationChangeKeepsALoweredVolume(t *testing.T) {
+	now := sessionFixture(t)
+	p, fake, _ := newTestRadio(t)
+	if err := radioStart(t, p, "b1", "p3", "r7", nil); err != nil {
+		t.Fatal(err)
+	}
+	for i, level := range []int{12, 31} {
+		v := level
+		if _, err := p.execute(context.Background(), radioCommand{ActionID: fmt.Sprintf("b-vol-%d", i), Action: "volume", VolumePercent: &v}); err != nil {
+			t.Fatal(err)
+		}
+		for j, station := range []string{"p1", "p3", "p1"} {
+			if err := radioStart(t, p, fmt.Sprintf("b-%d-%d", i, j), station, "r7", nil); err != nil {
+				t.Fatal(err)
+			}
+			if fake.volumes["107"] != level || *p.snapshot().VolumePercent != level {
+				t.Fatalf("station change %d after setting %d played at %d (state %d)", j, level, fake.volumes["107"], *p.snapshot().VolumePercent)
+			}
+		}
+	}
+	// A cold start after the long quiet uses the start level again.
+	if _, err := p.execute(context.Background(), radioCommand{ActionID: "b-stop", Action: "stop"}); err != nil {
+		t.Fatal(err)
+	}
+	fake.volumes["107"] = 60
+	*now = now.Add(sessionQuietAfter)
+	if err := radioStart(t, p, "b-cold", "p3", "r7", nil); err != nil {
+		t.Fatal(err)
+	}
+	if fake.volumes["107"] != 35 {
+		t.Fatalf("cold start after the quiet played at %d, want 35", fake.volumes["107"])
+	}
+}
+
 // Spotify played at 60 % in Køkkenalrum a minute ago: the radio there starts
 // at 60, not at the radio player's own remembered level.
 func TestRadioWithinASpotifySessionStartsAtTheSessionLevel(t *testing.T) {

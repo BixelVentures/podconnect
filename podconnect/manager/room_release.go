@@ -378,6 +378,14 @@ func roomRows(r *http.Request, includeRelease bool) []roomInfo {
 		if idx, _ := matchOutput(devs, rm.HomepodID, rm.HomepodName); idx >= 0 && devs[idx].hasVolume {
 			info.Volume = devs[idx].volume
 		}
+		// While the radio plays here the HomePod plays the radio player's level, not
+		// Spotify's (idle) output volume on the primary OwnTone (Green 8 Dec: the
+		// slider snapped back to Spotify's 8 while the radio played at 35).
+		if info.Source == "radio" {
+			if playing, level := radioOwner.playingLevel(rm.ID); playing && level >= 0 {
+				info.Volume = level
+			}
+		}
 		if includeRelease {
 			info.Release = roomReleaseForDisplay(r.Context(), rm)
 		}

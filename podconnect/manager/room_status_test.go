@@ -152,6 +152,55 @@ func TestRadioRoomReportsRadioAsItsSource(t *testing.T) {
 	}
 }
 
+// Green 8 Dec: radio played in Køkkenalrum at the owner's 35 while the room row
+// (and so HA's slider) reported Spotify's idle output volume (8) on the primary
+// OwnTone. While the radio plays the row reports the radio's level; once it
+// stops, the row reports the Spotify output's volume again.
+func TestRadioRoomReportsTheRadiosVolume(t *testing.T) {
+	setRadio := func(source, state, target string, volume *int) {
+		radioOwner.mu.Lock()
+		radioOwner.state.SourceKind, radioOwner.state.State, radioOwner.state.TargetID = source, state, target
+		radioOwner.state.VolumePercent = volume
+		radioOwner.mu.Unlock()
+	}
+	radioOwner.mu.Lock()
+	old := radioOwner.state
+	radioOwner.mu.Unlock()
+	t.Cleanup(func() {
+		radioOwner.mu.Lock()
+		radioOwner.state = old
+		radioOwner.mu.Unlock()
+	})
+	stopped := `{"username":"u","stopped":true}`
+	for _, level := range []int{35, 12, 60} { // start level, a drag down, a drag up
+		v := level
+		setRadio("radio", "playing", "r0", &v)
+		byID := roomsRead(t, stopped, noneSelected, "stop")
+		if r0 := byID["r0"]; r0.Source != "radio" || r0.Volume != level {
+			t.Fatalf("radio at %d: row reports %+v", level, r0)
+		}
+		if r6 := byID["r6"]; r6.Volume != 12 {
+			t.Fatalf("another room took the radio's level: %+v", r6)
+		}
+	}
+	// After a move to r7 the radio's level follows the radio to r7.
+	v := 40
+	setRadio("radio", "playing", "r7", &v)
+	byID := roomsRead(t, stopped, noneSelected, "stop")
+	if byID["r7"].Volume != 40 || byID["r0"].Volume != 30 {
+		t.Fatalf("after move: r0 %+v r7 %+v", byID["r0"], byID["r7"])
+	}
+	// Radio stopped, Spotify plays in r7 again: Spotify's output volume.
+	setRadio("none", "stopped", "", nil)
+	byID = roomsRead(t, playingEngine, fridaSelected, "play")
+	if r7 := byID["r7"]; r7.Source != "spotify" || r7.Volume != 8 {
+		t.Fatalf("Spotify after radio: %+v", r7)
+	}
+	if byID["r0"].Volume != 30 {
+		t.Fatalf("r0 after radio: %+v", byID["r0"])
+	}
+}
+
 func TestActiveRouteFallsBackToSelectedAlias(t *testing.T) {
 	rooms := radioRooms()
 	gl := glStatus{Active: true, SelAlias: 3}
