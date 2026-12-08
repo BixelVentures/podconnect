@@ -16,6 +16,7 @@ import (
 type roomQueueFixture struct {
 	Autoplay           json.RawMessage
 	EmptyOrdinary      bool
+	PrepareOccurrence  string
 	DenyAutoplay       bool
 	AutoplayReads      []bool
 	AutoplayPrepares   []bool
@@ -117,7 +118,7 @@ func newRoomQueueFixture(t *testing.T) *roomQueueFixture {
 				Percent int            `json:"volume_percent"`
 				Queue   queueSelection `json:"queue"`
 			}
-			if queueClosedJSON(body, &request) != nil || request.Action != "queue" || request.Percent != 0 || request.Queue.Occurrence != strings.Repeat("2", 24) || request.Room != "r0" || request.Homepod != "42" {
+			if queueClosedJSON(body, &request) != nil || request.Action != "queue" || request.Percent != 0 || request.Queue.Occurrence != f.prepareOccurrence() || request.Room != "r0" || request.Homepod != "42" {
 				t.Fatalf("native selected exact occurrence incorrectly: %s", body)
 			}
 			f.AutoplayPrepares = append(f.AutoplayPrepares, autoplay)
@@ -139,7 +140,7 @@ func newRoomQueueFixture(t *testing.T) *roomQueueFixture {
 				Queue     queueSelection        `json:"queue"`
 				Writer    queueWriterProof      `json:"writer_proof"`
 			}
-			if queueClosedJSON(body, &request) != nil || request.Action != "queue" || request.Writer != f.Writer || request.Queue.Occurrence != strings.Repeat("2", 24) || request.Digest != strings.Repeat("c", 64) {
+			if queueClosedJSON(body, &request) != nil || request.Action != "queue" || request.Writer != f.Writer || request.Queue.Occurrence != f.prepareOccurrence() || request.Digest != strings.Repeat("c", 64) {
 				t.Fatalf("C pin omitted exact queue/writer/digest: %s", body)
 			}
 			route := f.Route
@@ -168,6 +169,12 @@ func newRoomQueueFixture(t *testing.T) *roomQueueFixture {
 		}
 	}
 	return f
+}
+func (f *roomQueueFixture) prepareOccurrence() string {
+	if f.PrepareOccurrence != "" {
+		return f.PrepareOccurrence
+	}
+	return strings.Repeat("2", 24)
 }
 func (f *roomQueueFixture) read(t *testing.T, autoplay ...string) *httptest.ResponseRecorder {
 	t.Helper()
@@ -716,5 +723,142 @@ func TestRoomQueuePausedShowsNativeQueueWithoutOutput(t *testing.T) {
 	}
 	if f.prepare(t, strings.Repeat("2", 24)).Code != 409 || len(f.Writes) != 0 {
 		t.Fatal("read-only queue staged a jump", f.Writes)
+	}
+}
+
+// A short context rest is followed by the exact autoplay preview rows, up to
+// 20. A context row selects through the ordinary observation; an appended row
+// selects its own native preview occurrence, like an all-autoplay read.
+func TestRoomQueueContextTailAppendsAutoplayRows(t *testing.T) {
+	const uri = "spotify:track:BBBBBBBBBBBBBBBBBBBBBB"
+	tailItems := func(count int) ([]queueNativeItem, map[string]string) {
+		items, ids := []queueNativeItem{}, map[string]string{}
+		for i := 0; i < count; i++ {
+			id := fmt.Sprintf("%024x", 0xabc000+i)
+			items = append(items, queueNativeItem{id, i, uri, false})
+			ids[id] = fmt.Sprintf("display-%024x", 0xdef000+i)
+		}
+		return items, ids
+	}
+	for _, name := range []string{"select-tail", "select-context", "capped", "queued-row", "wrong-revision", "not-opted"} {
+		t.Run(name, func(t *testing.T) {
+			f := newRoomQueueFixture(t)
+			count := 3
+			if name == "capped" {
+				count = 20
+			}
+			items, ids := tailItems(count)
+			tail := nativeQueueAutoplayPreview{Kind: "tail", DisplayIDs: ids, Observation: strings.Repeat("d", 32), Revision: 7, Expires: 4000, Items: items,
+				Metadata: map[string]queueDisplayMetadata{uri: {"Autoplay Song", "Artist", ""}}}
+			if name == "queued-row" {
+				tail.Items[0].Queued = true
+			}
+			if name == "wrong-revision" {
+				tail.Revision = 8
+			}
+			f.Autoplay, _ = json.Marshal(tail)
+			headers := []string{"1"}
+			if name == "not-opted" {
+				headers = nil
+			}
+			out := f.read(t, headers...)
+			if name == "queued-row" || name == "wrong-revision" {
+				if out.Code != http.StatusConflict || roomQueueStore.Read != nil {
+					t.Fatal("invalid tail was accepted", out.Code, out.Body.String())
+				}
+				return
+			}
+			var response struct {
+				Queue struct {
+					Observation string            `json:"observation_id"`
+					Items       []queueNativeItem `json:"items"`
+					Truncated   bool              `json:"truncated"`
+				} `json:"queue"`
+				Autoplay *queueAutoplayDisplay `json:"autoplay"`
+			}
+			if out.Code != http.StatusOK || json.Unmarshal(out.Body.Bytes(), &response) != nil {
+				t.Fatal(out.Code, out.Body.String())
+			}
+			if name == "not-opted" {
+				if len(response.Queue.Items) != 2 || response.Autoplay != nil {
+					t.Fatal("tail reached a client that did not opt in", out.Body.String())
+				}
+				return
+			}
+			want := min(2+count, 20)
+			if response.Queue.Observation != strings.Repeat("a", 32) || len(response.Queue.Items) != want ||
+				response.Queue.Truncated != (name == "capped") || response.Autoplay == nil ||
+				response.Autoplay.Kind != "promotion" || len(response.Autoplay.DisplayIDs) != want-2 {
+				t.Fatal("tail not appended under the context's observation", out.Body.String())
+			}
+			for i, item := range response.Queue.Items {
+				if item.Position != i || (i >= 2) != (response.Autoplay.DisplayIDs[item.ID] != "") {
+					t.Fatal("tail rows misplaced or unmarked", out.Body.String())
+				}
+			}
+			roomQueueStore.Lock()
+			label := roomQueueStore.Read.Native.Metadata[uri]
+			roomQueueStore.Unlock()
+			if label.Name != "Autoplay Song" {
+				t.Fatal("tail metadata lost")
+			}
+			selection := queueSelection{strings.Repeat("a", 32), f.Owner.Session, 7, strings.Repeat("2", 24)}
+			wantNative := selection
+			if name != "select-context" {
+				selection.Occurrence = items[0].ID
+				f.PrepareOccurrence = items[0].ID
+				wantNative = queueSelection{tail.Observation, f.Owner.Session, 7, items[0].ID}
+			}
+			if name == "capped" {
+				// A row beyond the 20 shown has no authority at all.
+				beyond := selection
+				beyond.Occurrence = items[18].ID
+				if f.prepareSelection(t, beyond).Code != http.StatusConflict || len(f.Writes) != 0 {
+					t.Fatal("hidden tail row was selectable")
+				}
+				if f.read(t, "1").Code != http.StatusOK {
+					t.Fatal("re-read")
+				}
+			}
+			result := f.prepareSelection(t, selection)
+			var staged struct {
+				Queue queueSelection `json:"queue"`
+			}
+			if result.Code != http.StatusOK || json.Unmarshal(result.Body.Bytes(), &staged) != nil || staged.Queue != selection {
+				t.Fatal("prepare did not echo the client's selection", result.Code, result.Body.String())
+			}
+			if len(f.AutoplayPrepares) != 1 || f.AutoplayPrepares[0] != (name != "select-context") || f.LastSelection != wantNative {
+				t.Fatalf("row did not select its own native authority: %v %v", f.AutoplayPrepares, f.LastSelection)
+			}
+			if roomQueueCommit(t).Code != http.StatusOK || roomQueueCommit(t).Code != http.StatusConflict {
+				t.Fatal("exact action did not commit once")
+			}
+		})
+	}
+}
+
+// A long or truncated context never carries a tail.
+func TestRoomQueueContextTailNeedsShortCompleteRest(t *testing.T) {
+	f := newRoomQueueFixture(t)
+	n := nativeRoomQueueState{Observation: strings.Repeat("a", 32), Revision: 7, Expires: 5000, Owner: f.Owner}
+	tail, _ := json.Marshal(nativeQueueAutoplayPreview{Kind: "tail", DisplayIDs: map[string]string{strings.Repeat("3", 24): "display-" + strings.Repeat("c", 24)},
+		Observation: strings.Repeat("d", 32), Revision: 7, Expires: 4000, Items: []queueNativeItem{{strings.Repeat("3", 24), 0, "spotify:track:BBBBBBBBBBBBBBBBBBBBBB", false}}})
+	for _, rows := range []int{0, queueAutoplayTailBelow} {
+		for _, truncated := range []bool{false, true} {
+			if rows == 0 && !truncated {
+				continue
+			}
+			state := n
+			state.Items = []queueNativeItem{}
+			for i := 0; i < rows; i++ {
+				state.Items = append(state.Items, queueNativeItem{fmt.Sprintf("%024x", i+1), i, "spotify:track:AAAAAAAAAAAAAAAAAAAAAA", false})
+			}
+			state.Truncated = truncated
+			raw := json.RawMessage(tail)
+			state.Autoplay = &raw
+			if _, ok := projectQueueAutoplay(&state, true); ok {
+				t.Fatalf("tail accepted for rows=%d truncated=%v", rows, truncated)
+			}
+		}
 	}
 }

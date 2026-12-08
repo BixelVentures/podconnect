@@ -95,7 +95,7 @@ jobs:
           done
           git apply --check "$patch_dir/dealer-fieldcodes-native.patch"
           git apply "$patch_dir/dealer-fieldcodes-native.patch"
-          for patch in queue-occurrence-continuity-native.patch status-health-diagnostics-native.patch queue-writer-inspection-native.patch connect-transfer-retirement-native.patch room-autoplay-native.patch last-command-wins-native.patch room-start-level-native.patch pause-local-fallback-native.patch unresolvable-context-fallback-native.patch alias-reselect-noop-native.patch alias-reselect-noop-native-tests.patch fresh-engine-play-start-native.patch fresh-engine-play-start-native-tests.patch; do
+          for patch in queue-occurrence-continuity-native.patch status-health-diagnostics-native.patch queue-writer-inspection-native.patch connect-transfer-retirement-native.patch room-autoplay-native.patch last-command-wins-native.patch room-start-level-native.patch pause-local-fallback-native.patch unresolvable-context-fallback-native.patch alias-reselect-noop-native.patch alias-reselect-noop-native-tests.patch fresh-engine-play-start-native.patch fresh-engine-play-start-native-tests.patch context-tail-autoplay-native.patch context-tail-autoplay-native-tests.patch; do
             git apply --check "$patch_dir/$patch"
             git apply "$patch_dir/$patch"
           done
