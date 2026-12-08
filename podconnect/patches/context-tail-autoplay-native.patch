@@ -1,0 +1,402 @@
+diff --git a/daemon/autoplay_preview.go b/daemon/autoplay_preview.go
+index a697ae0..1a22b9a 100644
+--- a/daemon/autoplay_preview.go
++++ b/daemon/autoplay_preview.go
+@@ -41,12 +41,13 @@ type autoplayPreview struct {
+ 	actionItems  []nativeQueueItem
+ 	displayIDs   []string
+ 	metadata     map[string]queueMetadata
++	key          autoplayStationKey
+ }
+ 
+ // The player actor owns the preview and publishes no playback state from its worker.
+ func (p *AppPlayer) warmAutoplayPreview(ctx context.Context, offer *nativeQueueOffer) {
+ 	p.collectAutoplayPreview()
+-	if len(offer.Snapshot.Items) != 0 || offer.Snapshot.Truncated || !p.canPreviewAutoplay() {
++	if !autoplayPreviewWanted(len(offer.Snapshot.Items), offer.Snapshot.Truncated) || !p.canPreviewAutoplay() {
+ 		p.clearAutoplayPreview()
+ 		return
+ 	}
+@@ -63,22 +64,36 @@ func (p *AppPlayer) warmAutoplayPreview(ctx context.Context, offer *nativeQueueO
+ 	if client == nil {
+ 		return
+ 	}
+-	// The exact empty bound observation has already established end of context.
+-	// Snapshot only resident history, without a second page read on the actor.
++	// The exact bound observation, empty or a complete short rest (not
++	// truncated), has already established end of context. Snapshot only
++	// resident history, without a second page read on the actor.
+ 	recent := offer.Tracks.ResidentAutoplayHistory(autoplayPreviewHistory)
+ 	if len(recent) == 0 {
+ 		return
+ 	}
+ 	state := p.state.player
+-	result := make(chan *autoplayStation, 1)
+-	done := make(chan struct{})
+-	readCtx, cancel := context.WithTimeout(ctx, autoplayPreviewTimeout)
+-	pendingUntil, _ := readCtx.Deadline()
++	key := p.autoplayStationKeyFor(offer.Tracks, recent)
++	cached, known := p.cachedAutoplayStation(key)
++	if known && cached == nil {
++		return // The provider refused this context a moment ago; no new call per read.
++	}
+ 	preview := &autoplayPreview{
+ 		owner: offer, options: proto.Clone(state.Options).(*connectpb.ContextPlayerOptions),
+ 		uri: state.ContextUri, played: state.GetTrack().GetUri(),
+-		until: time.Now().Add(autoplayPreviewLifetime), pending: result, pendingUntil: pendingUntil, done: done, cancel: cancel,
++		until: time.Now().Add(autoplayPreviewLifetime), key: key,
++	}
++	if known {
++		// One station per context: a new track, read or screen reuses it, and
++		// the end of the context plays exactly these rows.
++		preview.station, preview.cancel = cached, func() {}
++		p.autoplayPreview = preview
++		return
+ 	}
++	result := make(chan *autoplayStation, 1)
++	done := make(chan struct{})
++	readCtx, cancel := context.WithTimeout(ctx, autoplayPreviewTimeout)
++	pendingUntil, _ := readCtx.Deadline()
++	preview.pending, preview.pendingUntil, preview.done, preview.cancel = result, pendingUntil, done, cancel
+ 	p.autoplayPreview = preview
+ 	log := p.app.log
+ 	uri, played, shuffle := preview.uri, preview.played, preview.options.GetShufflingContext()
+@@ -145,6 +160,10 @@ func (p *AppPlayer) collectAutoplayPreview() {
+ 	select {
+ 	case preview.station = <-preview.pending:
+ 		preview.pending = nil
++		if preview.station != nil || !preview.until.IsZero() {
++			// A cancelled read is not a provider answer; everything else is.
++			p.storeAutoplayStation(preview.key, preview.station)
++		}
+ 		if preview.until.IsZero() {
+ 			p.autoplayPreview = nil
+ 		}
+diff --git a/daemon/autoplay_queue_http.go b/daemon/autoplay_queue_http.go
+index 783423d..3ca6fb7 100644
+--- a/daemon/autoplay_queue_http.go
++++ b/daemon/autoplay_queue_http.go
+@@ -38,44 +38,23 @@ type queueAutoplayPromotionResponse struct {
+ 	Metadata   map[string]queueMetadata `json:"metadata,omitempty"`
+ }
+ 
++// queueAutoplayTailPending is never serialized: the read carries the
++// context rows now and waits, like an empty pending read, for the station.
++type queueAutoplayTailPending struct{}
++
+ // Run inside the queue read actor turn so current, preview and promotion are
+ // all bound to the one just-issued ordinary observation.
+ func (p *AppPlayer) autoplayQueueExtension(ctx context.Context, current queueStateResponse) any {
+ 	if len(current.Items) == 0 && !current.Truncated {
+-		value, err := p.readAutoplayPreview(ctx, current.Owner, true)
+-		if err != nil {
+-			return nil
+-		}
+-		view := value.(prospectiveQueueView)
+-		if len(view.Rows) == 0 {
+-			preview := p.autoplayPreview
+-			if preview.pending != nil && time.Now().Before(preview.pendingUntil) &&
+-				preview.owner.Writer.Wire == current.Writer {
+-				return queueAutoplayPendingResponse{Kind: "pending"}
+-			}
+-			return nil
+-		}
+-		choice := p.autoplayPreview.choice
+-		expires := min(current.Expires, int(time.Until(choice.Expires).Milliseconds()))
+-		if expires < 1 {
+-			return nil
+-		}
+-		response := queueAutoplayPreviewResponse{
+-			Kind: "preview", ObservationID: choice.Snapshot.ObservationID,
+-			Revision: choice.Snapshot.QueueRevision, Expires: expires, Items: choice.Snapshot.Items,
+-			Truncated: view.Truncated, DisplayIDs: make(map[string]string, len(view.Rows)),
+-			Metadata: make(map[string]queueMetadata),
+-		}
+-		for _, row := range view.Rows {
+-			response.DisplayIDs[row.Selection.OccurrenceID] = row.DisplayID
+-			if row.Metadata.Name != "" {
+-				response.Metadata[row.URI] = row.Metadata
+-			}
+-		}
+-		return response
++		return p.autoplayPreviewExtension(ctx, current, "preview", queueAutoplayPendingResponse{Kind: "pending"})
+ 	}
+ 	value, err := p.readAutoplayPromotion(ctx, autoplayPromotionRead{current.Owner, current.ObservationID})
+ 	if err != nil {
++		// A short complete rest of the context: Spotify's autoplay rows follow
++		// it, with the same exact station, ids and selection as an empty read.
++		if autoplayPreviewWanted(len(current.Items), current.Truncated) {
++			return p.autoplayPreviewExtension(ctx, current, "tail", queueAutoplayTailPending{})
++		}
+ 		return nil
+ 	}
+ 	rows := value.([]autoplayPromotedRow)
+@@ -92,6 +71,40 @@ func (p *AppPlayer) autoplayQueueExtension(ctx context.Context, current queueSta
+ 	return response
+ }
+ 
++func (p *AppPlayer) autoplayPreviewExtension(ctx context.Context, current queueStateResponse, kind string, pending any) any {
++	value, err := p.readAutoplayPreview(ctx, current.Owner, true)
++	if err != nil {
++		return nil
++	}
++	view := value.(prospectiveQueueView)
++	if len(view.Rows) == 0 {
++		preview := p.autoplayPreview
++		if preview.pending != nil && time.Now().Before(preview.pendingUntil) &&
++			preview.owner.Writer.Wire == current.Writer {
++			return pending
++		}
++		return nil
++	}
++	choice := p.autoplayPreview.choice
++	expires := min(current.Expires, int(time.Until(choice.Expires).Milliseconds()))
++	if expires < 1 {
++		return nil
++	}
++	response := queueAutoplayPreviewResponse{
++		Kind: kind, ObservationID: choice.Snapshot.ObservationID,
++		Revision: choice.Snapshot.QueueRevision, Expires: expires, Items: choice.Snapshot.Items,
++		Truncated: view.Truncated, DisplayIDs: make(map[string]string, len(view.Rows)),
++		Metadata: make(map[string]queueMetadata),
++	}
++	for _, row := range view.Rows {
++		response.DisplayIDs[row.Selection.OccurrenceID] = row.DisplayID
++		if row.Metadata.Name != "" {
++			response.Metadata[row.URI] = row.Metadata
++		}
++	}
++	return response
++}
++
+ // Wait for the original provider work off the player actor. Reserve part of
+ // the existing HTTP deadline for one fresh owner read, with pending as fallback.
+ func (s *ConcreteApiServer) finishAutoplayQueueRead(ctx context.Context, request roomTransportStateRequest, pending queueStateResponse) (any, error) {
+diff --git a/daemon/autoplay_station.go b/daemon/autoplay_station.go
+new file mode 100644
+index 0000000..faf0f1e
+--- /dev/null
++++ b/daemon/autoplay_station.go
+@@ -0,0 +1,98 @@
++package daemon
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/hex"
++	"strings"
++	"time"
++
++	"github.com/devgianlu/go-librespot/session"
++	"github.com/devgianlu/go-librespot/tracks"
++)
++
++const (
++	// A context's rest shorter than this also shows Spotify's autoplay rows
++	// after it, so the queue reads as what will actually play next.
++	autoplayTailBelow = 10
++	// One resolved station serves its whole context: the last songs of a
++	// playlist, a pause, and the end of the context itself.
++	autoplayStationLifetime = 45 * time.Minute
++	// A refused or timed out resolve is not retried per read or per track.
++	autoplayStationRetry = 2 * time.Minute
++)
++
++// The station Spotify autoplay continues with is a function of the session,
++// the exact context list, its URI, the shuffle option and the seed history.
++type autoplayStationKey struct {
++	session *session.Session
++	tracks  *tracks.List
++	uri     string
++	shuffle bool
++	seed    string
++}
++
++type autoplayStationCache struct {
++	key     autoplayStationKey
++	station *autoplayStation // nil: the provider refused this key until expiry
++	until   time.Time
++}
++
++// autoplayPreviewWanted: the context has ended (no rows) or its complete rest
++// is short. A truncated observation never establishes the end of context.
++func autoplayPreviewWanted(rows int, truncated bool) bool {
++	return !truncated && rows < autoplayTailBelow
++}
++
++func (p *AppPlayer) autoplayStationKeyFor(list *tracks.List, recent []string) autoplayStationKey {
++	digest := sha256.Sum256([]byte(strings.Join(recent, "\n")))
++	state := p.state.player
++	return autoplayStationKey{p.sess, list, state.ContextUri, state.Options.GetShufflingContext(), hex.EncodeToString(digest[:])}
++}
++
++func (p *AppPlayer) cachedAutoplayStation(key autoplayStationKey) (*autoplayStation, bool) {
++	cache := p.autoplayStation
++	if cache == nil || cache.key != key || !time.Now().Before(cache.until) {
++		p.autoplayStation = nil
++		return nil, false
++	}
++	return cache.station, true
++}
++
++func (p *AppPlayer) storeAutoplayStation(key autoplayStationKey, station *autoplayStation) {
++	lifetime := autoplayStationLifetime
++	if station == nil {
++		lifetime = autoplayStationRetry
++	}
++	p.autoplayStation = &autoplayStationCache{key, station, time.Now().Add(lifetime)}
++}
++
++// currentAutoplayStation is the cached station for the context that is
++// playing now, or nil. It never calls the provider.
++func (p *AppPlayer) currentAutoplayStation() *autoplayStation {
++	if p.autoplayStation == nil || p.state == nil || p.state.tracks == nil || p.state.player == nil ||
++		p.app.cfg.DisableAutoplay || strings.HasPrefix(p.state.player.ContextUri, "spotify:station:") {
++		return nil
++	}
++	recent := p.state.tracks.ResidentAutoplayHistory(autoplayPreviewHistory)
++	if len(recent) == 0 {
++		return nil
++	}
++	station, _ := p.cachedAutoplayStation(p.autoplayStationKeyFor(p.state.tracks, recent))
++	return station
++}
++
++// takeAutoplayStation consumes the cached station at the end of its context
++// and stages a detached copy at its first row, exactly as previewed.
++func (p *AppPlayer) takeAutoplayStation(ctx context.Context) *autoplayStation {
++	station := p.currentAutoplayStation()
++	p.autoplayStation = nil
++	if station == nil {
++		return nil
++	}
++	staged, err := station.tracks.PrepareStationOccurrence(ctx, 0)
++	if err != nil {
++		return nil
++	}
++	return &autoplayStation{station.context, staged, station.occurrences}
++}
+diff --git a/daemon/controls.go b/daemon/controls.go
+index cbdebed..66df73b 100644
+--- a/daemon/controls.go
++++ b/daemon/controls.go
+@@ -829,6 +829,7 @@ func (p *AppPlayer) advanceNext(ctx context.Context, forceNext, drop bool) (bool
+ 
+ 		if preview != nil {
+ 			station := preview.station
++			p.autoplayStation = nil // Its list is now the playing context.
+ 			if err := p.loadPreparedContext(ctx, station.context, station.tracks, nil, false, drop, true); err != nil {
+ 				p.app.log.WithError(err).Warn("failed loading prepared autoplay station")
+ 				return false, nil
+@@ -836,6 +837,15 @@ func (p *AppPlayer) advanceNext(ctx context.Context, forceNext, drop bool) (bool
+ 			p.recordAutoplayPromotion(preview, 0)
+ 			return true, nil
+ 		}
++		// The station the queue showed after this context's last rows plays,
++		// rather than a second resolve that would pick other songs.
++		if station := p.takeAutoplayStation(ctx); station != nil {
++			if err := p.loadPreparedContext(ctx, station.context, station.tracks, nil, false, drop, true); err != nil {
++				p.app.log.WithError(err).Warn("failed loading prepared autoplay station")
++				return false, nil
++			}
++			return true, nil
++		}
+ 
+ 		// Consider all tracks as recent because we got here by reaching the end of the context
+ 		var prevTrackUris []string
+diff --git a/daemon/player.go b/daemon/player.go
+index 3ecf71f..b04b6b4 100644
+--- a/daemon/player.go
++++ b/daemon/player.go
+@@ -61,6 +61,7 @@ type AppPlayer struct {
+ 	queueMetadata                    queueMetadataCache
+ 	autoplayPreview                  *autoplayPreview
+ 	autoplayPromotion                *autoplayPromotion
++	autoplayStation                  *autoplayStationCache
+ 	app                              *App
+ 	sess                             *session.Session
+ 
+diff --git a/daemon/room_next.go b/daemon/room_next.go
+index 3b3e0fa..07c262c 100644
+--- a/daemon/room_next.go
++++ b/daemon/room_next.go
+@@ -53,28 +53,43 @@ func (p *AppPlayer) prepareRoomTransportTrack(ctx context.Context, previous bool
+ 		if previous || !errors.Is(err, tracks.ErrNoNextTrack) || p.app.cfg.DisableAutoplay || strings.HasPrefix(state.ContextUri, "spotify:station:") {
+ 			return nil, nil, err
+ 		}
+-		spotCtx, err := resolveAutoplayContext(ctx, sp, state.ContextUri, p.state.tracks, state.GetTrack().GetUri())
+-		if err != nil {
+-			return nil, nil, err
+-		}
+-		if spotCtx == nil {
+-			return nil, nil, tracks.ErrNoNextTrack
+-		}
+-		staged, err = tracks.NewTrackListFromContext(ctx, p.app.log, sp, spotCtx)
+-		if err != nil {
+-			return nil, nil, err
+-		}
+-		if err = staged.Seek(ctx, func(*connectpb.ContextTrack) bool { return true }); err != nil {
+-			return nil, nil, err
+-		}
+-		sessionID := make([]byte, 16)
+-		if _, err := rand.Read(sessionID); err != nil {
+-			return nil, nil, err
+-		}
+-		state.SessionId = base64.StdEncoding.EncodeToString(sessionID)
+-		applyAutoplayContext(state, spotCtx)
+-		if err = staged.ToggleShuffle(ctx, state.Options.ShufflingContext); err != nil {
+-			return nil, nil, fmt.Errorf("prepare autoplay shuffle: %w", err)
++		// Next on the last row plays the station the queue showed, staged as a
++		// detached copy; the cache stays for an aborted preparation.
++		if station := p.currentAutoplayStation(); station != nil {
++			staged, err = station.tracks.PrepareStationOccurrence(ctx, 0)
++			if err != nil {
++				return nil, nil, err
++			}
++			sessionID := make([]byte, 16)
++			if _, err := rand.Read(sessionID); err != nil {
++				return nil, nil, err
++			}
++			state.SessionId = base64.StdEncoding.EncodeToString(sessionID)
++			applyAutoplayContext(state, station.context)
++		} else {
++			spotCtx, err := resolveAutoplayContext(ctx, sp, state.ContextUri, p.state.tracks, state.GetTrack().GetUri())
++			if err != nil {
++				return nil, nil, err
++			}
++			if spotCtx == nil {
++				return nil, nil, tracks.ErrNoNextTrack
++			}
++			staged, err = tracks.NewTrackListFromContext(ctx, p.app.log, sp, spotCtx)
++			if err != nil {
++				return nil, nil, err
++			}
++			if err = staged.Seek(ctx, func(*connectpb.ContextTrack) bool { return true }); err != nil {
++				return nil, nil, err
++			}
++			sessionID := make([]byte, 16)
++			if _, err := rand.Read(sessionID); err != nil {
++				return nil, nil, err
++			}
++			state.SessionId = base64.StdEncoding.EncodeToString(sessionID)
++			applyAutoplayContext(state, spotCtx)
++			if err = staged.ToggleShuffle(ctx, state.Options.ShufflingContext); err != nil {
++				return nil, nil, fmt.Errorf("prepare autoplay shuffle: %w", err)
++			}
+ 		}
+ 	}
+ 	if err := ctx.Err(); err != nil {
+diff --git a/daemon/room_queue.go b/daemon/room_queue.go
+index ddc8501..055a8e6 100644
+--- a/daemon/room_queue.go
++++ b/daemon/room_queue.go
+@@ -296,6 +296,9 @@ func (p *AppPlayer) observeRoomQueue(parent context.Context, request roomTranspo
+ 		if _, pending := response.Autoplay.(queueAutoplayPendingResponse); pending {
+ 			response.autoplayDone = p.autoplayPreview.done
+ 		}
++		if _, pending := response.Autoplay.(queueAutoplayTailPending); pending {
++			response.Autoplay, response.autoplayDone = nil, p.autoplayPreview.done
++		}
+ 		response.Expires = min(int(time.Until(offer.Expires).Milliseconds()), 10000)
+ 		if response.Expires < 1 || ctx.Err() != nil {
+ 			return nil, ErrAliasConflict

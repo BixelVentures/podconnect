@@ -1,3 +1,8 @@
+## Speakers 0.26.125 — køen viser, hvad der faktisk spiller bagefter
+
+- Rettet: når der kun var få numre tilbage af en playliste eller et album (fx en kort børneplayliste), viste køen på væggen kun de 4–5 resterende numre, selv om Spotifys autoplay fortsætter bagefter (8. december). Nu følger Spotifys autoplay-numre efter de sidste numre, når der er færre end 10 tilbage, op til 20 rækker i alt. Rækkerne er præcis de numre, der spiller: når listen slutter, eller man trykker Næste på det sidste nummer, spiller den samme autoplay-station, som køen viste, i stedet for at hente en ny. Et tryk på en autoplay-række virker som før, når køen kun bestod af autoplay.
+- Sikring: autoplay hentes højst én gang pr. liste og genbruges ved hvert nyt nummer og hver ny læsning, så køen ikke giver flere kald til Spotify (429). Et afslag huskes i 2 minutter. Alt er dækket af tests i Speakers og motoren.
+
 ## Speakers 0.26.124 — lydstyrken viser radioens niveau
 
 - Rettet: mens radioen spillede i et rum, meldte rummet Spotifys hvilende lydstyrke i stedet for radioens. Skyderen på væggen sprang derfor tilbage til fx 8 %, selv om HomePod'en spillede radioen ved det niveau, man havde trukket den til, og et stationsskift så ud, som om lyden blev skruet ned (8. december, Køkkenalrum kl. 17:03). Nu melder rummet radioens eget niveau ved start, når man trækker, og efter en flytning til et andet rum. Når radioen stopper, melder rummet igen Spotifys lydstyrke.

@@ -1,0 +1,168 @@
+diff --git a/daemon/autoplay_tail_test.go b/daemon/autoplay_tail_test.go
+new file mode 100644
+index 0000000..1ac932b
+--- /dev/null
++++ b/daemon/autoplay_tail_test.go
+@@ -0,0 +1,162 @@
++package daemon
++
++import (
++	"context"
++	"net/http"
++	"testing"
++	"time"
++
++	librespot "github.com/devgianlu/go-librespot"
++	connectpb "github.com/devgianlu/go-librespot/proto/spotify/connectstate"
++	"github.com/devgianlu/go-librespot/tracks"
++)
++
++const tailStation = "spotify:station:context-tail-fixture"
++const tailStationTrack = "spotify:track:0000000000000000000009"
++
++func tailStationFixture(t *testing.T, first string) *autoplayStation {
++	t.Helper()
++	ctx := context.Background()
++	spotCtx := &connectpb.Context{Uri: tailStation, Pages: []*connectpb.ContextPage{{Tracks: []*connectpb.ContextTrack{{Uri: first}, {Uri: "spotify:track:0000000000000000000010"}}}}}
++	list, err := tracks.NewTrackListFromContext(ctx, &librespot.NullLogger{}, nil, spotCtx)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err = prepareContextOrder(ctx, list, firstAutoplayTrack, false); err != nil {
++		t.Fatal(err)
++	}
++	occurrences, err := list.ObserveStation(ctx)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return &autoplayStation{spotCtx, list, occurrences}
++}
++
++func cacheCurrentStation(t *testing.T, p *AppPlayer, station *autoplayStation) autoplayStationKey {
++	t.Helper()
++	recent := p.state.tracks.ResidentAutoplayHistory(autoplayPreviewHistory)
++	if len(recent) == 0 {
++		t.Fatal("fixture has no seed history")
++	}
++	key := p.autoplayStationKeyFor(p.state.tracks, recent)
++	p.storeAutoplayStation(key, station)
++	return key
++}
++
++// A complete short rest of a context also previews autoplay; a truncated or a
++// long rest never does (the end of the context is not established).
++func TestAutoplayPreviewWantedOnlyForCompleteShortRest(t *testing.T) {
++	for _, tc := range []struct {
++		rows      int
++		truncated bool
++		want      bool
++	}{{0, false, true}, {4, false, true}, {9, false, true}, {10, false, false}, {19, false, false}, {3, true, false}, {0, true, false}} {
++		if got := autoplayPreviewWanted(tc.rows, tc.truncated); got != tc.want {
++			t.Fatalf("rows=%d truncated=%v: %v", tc.rows, tc.truncated, got)
++		}
++	}
++}
++
++// The end of the context plays the station the queue showed. With no session
++// present, a second provider resolve would panic instead of loading it.
++func TestEndOfContextPlaysCachedStationWithoutSecondResolve(t *testing.T) {
++	p := pc13ExistingPlayer(t, true)
++	station := tailStationFixture(t, "invalid-station-row")
++	cacheCurrentStation(t, p, station)
++	if _, err := p.advanceNext(context.Background(), false, false); err != nil {
++		t.Fatalf("advance: %v", err)
++	}
++	if p.state.player.ContextUri != tailStation || p.state.tracks.CurrentTrack().GetUri() != "invalid-station-row" {
++		t.Fatalf("did not play the shown station: %s %s", p.state.player.ContextUri, p.state.tracks.CurrentTrack().GetUri())
++	}
++	if p.state.tracks == station.tracks || p.autoplayStation != nil {
++		t.Fatal("cached station was not consumed as a detached copy")
++	}
++}
++
++// Next on the last row stages the shown station without a provider call and
++// keeps it for a preparation that is never committed.
++func TestRoomNextOnLastRowStagesCachedStation(t *testing.T) {
++	p := nextFixture(t)
++	station := tailStationFixture(t, tailStationTrack)
++	cacheCurrentStation(t, p, station)
++	sp := pc13Spclient(t, pc13RoundTrip(func(r *http.Request) (*http.Response, error) {
++		t.Fatalf("resolved again: %s", r.URL)
++		return nil, nil
++	}))
++	staged, state, err := p.prepareRoomTransportTrack(context.Background(), false, sp)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if staged == station.tracks || staged.CurrentTrack().GetUri() != tailStationTrack || state.ContextUri != tailStation || state.Track.GetUri() != tailStationTrack {
++		t.Fatalf("not the shown station: %s %s", state.ContextUri, state.Track.GetUri())
++	}
++	if p.state.player.ContextUri != pContext || p.currentAutoplayStation() != station {
++		t.Fatal("preparation mutated the player or consumed the station")
++	}
++}
++
++// The cache serves only the exact context, list, shuffle and session.
++func TestCachedStationBindsItsContext(t *testing.T) {
++	p := pc13ExistingPlayer(t, true)
++	station := tailStationFixture(t, tailStationTrack)
++	cacheCurrentStation(t, p, station)
++	if p.currentAutoplayStation() != station {
++		t.Fatal("same context missed its station")
++	}
++	p.state.player.Options.ShufflingContext = true
++	if p.currentAutoplayStation() != nil || p.autoplayStation != nil {
++		t.Fatal("shuffle change reused the station")
++	}
++	p.state.player.Options.ShufflingContext = false
++	cacheCurrentStation(t, p, station)
++	other, err := tracks.NewTrackListFromContext(context.Background(), &librespot.NullLogger{}, nil,
++		&connectpb.Context{Uri: pContext, Pages: []*connectpb.ContextPage{{Tracks: []*connectpb.ContextTrack{{Uri: oldTrack}}}}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err = other.TrySeek(context.Background(), func(*connectpb.ContextTrack) bool { return true }); err != nil {
++		t.Fatal(err)
++	}
++	p.state.tracks = other
++	if p.currentAutoplayStation() != nil {
++		t.Fatal("a restarted context reused the old station")
++	}
++	p.state.tracks = station.tracks
++	p.state.player.ContextUri = tailStation
++	if p.currentAutoplayStation() != nil {
++		t.Fatal("a station context previewed autoplay")
++	}
++}
++
++// A provider answer is kept per context: a station for its lifetime, a
++// refusal briefly. A cancelled read is not an answer.
++func TestPreviewResultIsCachedPerContext(t *testing.T) {
++	key := autoplayStationKey{uri: pContext, seed: "fixture"}
++	station := &autoplayStation{}
++	for _, tc := range []struct {
++		name      string
++		result    *autoplayStation
++		cancelled bool
++		known     bool
++	}{{"station", station, false, true}, {"refused", nil, false, true}, {"cancelled", nil, true, false}} {
++		t.Run(tc.name, func(t *testing.T) {
++			p := &AppPlayer{}
++			pending := make(chan *autoplayStation, 1)
++			pending <- tc.result
++			until := time.Now().Add(time.Minute)
++			if tc.cancelled {
++				until = time.Time{}
++			}
++			p.autoplayPreview = &autoplayPreview{pending: pending, until: until, key: key, cancel: func() {}}
++			p.collectAutoplayPreview()
++			got, known := p.cachedAutoplayStation(key)
++			if known != tc.known || got != tc.result {
++				t.Fatalf("cache %v %v", got, known)
++			}
++			if known && tc.result == nil && time.Until(p.autoplayStation.until) > autoplayStationRetry {
++				t.Fatal("refusal cached as long as a station")
++			}
++		})
++	}
++}

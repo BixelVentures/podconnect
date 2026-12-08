@@ -68,7 +68,14 @@ type nativeRoomQueueState struct {
 type queueAutoplayDisplay struct {
 	Kind       string            `json:"kind"`
 	DisplayIDs map[string]string `json:"display_ids,omitempty"`
+	// tail maps each appended autoplay row to its exact native preview
+	// selection. It never leaves the manager.
+	tail map[string]queueSelection
 }
+
+// queueAutoplayTailBelow mirrors the native rule: only a complete context rest
+// shorter than this is followed by Spotify's autoplay rows.
+const queueAutoplayTailBelow = 10
 
 type nativeQueueAutoplayPreview struct {
 	Kind        string                          `json:"kind"`
@@ -130,6 +137,8 @@ type roomQueueRead struct {
 	Claim    startClaim
 	Expires  time.Time
 	Autoplay bool
+	// Tail rows select through the native autoplay preview, by row.
+	Tail map[string]queueSelection
 }
 type roomQueuePrepareRequest struct {
 	Scope  roomTransportScope      `json:"scope"`
@@ -317,6 +326,50 @@ func projectQueueAutoplay(n *nativeRoomQueueState, opted bool) (queueAutoplayDis
 		n.Observation, n.Expires, n.Items, n.Truncated = preview.Observation, min(n.Expires, preview.Expires), preview.Items, preview.Truncated
 		n.Metadata = nil
 		ids, metadata = preview.DisplayIDs, preview.Metadata
+	case "tail":
+		// A short complete context rest followed by the exact autoplay preview
+		// rows, up to the queue's 20. Context rows keep their own authority.
+		var tail nativeQueueAutoplayPreview
+		if queueClosedJSON(*n.Autoplay, &tail) != nil || len(n.Items) == 0 || len(n.Items) >= queueAutoplayTailBelow || n.Truncated ||
+			!queueObservationPattern.MatchString(tail.Observation) || tail.Observation == n.Observation ||
+			tail.Revision != n.Revision || tail.Expires < 1 || tail.Expires > 10000 ||
+			len(tail.Items) == 0 || !validQueueItems(tail.Items) || len(tail.DisplayIDs) != len(tail.Items) {
+			return queueAutoplayDisplay{}, false
+		}
+		keep := tail.Items[:min(len(tail.Items), 20-len(n.Items))]
+		ids = make(map[string]string, len(keep))
+		routes := make(map[string]queueSelection, len(keep))
+		items := append(make([]queueNativeItem, 0, len(n.Items)+len(keep)), n.Items...)
+		kept := make(map[string]bool, len(keep))
+		for _, item := range keep {
+			display, ok := tail.DisplayIDs[item.ID]
+			if !ok || item.Queued {
+				return queueAutoplayDisplay{}, false
+			}
+			ids[item.ID], kept[item.URI] = display, true
+			routes[item.ID] = queueSelection{tail.Observation, n.Owner.Session, tail.Revision, item.ID}
+			item.Position = len(items)
+			items = append(items, item)
+		}
+		if !validQueueItems(items) {
+			return queueAutoplayDisplay{}, false
+		}
+		labels := make(map[string]queueDisplayMetadata, len(tail.Metadata))
+		for uri, label := range tail.Metadata {
+			if kept[uri] {
+				labels[uri] = label
+			}
+		}
+		n.Items, n.Truncated, n.Expires = items, tail.Truncated || len(keep) < len(tail.Items), min(n.Expires, tail.Expires)
+		metadata = labels
+		display, valid := queueAutoplayDisplayRows(n, ids, metadata)
+		if !valid {
+			return queueAutoplayDisplay{}, false
+		}
+		// Control knows two display shapes: all rows (preview) or some rows
+		// (promotion). Appended autoplay rows are some rows.
+		display.Kind, display.tail = "promotion", routes
+		return display, true
 	case "promotion":
 		var promotion nativeQueueAutoplayPromotion
 		if queueClosedJSON(*n.Autoplay, &promotion) != nil {
@@ -324,6 +377,16 @@ func projectQueueAutoplay(n *nativeRoomQueueState, opted bool) (queueAutoplayDis
 		}
 		ids, metadata = promotion.DisplayIDs, promotion.Metadata
 	default:
+		return queueAutoplayDisplay{}, false
+	}
+	return queueAutoplayDisplayRows(n, ids, metadata)
+}
+
+func queueAutoplayDisplayRows(n *nativeRoomQueueState, ids map[string]string, metadata map[string]queueDisplayMetadata) (queueAutoplayDisplay, bool) {
+	var discriminator struct {
+		Kind string `json:"kind"`
+	}
+	if json.Unmarshal(*n.Autoplay, &discriminator) != nil {
 		return queueAutoplayDisplay{}, false
 	}
 	if len(ids) == 0 || len(ids) > len(n.Items) {
@@ -353,7 +416,7 @@ func projectQueueAutoplay(n *nativeRoomQueueState, opted bool) (queueAutoplayDis
 		n.Metadata[uri] = label
 	}
 	n.Autoplay = nil
-	return queueAutoplayDisplay{discriminator.Kind, ids}, true
+	return queueAutoplayDisplay{Kind: discriminator.Kind, DisplayIDs: ids}, true
 }
 
 func validQueueOutputState(o outputRoomQueueState, n nativeRoomQueueState, claim startClaim, scope roomTransportScope) bool {
@@ -448,7 +511,7 @@ func roomQueueStateHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	actions := []string{}
 	if routed && display.Kind != "pending" {
-		read := roomQueueRead{n, o.Identity, claim, started.Add(time.Duration(n.Expires) * time.Millisecond), display.Kind == "preview"}
+		read := roomQueueRead{n, o.Identity, claim, started.Add(time.Duration(n.Expires) * time.Millisecond), display.Kind == "preview", display.tail}
 		roomQueueStore.Lock()
 		roomQueueStore.Read = &read
 		roomQueueStore.Unlock()
@@ -561,15 +624,21 @@ func roomQueuePrepareHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithDeadline(r.Context(), read.Expires)
 	defer cancel()
-	requestBody, _ := json.Marshal(map[string]any{"account_user_id": request.Scope.Account, "target_id": request.Scope.Target, "room_id": request.Scope.Room, "homepod_id": request.Scope.Homepod, "action": "queue", "volume_percent": 0, "queue": request.Queue})
+	// An appended autoplay row selects its exact native preview occurrence,
+	// exactly as a row of an all-autoplay read does.
+	selection, autoplay := request.Queue, read.Autoplay
+	if routed, ok := read.Tail[request.Queue.Occurrence]; ok {
+		selection, autoplay = routed, true
+	}
+	requestBody, _ := json.Marshal(map[string]any{"account_user_id": request.Scope.Account, "target_id": request.Scope.Target, "room_id": request.Scope.Room, "homepod_id": request.Scope.Homepod, "action": "queue", "volume_percent": 0, "queue": selection})
 	started := time.Now()
-	raw, err := roomQueueRPC(ctx, read.Claim.RT.room.Librespot, http.MethodPost, "/player/room_transport/bound-prepare", requestBody, read.Autoplay)
+	raw, err := roomQueueRPC(ctx, read.Claim.RT.room.Librespot, http.MethodPost, "/player/room_transport/bound-prepare", requestBody, autoplay)
 	var n nativeRoomQueuePrepare
 	if err != nil {
 		roomReject(w, "room_queue_prepare", "native_rpc_failed", "native queue preparation unavailable", 409)
 		return
 	}
-	if queueClosedJSON(raw, &n) != nil || n.Schema != "podconnect.native_room_queue_prepare.v1" || n.Purpose != roomQueuePurpose || !queueObservationPattern.MatchString(n.PrepareID) || n.Owner != read.Native.Owner || !validBoundNativeRevision(n.Revision) || n.Action != "queue" || n.Percent != 0 || !transportDigest.MatchString(n.Digest) || n.Expires < 1 || n.Expires > 5000 || n.Queue != request.Queue || n.Writer != read.Native.Writer || !roomQueueCurrent(*read, request.Scope) {
+	if queueClosedJSON(raw, &n) != nil || n.Schema != "podconnect.native_room_queue_prepare.v1" || n.Purpose != roomQueuePurpose || !queueObservationPattern.MatchString(n.PrepareID) || n.Owner != read.Native.Owner || !validBoundNativeRevision(n.Revision) || n.Action != "queue" || n.Percent != 0 || !transportDigest.MatchString(n.Digest) || n.Expires < 1 || n.Expires > 5000 || n.Queue != selection || n.Writer != read.Native.Writer || !roomQueueCurrent(*read, request.Scope) {
 		roomReject(w, "room_queue_prepare", "native_queue_preparation_unavailable", "native queue preparation unavailable", 409)
 		return
 	}
@@ -611,7 +680,7 @@ func roomQueuePrepareHandler(w http.ResponseWriter, r *http.Request) {
 	roomQueueStore.Prepared = &prepared
 	roomQueueStore.Unlock()
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, map[string]any{"schema": "podconnect.room_queue_prepare.v1", "ok": true, "purpose": roomQueuePurpose, "prepare_id": n.PrepareID, "native": n.Owner, "route": o.Identity, "queue": n.Queue, "writer_proof": n.Writer, "expires_after_ms": remaining, "physical_result_verified": false})
+	writeJSON(w, map[string]any{"schema": "podconnect.room_queue_prepare.v1", "ok": true, "purpose": roomQueuePurpose, "prepare_id": n.PrepareID, "native": n.Owner, "route": o.Identity, "queue": request.Queue, "writer_proof": n.Writer, "expires_after_ms": remaining, "physical_result_verified": false})
 }
 
 // supersedeRoomQueue drops any unconsumed queue read and preparation: the
