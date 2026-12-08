@@ -1,3 +1,8 @@
+## Speakers 0.26.124 — lydstyrken viser radioens niveau
+
+- Rettet: mens radioen spillede i et rum, meldte rummet Spotifys hvilende lydstyrke i stedet for radioens. Skyderen på væggen sprang derfor tilbage til fx 8 %, selv om HomePod'en spillede radioen ved det niveau, man havde trukket den til, og et stationsskift så ud, som om lyden blev skruet ned (8. december, Køkkenalrum kl. 17:03). Nu melder rummet radioens eget niveau ved start, når man trækker, og efter en flytning til et andet rum. Når radioen stopper, melder rummet igen Spotifys lydstyrke.
+- Sikring: et stationsskift, mens radioen spiller, beholder det niveau, man har valgt, også når det er skruet ned. Kun en kold start efter 15 minutters stilhed bruger startniveauet. Begge dele er dækket af tests.
+
 ## Speakers 0.26.123 — en start efter radio får sin faste rute
 
 - Rettet: når radioen havde haft højttaleren, blev Spotify-motoren skiftet ud, og den næste start fra væggen spillede uden fast rute til rummet. Musikken lød, men køen kunne ikke ændres (»Køen kan ikke ændres lige nu«), og pause stoppede kun motoren lokalt (6. december, Køkkenalrum kl. 10:16). Nu starter den første afspilning på en ny motor gennem samme bundne start som et rumskift, så køen og pausen virker.
