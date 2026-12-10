@@ -180,6 +180,8 @@ COPY patches/plain-stop-idempotent-owntone.patch /patches/plain-stop-idempotent-
 COPY patches/plain-stop-idempotent-owntone.sha256 /patches/plain-stop-idempotent-owntone.sha256
 COPY patches/emission-truth-owntone.patch /patches/emission-truth-owntone.patch
 COPY patches/emission-truth-owntone.sha256 /patches/emission-truth-owntone.sha256
+COPY patches/route-lost-owntone.patch /patches/route-lost-owntone.patch
+COPY patches/route-lost-owntone.sha256 /patches/route-lost-owntone.sha256
 COPY patches/native-attention-fa607.patch /patches/native-attention-fa607.patch
 COPY patches/room-transport-owntone.patch /patches/room-transport-owntone.patch
 COPY patches/room-volume-owntone.patch /patches/room-volume-owntone.patch
@@ -350,6 +352,9 @@ RUN git clone --depth 1 --branch "${OWNTONE_REF}" https://github.com/owntone/own
   && sha256sum -c /patches/emission-truth-owntone.sha256 \
   && git apply --check /patches/emission-truth-owntone.patch \
   && git apply /patches/emission-truth-owntone.patch \
+  && sha256sum -c /patches/route-lost-owntone.sha256 \
+  && git apply --check /patches/route-lost-owntone.patch \
+  && git apply /patches/route-lost-owntone.patch \
   && autoreconf -fi \
   && ./configure --prefix=/usr --sysconfdir=/etc --localstatedir=/var \
        --disable-install_systemd --disable-install_user \
