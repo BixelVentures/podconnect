@@ -240,6 +240,7 @@ func (o *reconcileObserver) observe(now time.Time, desired map[string]desiredRoo
 		h.SpotifyState = spot.state
 		if d, ok := roomOutput(spot.outputs, room); ok {
 			h.SpotifyOutput, h.SpotifyHere = d.ID, d.Selected
+			h.SpotifyEmission = d.emission
 			if d.hasVolume {
 				h.SpotifyVolume = d.volume
 			}

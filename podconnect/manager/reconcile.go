@@ -276,6 +276,9 @@ type reconcileHave struct {
 	SpotifyHere   bool     // that output is selected
 	SpotifyOthers []string // other selected outputs on Spotify's OwnTone
 	SpotifyVolume int      // that output's level (-1 unknown)
+	// OwnTone's emission word for that output: "open" when the player's PCM
+	// reaches its session, else why not; "" when OwnTone does not report it.
+	SpotifyEmission string
 
 	PCMMeasured bool
 	PCMStill    time.Duration // no PCM this long while engine and OwnTone play
@@ -315,6 +318,10 @@ func (h reconcileHave) String() string {
 	switch {
 	case h.SpotifyOutput != "" && h.SpotifyHere:
 		out = "here"
+		// Selected is not sounding: name what OwnTone says stops the PCM.
+		if h.SpotifyEmission != "" && h.SpotifyEmission != "open" {
+			out = "here!" + h.SpotifyEmission
+		}
 	case h.SpotifyOutput != "":
 		out = "off"
 	}
@@ -326,6 +333,9 @@ func (h reconcileHave) String() string {
 		pcm = "flowing"
 		if h.PCMStill > 0 {
 			pcm = fmt.Sprintf("still%ds", int(h.PCMStill.Seconds()))
+		} else if h.SpotifyHere && h.SpotifyEmission != "" && h.SpotifyEmission != "open" {
+			// The FIFO drains, but OwnTone drops the PCM before the HomePod.
+			pcm = "dropped"
 		}
 	}
 	radio := "-"
@@ -454,6 +464,12 @@ func planSpotifyPlaying(want desiredRoom, have reconcileHave) reconcileStep {
 	}
 	if have.SpotifyState != "play" {
 		return step("owntone_play", playerSpotify, "", "output_stopped")
+	}
+	// K5: OwnTone plays and the output is selected, but its own emission fence
+	// drops the PCM (gate closed, stale START owner, no session). The room
+	// watchdog heals it (fresh engine, then the engine pair).
+	if have.SpotifyEmission != "" && have.SpotifyEmission != "open" {
+		return step("wait", "", "", "output_silent")
 	}
 	// K4: "playing" without bytes is a stale stream: load it again at its position.
 	if have.PCMMeasured && have.PCMStill >= reconcileStarveAfter {

@@ -1,0 +1,154 @@
+diff --git a/src/httpd_jsonapi.c b/src/httpd_jsonapi.c
+index 8208a36..2b42a54 100644
+--- a/src/httpd_jsonapi.c
++++ b/src/httpd_jsonapi.c
+@@ -1640,6 +1640,8 @@ speaker_to_json(struct player_speaker_info *spk)
+   json_object_object_add(output, "offset_ms", json_object_new_int(spk->offset_ms));
+   json_object_object_add(output, "format", json_object_new_string(media_format_to_string(spk->format)));
+   json_object_object_add(output, "supported_formats", supported_formats);
++  /* Whether the player's PCM reaches this output now (not physical proof). */
++  json_object_object_add(output, "emission", json_object_new_string(spk->emission[0] ? spk->emission : "none"));
+ 
+   return output;
+ }
+diff --git a/src/outputs.h b/src/outputs.h
+index 2de7db8..43fb0ef 100644
+--- a/src/outputs.h
++++ b/src/outputs.h
+@@ -236,6 +236,11 @@ bool outputs_airplay_start_all_drained(void);
+ bool outputs_start_emission_current(uint64_t,uint64_t,uint64_t,const void *);
+ bool outputs_start_bound_owner_current(const struct output_native_owner *,const struct output_transport_identity *,bool);
+ bool outputs_start_gate_closed(void);
++/* Read-only truth for the manager: would the player's PCM reach this output's
++ * current session now? "open", or why not: "none" (no session), "starting",
++ * "failed", "gated" (START emission gate closed) or "unowned" (a START owns
++ * the source and this session is not the one it admitted). Never mutates. */
++const char *outputs_device_emission(struct output_device *device);
+ bool outputs_start_retired_normal_staging(const char *);
+ bool outputs_start_retired_normal_ready(const char *);
+ bool outputs_start_retired_normal_autostart_ready(const char *path);
+diff --git a/src/outputs_start.inc.c b/src/outputs_start.inc.c
+index 1ad97cf..bebc4d2 100644
+--- a/src/outputs_start.inc.c
++++ b/src/outputs_start.inc.c
+@@ -512,6 +512,21 @@ bool outputs_start_emission_current(uint64_t id,uint64_t incarnation,uint64_t ep
+   return (s->result.phase==OUTPUT_START_OPENED || s->result.phase==OUTPUT_START_COMPLETED)
+     && transport_identity_get(id,&actual)==0 && transport_identity_equal(&actual,&s->result.route_identity);
+ }
++/* Green 9-10 Dec: a room "played" (player PLAY, selected output, PCM drained
++ * from the FIFO) while the HomePod was silent, because the emission gate was
++ * closed or a stale START owned the source, so outputs_write()/the AirPlay
++ * emission fence dropped every packet. Expose that truth read-only; the same
++ * predicates as the emission path, no owner, gate, journal or route change. */
++const char *outputs_device_emission(struct output_device *d)
++{
++  if(!d || !d->session)return "none";
++  if(d->state<OUTPUT_STATE_STOPPED)return "failed";
++  if(d->state<OUTPUT_STATE_CONNECTED)return "starting";
++  if(outputs_start_gate_closed())return "gated";
++  if(outputs_start_source_owned()
++      && !outputs_start_emission_current(d->id,d->incarnation,d->session_epoch,d->session))return "unowned";
++  return "open";
++}
+ static const char *start_journal_denial(const struct output_start_request *r)
+ {
+   if(start_journal_fault)return start_journal_fault_reason();
+diff --git a/src/player.c b/src/player.c
+index 372f044..4561182 100644
+--- a/src/player.c
++++ b/src/player.c
+@@ -2628,6 +2628,7 @@ device_to_speaker_info(struct player_speaker_info *spk, struct output_device *de
+ 
+   spk->has_password = device->has_password;
+   spk->has_video = device->has_video;
++  snprintf(spk->emission, sizeof(spk->emission), "%s", outputs_device_emission(device));
+   spk->requires_auth = device->requires_auth;
+   spk->needs_auth_key = (device->requires_auth && device->auth_key == NULL);
+   spk->prevent_playback = device->prevent_playback;
+diff --git a/src/player.h b/src/player.h
+index 8894db6..50d5a49 100644
+--- a/src/player.h
++++ b/src/player.h
+@@ -53,6 +53,9 @@ struct player_speaker_info {
+   bool busy;
+ 
+   bool has_video;
++
++  /* outputs_device_emission() of the output's current session. */
++  char emission[12];
+ };
+ 
+ struct player_status {
+diff --git a/tests/outputs_attention_owner.c b/tests/outputs_attention_owner.c
+index 06f3f08..6e1c740 100644
+--- a/tests/outputs_attention_owner.c
++++ b/tests/outputs_attention_owner.c
+@@ -1169,6 +1169,60 @@ static void plain_stop_http_is_idempotent(void)
+   puts("PASS plain stop: stopped and owned transport are a silent 204, only a real failure logs");
+ }
+ 
++/* Green 9-10 Dec: "playing" with a silent HomePod. The output's emission is
++ * reported from the actual C predicates: no session, a starting session, the
++ * closed START gate and a START that owns the source but not this session all
++ * say so; only an unowned open gate with a connected session is "open". The
++ * read changes no gate, latch, owner, selection or session. */
++static void emission_truth_from_actual_owner(void)
++{
++  struct output_device *a=add_device(1);
++  struct player_speaker_info spk={0};
++  struct start_slot owned={0};
++  int session_token=0;
++  uint64_t route=a->route_revision, base=a->base_revision, epoch=a->session_epoch;
++  json_object *json,*value;
++  assert(!strcmp(outputs_device_emission(NULL),"none"));
++  assert(!strcmp(outputs_device_emission(a),"none"));
++  a->session=&session_token;
++  a->state=OUTPUT_STATE_STARTUP;
++  assert(!strcmp(outputs_device_emission(a),"starting"));
++  a->state=OUTPUT_STATE_FAILED;
++  assert(!strcmp(outputs_device_emission(a),"failed"));
++  a->state=OUTPUT_STATE_STREAMING;
++  assert(!strcmp(outputs_device_emission(a),"open"));
++  a->state=OUTPUT_STATE_CONNECTED;
++  assert(!strcmp(outputs_device_emission(a),"open"));
++  atomic_store(&start_gate,true);
++  assert(!strcmp(outputs_device_emission(a),"gated"));
++  atomic_store(&start_gate,false);
++  /* A durable START latch with no runtime START (boot quarantine) or with a
++   * START that admitted another session: every packet is dropped. */
++  atomic_store(&start_owned_latch,true);
++  assert(!strcmp(outputs_device_emission(a),"unowned"));
++  owned.result.phase=OUTPUT_START_COMPLETED;owned.result.command.device_id=1;
++  owned.result.target_incarnation=a->incarnation;owned.target_epoch=a->session_epoch+1;
++  owned.session=&session_token;start_active=&owned;a->selected=true;
++  assert(!strcmp(outputs_device_emission(a),"unowned"));
++  start_active=NULL;a->selected=false;
++  atomic_store(&start_owned_latch,false);
++  assert(!strcmp(outputs_device_emission(a),"open"));
++  assert(!outputs_start_gate_closed() && !outputs_start_source_owned() && !start_active);
++  assert(a->route_revision==route && a->base_revision==base && a->session_epoch==epoch && !a->selected);
++  /* The /api/outputs shape carries it; an empty value is "none". */
++  snprintf(spk.emission,sizeof(spk.emission),"%s",outputs_device_emission(a));
++  spk.id=1;snprintf(spk.name,sizeof(spk.name),"A");snprintf(spk.output_type,sizeof(spk.output_type),"AirPlay 2");
++  json=speaker_to_json(&spk);
++  assert(json_object_object_get_ex(json,"emission",&value) && !strcmp(json_object_get_string(value),"open"));
++  json_object_put(json);
++  spk.emission[0]=0;json=speaker_to_json(&spk);
++  assert(json_object_object_get_ex(json,"emission",&value) && !strcmp(json_object_get_string(value),"none"));
++  json_object_put(json);
++  a->session=NULL;a->state=OUTPUT_STATE_STOPPED;
++  clear_devices();
++  puts("PASS emission truth: no session, starting, gated and unowned START reported; open only when PCM reaches the session");
++}
++
+ /* The fixture directly routes existing synchronous player API adapters to the
+  * actual output owner; HTTP parsing and owner state are the production TUs. */
+ int player_speaker_set_connect_recovery(uint64_t *ids)
+@@ -1947,6 +2001,7 @@ int main(int argc,char **argv)
+   selection_api_preserves_failure_and_cleanup();
+   plain_pause_http_is_idempotent();
+   plain_stop_http_is_idempotent();
++  emission_truth_from_actual_owner();
+   durable_crash_origin_all_outputs_and_terminal_proof();
+   durable_disk_failure_unknown_and_stale_generation();
+   exact_transport_route_pin_owner();

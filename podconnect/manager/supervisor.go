@@ -133,6 +133,9 @@ func (rt *roomRuntime) supervise() {
 		return exec.Command("go-librespot", "--config_dir", r.ConfigDir)
 	})
 	go rt.keepAlive("owntone", &rt.otCmd, func() *exec.Cmd {
+		// OwnTone is down here: a START journal whose Spotify engine has
+		// exited would boot it gated and silent (start_journal_retire.go).
+		retireStaleStartJournal(r)
 		return exec.Command("owntone", "-f", "-c", r.OwnConf)
 	})
 
@@ -428,21 +431,31 @@ func (rt *roomRuntime) killAll() {
 // pipeOutput routes a child's stdout/stderr to the manager log with a room/child prefix.
 func (rt *roomRuntime) pipeOutput(label string, cmd *exec.Cmd) {
 	prefix := "rooms[" + rt.room.ID + "/" + label + "] "
+	var observe func(string)
+	if rt.room.Idx == 0 {
+		// The primary room's bound-route refusals feed the watchdog: Native
+		// talks to OwnTone directly, so the manager sees them only here.
+		observe = func(line string) { observeBoundRefusal(line, time.Now()) }
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err == nil {
-		go logLines(prefix, stdout)
+		go logLines(prefix, stdout, observe)
 	}
 	stderr, err := cmd.StderrPipe()
 	if err == nil {
-		go logLines(prefix, stderr)
+		go logLines(prefix, stderr, observe)
 	}
 }
 
-func logLines(prefix string, rc io.ReadCloser) {
+func logLines(prefix string, rc io.ReadCloser, observe func(string)) {
 	sc := bufio.NewScanner(rc)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for sc.Scan() {
-		log.Printf("%s%s", prefix, sc.Text())
+		line := sc.Text()
+		log.Printf("%s%s", prefix, line)
+		if observe != nil {
+			observe(line)
+		}
 	}
 }
 
