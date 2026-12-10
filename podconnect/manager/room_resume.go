@@ -102,12 +102,16 @@ func enginePost(base, path string, body any) bool {
 	return resp.StatusCode >= 200 && resp.StatusCode < 300
 }
 
-// resumePlaybackAfterReset continues snap on the fresh engine at base and
-// returns recoveryResumed, or recoveryStopped after stopping the engine.
-func resumePlaybackAfterReset(primary *Room, snap playbackSnapshot) string {
+// resumePlaybackAfterReset continues snap on the fresh engine at base, but
+// only while still() says the room's CURRENT desired state still wants exactly
+// that playback (asked after the engine is up and again right before the play
+// is sent). It returns recoveryResumed, or recoveryStopped with the reason.
+// A user command that arrived meanwhile always wins: nothing is resumed and a
+// newer playback is never stopped.
+func resumePlaybackAfterReset(primary *Room, snap playbackSnapshot, still func() (bool, string)) (string, string) {
 	base := primary.Librespot
 	if !resumeTrackURI.MatchString(snap.TrackURI) {
-		return recoveryStopped
+		return recoveryStopped, "playback_unreadable"
 	}
 	// The fresh engine logs in with its stored credentials.
 	ready := false
@@ -122,11 +126,18 @@ func resumePlaybackAfterReset(primary *Room, snap playbackSnapshot) string {
 		time.Sleep(resumePoll)
 	}
 	if !ready {
-		return recoveryStopped // Nothing was started on an engine that never came up.
+		return recoveryStopped, "engine_not_ready" // Nothing was started on an engine that never came up.
+	}
+	if ok, why := still(); !ok {
+		return recoveryStopped, why
 	}
 	// The fresh engine plays only in the same room, on its HomePod alone.
-	played := false
+	played, refused := false, ""
 	_ = playInRoom(primary, roomByID(snap.RoomID), func() error {
+		if ok, why := still(); !ok {
+			refused = why
+			return nil
+		}
 		if snap.ContextURI != "" {
 			played = enginePost(base, "/player/play", map[string]any{"uri": snap.ContextURI, "skip_to_uri": snap.TrackURI, "paused": false})
 		}
@@ -138,10 +149,13 @@ func resumePlaybackAfterReset(primary *Room, snap playbackSnapshot) string {
 		}
 		return nil
 	})
+	if refused != "" {
+		return recoveryStopped, refused
+	}
 	if played {
 		for deadline := time.Now().Add(resumePlayingWait); ; {
 			if now, ok := readEngineStatus(base); ok && now.Track != nil && now.Track.URI == snap.TrackURI && !now.Paused && !now.Stopped {
-				return recoveryResumed
+				return recoveryResumed, ""
 			}
 			if !time.Now().Before(deadline) {
 				break
@@ -149,9 +163,12 @@ func resumePlaybackAfterReset(primary *Room, snap playbackSnapshot) string {
 			time.Sleep(resumePoll)
 		}
 	}
-	// Never leave a half-started session behind an honest "stopped".
-	_ = enginePost(base, "/player/stop", map[string]any{})
-	return recoveryStopped
+	// Never leave a half-started session behind an honest "stopped", but never
+	// stop what the user started meanwhile either.
+	if ok, _ := still(); ok {
+		_ = enginePost(base, "/player/stop", map[string]any{})
+	}
+	return recoveryStopped, "resume_failed"
 }
 
 // roomRecovery is the last watchdog recovery outcome per room, for /api/state.

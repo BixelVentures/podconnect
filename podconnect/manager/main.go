@@ -56,6 +56,12 @@ type device struct {
 	// when hasVolume. Unexported: it is not part of the /api/state device shape.
 	volume    int
 	hasVolume bool
+	// emission is OwnTone's own answer whether the player's PCM reaches this
+	// output's current session now: "open", or why not ("none", "starting",
+	// "failed", "gated", "unowned"). "" when this OwnTone does not report it.
+	emission string
+	// emitted counts RTP packets OwnTone sent to this output's session (-1 = not reported).
+	emitted int64
 }
 
 type stateResp struct {
@@ -70,6 +76,11 @@ type stateResp struct {
 	// The watchdog's last engine reset in the past 10 minutes: "resumed" the
 	// same playback, or "stopped" when it could not (absent otherwise).
 	Recovery *roomRecovery `json:"recovery,omitempty"`
+	// SoundFault names why the playing room is not heard right now (the
+	// watchdog's current violation, e.g. "output_silent"); absent when fine.
+	// "playing" stays the engine's state; this says whether it is audible.
+	SoundFault string     `json:"sound_fault,omitempty"`
+	Heal       *healStats `json:"heal,omitempty"`
 	// The desired-state reconciler's counters (shadow mode: it never sends).
 	Reconcile *reconcileCounters `json:"reconcile,omitempty"`
 }
@@ -242,12 +253,39 @@ func fetchOutputsFrom(base string) ([]device, bool) {
 			AttentionIdentity: native,
 			volume:            volume,
 			hasVolume:         hasVolume,
+			emission:          outputEmission(o["emission"]),
+			emitted:           outputEmitted(o["emitted_packets"]),
 		})
 	}
 	return out, true
 }
 
 func asBool(v any) bool { b, _ := v.(bool); return b }
+
+// outputEmitted reads OwnTone's emitted packet counter (-1 = not reported).
+func outputEmitted(v any) int64 {
+	switch n := v.(type) {
+	case float64:
+		if n >= 0 {
+			return int64(n)
+		}
+	case json.Number:
+		if i, err := n.Int64(); err == nil && i >= 0 {
+			return i
+		}
+	}
+	return -1
+}
+
+// outputEmission keeps only the closed set of emission words OwnTone reports.
+func outputEmission(v any) string {
+	s, _ := v.(string)
+	switch s {
+	case "open", "none", "starting", "failed", "gated", "unowned":
+		return s
+	}
+	return ""
+}
 
 // selectOnOwntoneAt activates exactly one output on a given OwnTone (the proven call select-homepod
 // uses).
@@ -1543,6 +1581,8 @@ func main() {
 			resp.Released = fileExists(releasedPath(rm))
 			resp.NowPlaying = nowPlaying(rm.Librespot)
 			resp.Recovery = lastRoomRecovery(rm.ID)
+			resp.SoundFault = roomSoundFault(rm.ID)
+			resp.Heal = roomHealStats(rm.ID)
 			if rc := reconcileRunning.Load(); rc != nil {
 				resp.Reconcile = rc.counters()
 			}

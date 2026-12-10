@@ -6,8 +6,14 @@ package main
 // Invariant, checked every watchdogTick for the primary (Spotify) room:
 //
 //	engine reports playing ⇒ the room's saved HomePod output is selected on
-//	Spotify's OwnTone, OwnTone plays and its progress advances, and the
+//	Spotify's OwnTone, OwnTone plays and its progress advances, OwnTone says
+//	the player's PCM reaches that output's session (emission "open"), and the
 //	output's bound-state is not answering 409 (transport busy).
+//
+// Green 9-10 Dec: OwnTone played, its progress advanced and PCM left the
+// FIFO, so this watchdog saw a healthy room for hours while the START gate or
+// a stale START owner dropped every packet before the HomePod. Progress and
+// PCM bytes are measured before that fence; only the emission word is not.
 //
 // Escalation while the invariant stays violated (one log line per action):
 //
@@ -16,6 +22,13 @@ package main
 //	                       suspended OwnTone player (state "pause" while the
 //	                       engine plays: OwnTone lost its AirPlay session and
 //	                       never restarts by itself, so bound-state answers 409)
+//	> watchdogNativeAfter  a bound route that keeps answering 409, or an output
+//	                       without a working session (emission "none",
+//	                       "starting", "failed"): replace the Spotify engine
+//	                       (go-librespot) and resume the same playback, at
+//	                       most once per watchdogResetEvery. A gated or
+//	                       START-fenced OwnTone ("gated", "unowned") skips to
+//	                       the engine pair: only a fresh OwnTone cures it
 //	> watchdogResetAfter   reset the room's engines (go-librespot + OwnTone),
 //	                       at most once per watchdogResetEvery, then resume
 //	                       the same Spotify playback (track and position) on
@@ -29,7 +42,10 @@ package main
 // plays on it.
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 )
@@ -41,12 +57,15 @@ const (
 	// or a deaf pipe: the track is loaded again at its position, once.
 	watchdogReloadAfter = 5 * time.Second
 	watchdogRebindAfter = 10 * time.Second
+	watchdogNativeAfter = 18 * time.Second
 	watchdogResetAfter  = 30 * time.Second
 	watchdogResetEvery  = 5 * time.Minute
 	// A bound-state 409 counts as persisting only while new 409s keep coming.
 	watchdogBusyFresh = 6 * time.Second
 	// OwnTone progress that stands still this long while "play" is a starve.
 	watchdogFrozenAfter = 4 * time.Second
+	// Progress advancing while no RTP packet reaches the HomePod this long is silence.
+	watchdogEmitStall = 5 * time.Second
 )
 
 // watchdogObservation is one read of the room's actual state.
@@ -60,7 +79,15 @@ type watchdogObservation struct {
 	State      string // OwnTone player state ("play", "pause", "stop", "" unknown)
 	ProgressMS int64  // OwnTone item progress
 	Busy       bool   // bound-state answers 409 and keeps doing so
+	Emission   string // OwnTone's emission word for OutputID ("" = not reported)
+	Emitted    int64  // RTP packets OwnTone actually sent to OutputID's session
+	EmitKnown  bool   // OwnTone reports Emitted
 }
+
+// emissionBlocksPCM reports an emission word that drops every packet although
+// a session exists: re-selecting cannot cure it (a plain selection makes a
+// session no START owns), a fresh Spotify engine or engine pair can.
+func emissionBlocksPCM(emission string) bool { return emission == "gated" || emission == "unowned" }
 
 // watchdogActions are the effects the watchdog may take. Replaced in tests.
 type watchdogActions struct {
@@ -69,6 +96,7 @@ type watchdogActions struct {
 	rebind   func(obs watchdogObservation) bool // re-route the room alias/binding
 	resume   func(obs watchdogObservation) bool // restart a suspended OwnTone player (nil = none)
 	reload   func(obs watchdogObservation) bool // load the current track again at its position (nil = none)
+	native   func(obs watchdogObservation) bool // fresh Spotify engine, then resume the playback (nil = none)
 	reset    func()                             // fresh go-librespot + OwnTone, then resume the playback
 	giveUp   func(reason string)                // pause honestly when nothing healed (nil = none)
 	now      func() time.Time
@@ -83,11 +111,16 @@ type roomWatchdog struct {
 	selected     bool      // this violation already ran the selection tick
 	reloaded     bool      // this violation already reloaded the track
 	rebound      bool      // this violation already re-selected and re-bound
+	nativeDone   bool      // this violation already replaced the Spotify engine
+	reason       string    // the current violation's latest reason
 	resetDone    bool      // this violation already reset the engines
+	lastNative   time.Time
 	lastReset    time.Time
 	lastProgress int64
 	lastState    string
 	progressAt   time.Time // last time OwnTone's progress advanced
+	lastEmitted  int64
+	emittedAt    time.Time // last time a packet reached the output's session
 }
 
 func newRoomWatchdog(roomID string, act watchdogActions) *roomWatchdog {
@@ -97,7 +130,7 @@ func newRoomWatchdog(roomID string, act watchdogActions) *roomWatchdog {
 	if act.logf == nil {
 		act.logf = log.Printf
 	}
-	return &roomWatchdog{roomID: roomID, act: act, lastProgress: -1}
+	return &roomWatchdog{roomID: roomID, act: act, lastProgress: -1, lastEmitted: -1}
 }
 
 // violation names the broken part of the invariant, or "" when it holds.
@@ -115,8 +148,16 @@ func (w *roomWatchdog) violation(obs watchdogObservation, now time.Time) string 
 	if !obs.Selected {
 		return "output_not_selected"
 	}
+	// OwnTone plays, but its own emission fence drops the PCM for this output.
+	if obs.State == "play" && obs.Emission != "" && obs.Emission != "open" {
+		return "output_silent"
+	}
 	if obs.State != "play" {
 		return "output_not_streaming"
+	}
+	// Real stream progress: the clock advances but no packet reaches the session.
+	if obs.EmitKnown && !w.emittedAt.IsZero() && now.Sub(w.emittedAt) > watchdogEmitStall && now.Sub(w.progressAt) <= watchdogFrozenAfter {
+		return "output_silent"
 	}
 	if now.Sub(w.progressAt) > watchdogFrozenAfter {
 		return "output_not_streaming"
@@ -129,6 +170,12 @@ func (w *roomWatchdog) trackProgress(obs watchdogObservation, now time.Time) {
 		w.progressAt = now
 	}
 	w.lastState, w.lastProgress = obs.State, obs.ProgressMS
+	switch {
+	case !obs.EmitKnown || obs.State != "play":
+		w.emittedAt, w.lastEmitted = time.Time{}, -1
+	case obs.Emitted != w.lastEmitted || w.emittedAt.IsZero():
+		w.emittedAt, w.lastEmitted = now, obs.Emitted
+	}
 }
 
 // tick runs one observation and at most one action.
@@ -138,12 +185,23 @@ func (w *roomWatchdog) tick() {
 	w.trackProgress(obs, now)
 	reason := w.violation(obs, now)
 	if reason == "" {
-		w.since, w.selected, w.reloaded, w.rebound, w.resetDone = time.Time{}, false, false, false, false
+		if !w.since.IsZero() {
+			w.act.logf("watchdog[%s]: %s cleared after %ds", w.roomID, w.reason, int(now.Sub(w.since).Seconds()))
+			healCount(w.roomID, func(s *healStats) { s.Cleared++; s.LastResult = "cleared" })
+		}
+		w.since, w.selected, w.reloaded, w.rebound, w.nativeDone, w.resetDone = time.Time{}, false, false, false, false, false
+		setRoomSoundFault(w.roomID, "")
 		return
+	}
+	if w.since.IsZero() || w.reason != reason {
+		w.reason = reason
 	}
 	if w.since.IsZero() {
 		w.since = now
+		w.act.logf("watchdog[%s]: %s (ot=%s selected=%t emission=%s emitted=%d busy=%t)", w.roomID, reason, orDash(obs.State), obs.Selected, orDash(obs.Emission), obs.Emitted, obs.Busy)
+		healCount(w.roomID, func(s *healStats) { s.Incidents++; s.LastReason = reason; s.LastStep, s.LastResult = "", "" })
 	}
+	setRoomSoundFault(w.roomID, reason)
 	held := now.Sub(w.since)
 	switch {
 	case held >= watchdogResetAfter && !w.resetDone:
@@ -155,13 +213,29 @@ func (w *roomWatchdog) tick() {
 				reconcileDid(watchdogRoom(w.roomID, obs), "librespot_pause", "", "", "watchdog", true)
 				reconcileDid(watchdogRoom(w.roomID, obs), "owntone_stop", playerSpotify, "", "watchdog", true)
 				w.act.giveUp(reason)
+				healCount(w.roomID, func(s *healStats) { s.GaveUp++; s.LastStep, s.LastResult = "give_up", "paused" })
 			}
 			return
 		}
 		w.lastReset = now
 		w.act.logf("watchdog[%s]: %s for %ds; resetting the room's engines", w.roomID, reason, int(held.Seconds()))
+		healCount(w.roomID, func(s *healStats) { s.Steps++; s.LastStep, s.LastResult = "engine_pair", "pending" })
 		reconcileDid(watchdogRoom(w.roomID, obs), "engine_reset", "", "", "watchdog", true)
 		w.act.reset()
+	// A gated or START-fenced OwnTone stays silent for a new engine's ordinary
+	// resume too: that waits for the engine pair (its OwnTone starts clean).
+	case held >= watchdogNativeAfter && !w.nativeDone && w.act.native != nil &&
+		(reason == "transport_busy" || reason == "output_silent" && !emissionBlocksPCM(obs.Emission)):
+		w.nativeDone = true
+		if !w.lastNative.IsZero() && now.Sub(w.lastNative) < watchdogResetEvery {
+			w.act.logf("watchdog[%s]: %s for %ds; fresh Spotify engine skipped (last one %ds ago)", w.roomID, reason, int(held.Seconds()), int(now.Sub(w.lastNative).Seconds()))
+			return
+		}
+		w.lastNative = now
+		w.act.logf("watchdog[%s]: %s for %ds; fresh Spotify engine, then the same playback if still wanted", w.roomID, reason, int(held.Seconds()))
+		healCount(w.roomID, func(s *healStats) { s.Steps++; s.LastStep, s.LastResult = "fresh_engine", "pending" })
+		ok := w.act.native(obs)
+		reconcileDid(watchdogRoom(w.roomID, obs), "engine_native", "", "", "watchdog", ok)
 	case held >= watchdogReloadAfter && !w.reloaded && reason == "output_not_streaming" && w.act.reload != nil:
 		w.reloaded = true
 		ok := w.act.reload(obs)
@@ -169,7 +243,8 @@ func (w *roomWatchdog) tick() {
 		reconcileDid(watchdogRoom(w.roomID, obs), "librespot_load", "", "", "watchdog", ok)
 	case held >= watchdogRebindAfter && !w.rebound:
 		w.rebound = true
-		selected := obs.OutputID != "" && w.act.reselect(obs)
+		// A gated or START-fenced session stays silent when selected again.
+		selected := obs.OutputID != "" && !emissionBlocksPCM(obs.Emission) && w.act.reselect(obs)
 		bound := w.act.rebind(obs)
 		// The stale owner of a 409 bound-state is OwnTone's suspended player:
 		// it holds the pipe in "pause" with no output session. Selecting only
@@ -179,6 +254,7 @@ func (w *roomWatchdog) tick() {
 			resumed = w.act.resume(obs)
 		}
 		w.act.logf("watchdog[%s]: %s for %ds; re-selected=%t re-bound=%t resumed=%t", w.roomID, reason, int(held.Seconds()), selected, bound, resumed)
+		healCount(w.roomID, func(s *healStats) { s.Steps++; s.LastStep, s.LastResult = "rebind", fmt.Sprintf("bound=%t", bound) })
 		room := watchdogRoom(w.roomID, obs)
 		if obs.OutputID != "" {
 			reconcileDid(room, "select_output", playerSpotify, obs.OutputID, "watchdog", selected)
@@ -246,6 +322,47 @@ func (s *boundStateSignal) observe(status int, now time.Time) {
 	}
 }
 
+// boundRefusal matches OwnTone's LOG line for a refused bound command on an
+// output (Native's own bound-state, move and connect-recovery volume calls)
+// and Native's local fallback after such a refusal. The manager never sees
+// those HTTP replies itself.
+var boundRefusal = regexp.MustCompile(`error code 409 \(/api/(outputs/[0-9]+/(transport/bound-state|move/state)|player/volume\?output_id=[0-9]+&recovery=)|bound route unavailable reason=alias_conflict`)
+
+// observeBoundRefusal feeds one child log line into the bound-state signal.
+func observeBoundRefusal(line string, now time.Time) {
+	if boundRefusal.MatchString(line) {
+		boundStateBusy.observe(http.StatusConflict, now)
+	}
+}
+
+// --- the room's sound fault, for /api/state ----------------------------------
+
+var roomSoundFaults struct {
+	sync.Mutex
+	byRoom map[string]string
+}
+
+// setRoomSoundFault records the watchdog's current violation ("" = healthy).
+func setRoomSoundFault(roomID, reason string) {
+	roomSoundFaults.Lock()
+	defer roomSoundFaults.Unlock()
+	if roomSoundFaults.byRoom == nil {
+		roomSoundFaults.byRoom = map[string]string{}
+	}
+	if reason == "" {
+		delete(roomSoundFaults.byRoom, roomID)
+		return
+	}
+	roomSoundFaults.byRoom[roomID] = reason
+}
+
+// roomSoundFault is the room's current sound fault ("" = none known).
+func roomSoundFault(roomID string) string {
+	roomSoundFaults.Lock()
+	defer roomSoundFaults.Unlock()
+	return roomSoundFaults.byRoom[roomID]
+}
+
 // busy reports a 409 run that is still fresh.
 func (s *boundStateSignal) busy(now time.Time) bool {
 	s.mu.Lock()
@@ -287,7 +404,24 @@ func productionWatchdogActions(rt *roomRuntime) watchdogActions {
 			t := currentHeal()
 			return reloadAtPosition(primary.Librespot, snap, t) && soundFollows(primary, mark, measured, resumeReloadPCMWait, t)
 		},
+		native: func(watchdogObservation) bool {
+			snapshot, ok := capturePlaybackSnapshot(primary.Librespot, &rt.live, spotifyRouteRoomID(rt.live.Get(), loadRooms()))
+			if !ok {
+				log.Printf("watchdog[%s]: fresh Spotify engine skipped; no playback to resume could be read", primary.ID)
+				return false
+			}
+			// A new Native process retires the old writer in OwnTone; the
+			// playback the room still wants then starts on a clean route.
+			gen, end := userCommandGen(snapshot.RoomID), healBegin(snapshot.RoomID)
+			rt.freshNative("watchdog: silent output", func() {
+				defer end()
+				healResume(primary, snapshot, gen, "fresh_engine")
+			})
+			return true
+		},
 		giveUp: func(reason string) {
+			// The honest pause is the heal's, not the user's: desired[room] stays.
+			healEchoUntil(primary.ID, time.Now().Add(15*time.Second))
 			_ = librespotTransport(primary.Librespot, "pause")
 			stopOwnToneAfterPause(primary.OwnTone)
 			log.Printf("watchdog[%s]: %s not healed; room paused", primary.ID, reason)
@@ -295,7 +429,13 @@ func productionWatchdogActions(rt *roomRuntime) watchdogActions {
 		},
 		reset: func() {
 			snapshot, ok := capturePlaybackSnapshot(primary.Librespot, &rt.live, spotifyRouteRoomID(rt.live.Get(), loadRooms()))
+			healRoom := snapshot.RoomID
+			if healRoom == "" {
+				healRoom = primary.ID
+			}
+			gen, end := userCommandGen(healRoom), healBegin(healRoom)
 			go func() {
+				defer end()
 				if !rt.restartOT() {
 					log.Printf("watchdog[%s]: engine reset incomplete or superseded", primary.ID)
 					recordRoomRecovery(primary.ID, recoveryStopped, "engine_reset_incomplete")
@@ -306,19 +446,7 @@ func productionWatchdogActions(rt *roomRuntime) watchdogActions {
 					recordRoomRecovery(primary.ID, recoveryStopped, "playback_unreadable")
 					return
 				}
-				// Last command wins: a radio start during the reset keeps the speaker.
-				if radioOwner != nil && radioOwner.playingOn(snapshot.RoomID) {
-					log.Printf("watchdog[%s]: engine reset; radio took the speaker, playback not resumed", primary.ID)
-					recordRoomRecovery(primary.ID, recoveryStopped, "radio_took_speaker")
-					return
-				}
-				outcome := resumePlaybackAfterReset(primary, snapshot)
-				log.Printf("watchdog[%s]: engine reset; playback %s", primary.ID, outcome)
-				if outcome == recoveryResumed {
-					recordRoomRecovery(primary.ID, recoveryResumed, "")
-				} else {
-					recordRoomRecovery(primary.ID, recoveryStopped, "resume_failed")
-				}
+				healResume(primary, snapshot, gen, "engine_pair")
 			}()
 		},
 	}
@@ -399,8 +527,10 @@ func observeRoomWatchdog(rt *roomRuntime) watchdogObservation {
 	if devs, ok := fetchOutputsFrom(primary.OwnTone); ok && len(devs) > 0 {
 		obs.Known = true
 		for _, d := range devs {
-			if d.ID == obs.OutputID && d.Selected {
-				obs.Selected = true
+			if d.ID == obs.OutputID {
+				obs.Selected = d.Selected
+				obs.Emission = d.emission
+				obs.Emitted, obs.EmitKnown = d.emitted, d.emitted >= 0
 			}
 		}
 	}
@@ -424,4 +554,35 @@ func owntonePlayerProgress(base string) (string, int64) {
 		return "", -1
 	}
 	return p.State, p.Progress
+}
+
+// healResume ends one heal step: it continues snap only while the room's
+// current desired state still wants it (asked when the step finishes), and
+// logs one outcome line.
+func healResume(primary *Room, snap playbackSnapshot, gen uint64, step string) {
+	still := func() (bool, string) {
+		return healStillWanted(snap, gen, func() (engineStatus, bool) { return readEngineStatus(primary.Librespot) })
+	}
+	outcome, why := resumePlaybackAfterReset(primary, snap, still)
+	result := outcome
+	switch {
+	case outcome == recoveryResumed:
+		recordRoomRecovery(primary.ID, recoveryResumed, "")
+	case why == "user_command" || why == "new_content" || strings.HasPrefix(why, "desired_") || why == "radio_took_speaker":
+		// The user's wish changed meanwhile: it wins, the heal resumes nothing.
+		result = "withheld:" + why
+	default:
+		result = "stopped:" + why
+		recordRoomRecovery(primary.ID, recoveryStopped, why)
+	}
+	log.Printf("watchdog[%s]: heal step=%s outcome=%s", primary.ID, step, result)
+	healCount(primary.ID, func(s *healStats) {
+		s.LastStep, s.LastResult = step, result
+		switch {
+		case outcome == recoveryResumed:
+			s.Resumed++
+		case strings.HasPrefix(result, "withheld:"):
+			s.Withheld++
+		}
+	})
 }

@@ -1,0 +1,259 @@
+diff --git a/src/httpd_jsonapi.c b/src/httpd_jsonapi.c
+index 8208a36..ee0f53f 100644
+--- a/src/httpd_jsonapi.c
++++ b/src/httpd_jsonapi.c
+@@ -1640,6 +1640,9 @@ speaker_to_json(struct player_speaker_info *spk)
+   json_object_object_add(output, "offset_ms", json_object_new_int(spk->offset_ms));
+   json_object_object_add(output, "format", json_object_new_string(media_format_to_string(spk->format)));
+   json_object_object_add(output, "supported_formats", supported_formats);
++  /* Whether the player's PCM reaches this output now (not physical proof). */
++  json_object_object_add(output, "emission", json_object_new_string(spk->emission[0] ? spk->emission : "none"));
++  json_object_object_add(output, "emitted_packets", json_object_new_int64((int64_t)(spk->emitted_packets & INT64_MAX)));
+ 
+   return output;
+ }
+diff --git a/src/outputs.h b/src/outputs.h
+index 2de7db8..f52f1df 100644
+--- a/src/outputs.h
++++ b/src/outputs.h
+@@ -236,6 +236,13 @@ bool outputs_airplay_start_all_drained(void);
+ bool outputs_start_emission_current(uint64_t,uint64_t,uint64_t,const void *);
+ bool outputs_start_bound_owner_current(const struct output_native_owner *,const struct output_transport_identity *,bool);
+ bool outputs_start_gate_closed(void);
++/* Read-only truth for the manager: would the player's PCM reach this output's
++ * current session now? "open", or why not: "none" (no session), "starting",
++ * "failed", "gated" (START emission gate closed) or "unowned" (a START owns
++ * the source and this session is not the one it admitted). Never mutates. */
++const char *outputs_device_emission(struct output_device *device);
++/* Count one RTP packet sent to the device's current session (player thread). */
++void outputs_device_emitted(uint64_t device_id, const void *session);
+ bool outputs_start_retired_normal_staging(const char *);
+ bool outputs_start_retired_normal_ready(const char *);
+ bool outputs_start_retired_normal_autostart_ready(const char *path);
+@@ -438,6 +445,8 @@ struct output_device
+   // Process-local identities/revisions cannot be inferred from an output ID.
+   uint64_t incarnation;
+   uint64_t session_epoch;
++  /* RTP packets actually sent to this output's current session (monotonic). */
++  uint64_t emitted_packets;
+   uint64_t base_revision;
+   uint64_t attention_revision;
+   uint64_t attention_last_drained_operation;
+diff --git a/src/outputs/airplay.c b/src/outputs/airplay.c
+index f365768..e939121 100644
+--- a/src/outputs/airplay.c
++++ b/src/outputs/airplay.c
+@@ -2423,6 +2423,8 @@ packet_send(struct airplay_session *session, struct rtp_packet *pkt)
+       DPRINTF(E_WARN, L_AIRPLAY, "Partial send (%zd) for '%s'\n", sent, session->devname);
+       return -1;
+     }
++  /* Real stream progress for the manager: a packet left for this session. */
++  outputs_device_emitted(session->device_id, session);
+ 
+ /*
+   DPRINTF(E_DBG, L_AIRPLAY, "RTP PACKET seqnum %u, rtptime %u, payload 0x%x, pktbuf_s %zu\n",
+diff --git a/src/outputs_start.inc.c b/src/outputs_start.inc.c
+index 1ad97cf..571649a 100644
+--- a/src/outputs_start.inc.c
++++ b/src/outputs_start.inc.c
+@@ -512,6 +512,27 @@ bool outputs_start_emission_current(uint64_t id,uint64_t incarnation,uint64_t ep
+   return (s->result.phase==OUTPUT_START_OPENED || s->result.phase==OUTPUT_START_COMPLETED)
+     && transport_identity_get(id,&actual)==0 && transport_identity_equal(&actual,&s->result.route_identity);
+ }
++/* Green 9-10 Dec: a room "played" (player PLAY, selected output, PCM drained
++ * from the FIFO) while the HomePod was silent, because the emission gate was
++ * closed or a stale START owned the source, so outputs_write()/the AirPlay
++ * emission fence dropped every packet. Expose that truth read-only; the same
++ * predicates as the emission path, no owner, gate, journal or route change. */
++const char *outputs_device_emission(struct output_device *d)
++{
++  if(!d || !d->session)return "none";
++  if(d->state<OUTPUT_STATE_STOPPED)return "failed";
++  if(d->state<OUTPUT_STATE_CONNECTED)return "starting";
++  if(outputs_start_gate_closed())return "gated";
++  if(outputs_start_source_owned()
++      && !outputs_start_emission_current(d->id,d->incarnation,d->session_epoch,d->session))return "unowned";
++  return "open";
++}
++void outputs_device_emitted(uint64_t id,const void *session)
++{
++  struct output_device *d;
++  for(d=outputs_device_list;d;d=d->next)
++    if(d->id==id){ if(session && d->session==session && d->emitted_packets!=UINT64_MAX)d->emitted_packets++; return; }
++}
+ static const char *start_journal_denial(const struct output_start_request *r)
+ {
+   if(start_journal_fault)return start_journal_fault_reason();
+diff --git a/src/player.c b/src/player.c
+index 372f044..74ccf4b 100644
+--- a/src/player.c
++++ b/src/player.c
+@@ -2628,6 +2628,8 @@ device_to_speaker_info(struct player_speaker_info *spk, struct output_device *de
+ 
+   spk->has_password = device->has_password;
+   spk->has_video = device->has_video;
++  snprintf(spk->emission, sizeof(spk->emission), "%s", outputs_device_emission(device));
++  spk->emitted_packets = device->emitted_packets;
+   spk->requires_auth = device->requires_auth;
+   spk->needs_auth_key = (device->requires_auth && device->auth_key == NULL);
+   spk->prevent_playback = device->prevent_playback;
+diff --git a/src/player.h b/src/player.h
+index 8894db6..ede7a33 100644
+--- a/src/player.h
++++ b/src/player.h
+@@ -53,6 +53,10 @@ struct player_speaker_info {
+   bool busy;
+ 
+   bool has_video;
++
++  /* outputs_device_emission() of the output's current session. */
++  char emission[12];
++  uint64_t emitted_packets;
+ };
+ 
+ struct player_status {
+diff --git a/tests/outputs_attention_owner.c b/tests/outputs_attention_owner.c
+index 06f3f08..ed8c5ff 100644
+--- a/tests/outputs_attention_owner.c
++++ b/tests/outputs_attention_owner.c
+@@ -1169,6 +1169,130 @@ static void plain_stop_http_is_idempotent(void)
+   puts("PASS plain stop: stopped and owned transport are a silent 204, only a real failure logs");
+ }
+ 
++/* Green 9-10 Dec: "playing" with a silent HomePod. The output's emission is
++ * reported from the actual C predicates: no session, a starting session, the
++ * closed START gate and a START that owns the source but not this session all
++ * say so; only an unowned open gate with a connected session is "open". The
++ * read changes no gate, latch, owner, selection or session. */
++static void emission_truth_from_actual_owner(void)
++{
++  struct output_device *a=add_device(1);
++  struct player_speaker_info spk={0};
++  struct start_slot owned={0};
++  int session_token=0;
++  uint64_t route=a->route_revision, base=a->base_revision, epoch=a->session_epoch;
++  json_object *json,*value;
++  assert(!strcmp(outputs_device_emission(NULL),"none"));
++  assert(!strcmp(outputs_device_emission(a),"none"));
++  a->session=&session_token;
++  a->state=OUTPUT_STATE_STARTUP;
++  assert(!strcmp(outputs_device_emission(a),"starting"));
++  a->state=OUTPUT_STATE_FAILED;
++  assert(!strcmp(outputs_device_emission(a),"failed"));
++  a->state=OUTPUT_STATE_STREAMING;
++  assert(!strcmp(outputs_device_emission(a),"open"));
++  a->state=OUTPUT_STATE_CONNECTED;
++  assert(!strcmp(outputs_device_emission(a),"open"));
++  atomic_store(&start_gate,true);
++  assert(!strcmp(outputs_device_emission(a),"gated"));
++  atomic_store(&start_gate,false);
++  /* A durable START latch with no runtime START (boot quarantine) or with a
++   * START that admitted another session: every packet is dropped. */
++  atomic_store(&start_owned_latch,true);
++  assert(!strcmp(outputs_device_emission(a),"unowned"));
++  owned.result.phase=OUTPUT_START_COMPLETED;owned.result.command.device_id=1;
++  owned.result.target_incarnation=a->incarnation;owned.target_epoch=a->session_epoch+1;
++  owned.session=&session_token;start_active=&owned;a->selected=true;
++  assert(!strcmp(outputs_device_emission(a),"unowned"));
++  start_active=NULL;a->selected=false;
++  atomic_store(&start_owned_latch,false);
++  assert(!strcmp(outputs_device_emission(a),"open"));
++  assert(!outputs_start_gate_closed() && !outputs_start_source_owned() && !start_active);
++  assert(a->route_revision==route && a->base_revision==base && a->session_epoch==epoch && !a->selected);
++  /* The /api/outputs shape carries it; an empty value is "none". */
++  snprintf(spk.emission,sizeof(spk.emission),"%s",outputs_device_emission(a));
++  spk.id=1;snprintf(spk.name,sizeof(spk.name),"A");snprintf(spk.output_type,sizeof(spk.output_type),"AirPlay 2");
++  json=speaker_to_json(&spk);
++  assert(json_object_object_get_ex(json,"emission",&value) && !strcmp(json_object_get_string(value),"open"));
++  json_object_put(json);
++  spk.emission[0]=0;json=speaker_to_json(&spk);
++  assert(json_object_object_get_ex(json,"emission",&value) && !strcmp(json_object_get_string(value),"none"));
++  json_object_put(json);
++  a->session=NULL;a->state=OUTPUT_STATE_STOPPED;
++  clear_devices();
++  puts("PASS emission truth: no session, starting, gated and unowned START reported; open only when PCM reaches the session");
++}
++
++/* Real stream progress: only a packet sent to the output's CURRENT session
++ * counts; a stale session or another output never advances it. */
++static void emitted_packets_count_only_the_current_session(void)
++{
++  struct output_device *a=add_device(1),*b=add_device(2);
++  int current=0,stale=0;struct player_speaker_info spk={0};json_object *json,*value;
++  a->session=&current;
++  outputs_device_emitted(1,&current);outputs_device_emitted(1,&current);
++  outputs_device_emitted(1,&stale);outputs_device_emitted(1,NULL);outputs_device_emitted(99,&current);
++  assert(a->emitted_packets==2 && b->emitted_packets==0);
++  spk.emitted_packets=a->emitted_packets;json=speaker_to_json(&spk);
++  assert(json_object_object_get_ex(json,"emitted_packets",&value) && json_object_get_int64(value)==2);
++  json_object_put(json);
++  a->session=NULL;clear_devices();
++  puts("PASS emitted packets: only RTP sent to the current session advances the output's counter");
++}
++
++/* ROOT CAUSE, Green 9 Dec 17:33 -> 10 Dec 06:57. The add-on restarted while
++ * the room's route was stuck, so the START journal stayed non-terminal. A new
++ * add-on container has a new PID namespace: OwnTone can never prove the
++ * journal's Native retired (start_old_process_retired requires the recorded
++ * namespace), so the boot quarantine (gate closed, START latch set, no
++ * runtime START) never lifts. An ordinary session is then "gated"/"unowned":
++ * every packet is dropped, the transport is busy (every bound command 409),
++ * and START itself is denied "startup_quarantine". With the journal retired
++ * before boot (the manager's fix) the same boot is clean and the output open. */
++static void restart_journal_quarantine_reproduced_and_cleared(void)
++{
++  struct output_device *a=add_device(1);
++  struct output_start_request r={0};
++  char boot[37];uint64_t ns_device=0,ns_inode=0;int session=0;
++  struct db_start_guard saved_journal=start_journal;
++  uint64_t saved_dev=start_journal_pidns_device,saved_ino=start_journal_pidns_inode;
++  assert(start_boot_id(boot) && start_pid_namespace(&ns_device,&ns_inode));
++  memset(&start_journal,0,sizeof(start_journal));
++  snprintf(start_journal.token,sizeof(start_journal.token),"0123456789abcdef0123456789abcdef");
++  snprintf(start_journal.boot_id,sizeof(start_journal.boot_id),"%s",boot);
++  start_journal.pid=(uint64_t)INT_MAX-7;start_journal.proc_start_ticks=4242; /* that Native is gone */
++  start_journal_fault=false;
++  /* Same boot and namespace: the exited Native is proven retired. */
++  start_journal_pidns_device=ns_device;start_journal_pidns_inode=ns_inode;
++  assert(start_old_process_retired());
++  /* Another container (namespace) after the add-on restart: never proven. */
++  start_journal_pidns_device=ns_device+1;
++  assert(!start_old_process_retired());
++  /* The boot state start_journal_startup() leaves for such a record. */
++  start_startup_quarantine=true;atomic_store(&start_owned_latch,true);start_gate_set(true);
++  start_journal_retirement_outcome=OUTPUT_RETIRE_NONE;
++  assert(!start_active && !strcmp(start_journal_denial(&r),"startup_quarantine"));
++  a->session=&session;a->state=OUTPUT_STATE_STREAMING;a->selected=true;
++  assert(!strcmp(outputs_device_emission(a),"gated"));
++  assert(outputs_transport_busy() && !strcmp(outputs_transport_busy_reason(),"start_gate_or_writer"));
++  start_gate_set(false);
++  assert(!strcmp(outputs_device_emission(a),"unowned")); /* even with the gate open */
++  assert(outputs_transport_busy());
++  /* The fix: the record is retired while OwnTone is down; the boot is clean. */
++  memset(&start_journal,0,sizeof(start_journal));
++  assert(db_start_guard_schema_init()==0);
++  assert(sqlite3_exec(hdl,"DELETE FROM native_start_guard_v1",NULL,NULL,NULL)==SQLITE_OK);
++  /* A fresh process: the gate starts open; startup alone decides the rest. */
++  start_gate_set(false);start_startup_quarantine=true;atomic_store(&start_owned_latch,true);
++  start_journal_startup();
++  assert(!start_startup_quarantine && !outputs_start_source_owned() && !outputs_start_gate_closed() && !start_journal_fault);
++  assert(!strcmp(outputs_device_emission(a),"open") && !outputs_transport_busy());
++  a->session=NULL;a->state=OUTPUT_STATE_STOPPED;a->selected=false;
++  start_journal=saved_journal;start_journal_pidns_device=saved_dev;start_journal_pidns_inode=saved_ino;
++  clear_devices();
++  puts("PASS root cause: a restart journal from another PID namespace keeps boot quarantine (gated/unowned, 409) forever; retired before boot it is clean");
++}
++
+ /* The fixture directly routes existing synchronous player API adapters to the
+  * actual output owner; HTTP parsing and owner state are the production TUs. */
+ int player_speaker_set_connect_recovery(uint64_t *ids)
+@@ -1947,6 +2071,9 @@ int main(int argc,char **argv)
+   selection_api_preserves_failure_and_cleanup();
+   plain_pause_http_is_idempotent();
+   plain_stop_http_is_idempotent();
++  emission_truth_from_actual_owner();
++  emitted_packets_count_only_the_current_session();
++  restart_journal_quarantine_reproduced_and_cleared();
+   durable_crash_origin_all_outputs_and_terminal_proof();
+   durable_disk_failure_unknown_and_stale_generation();
+   exact_transport_route_pin_owner();
