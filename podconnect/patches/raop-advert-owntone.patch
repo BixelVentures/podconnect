@@ -1,0 +1,265 @@
+diff --git a/src/outputs.c b/src/outputs.c
+index d9c7e47..733e4dd 100644
+--- a/src/outputs.c
++++ b/src/outputs.c
+@@ -287,6 +287,46 @@ transport_identity_get(uint64_t id, struct output_transport_identity *state)
+   return 0;
+ }
+ 
++/* Read-only: the first reason transport_identity_get() refuses an output. */
++static const char *
++transport_identity_refusal(uint64_t id)
++{
++  struct output_device *device = outputs_device_get(id), *scan;
++  int selected = 0;
++  if (!device) return "unknown_output";
++  if (!outputs_process[0]) return "process";
++  if (!device->selected) return "unselected";
++  if (!device->advertised) return "unadvertised";
++  if (device->type != OUTPUT_TYPE_AIRPLAY) return "type";
++  if (!device->session) return "no_session";
++  if (device->state < OUTPUT_STATE_CONNECTED) return "not_connected";
++  if (device->busy) return "device_busy";
++  if (device->prevent_playback) return "prevent_playback";
++  if (device->attention_retiring_session) return "attention_retiring";
++  if (!transport_input_item || !transport_input_path_digest[0]) return "no_input";
++  for (scan = outputs_device_list; scan; scan = scan->next) if (scan->selected) selected++;
++  if (selected != 1) return "selection_count";
++  return "exhausted";
++}
++
++/* One log line per changed refusal reason of a bound route read, never one
++ * per poll. A successful read re-arms it. */
++static void
++transport_bound_refusal_note(uint64_t id, const char *reason)
++{
++  static char last[32];
++  if (!reason) { last[0] = 0; return; }
++  if (!strcmp(last, reason)) return;
++  snprintf(last, sizeof(last), "%s", reason);
++  DPRINTF(E_LOG, L_PLAYER, "Bound route read refused: output %" PRIu64 " reason=%s\n", id, reason);
++}
++
++void
++outputs_transport_bound_refusal(uint64_t id, const char *reason)
++{
++  transport_bound_refusal_note(id, reason);
++}
++
+ int
+ outputs_transport_state_get(uint64_t id, struct output_transport_identity *identity, bool *busy)
+ {
+@@ -2041,6 +2081,47 @@ outputs_device_add(struct output_device *add, bool new_deselect)
+   return device;
+ }
+ 
++/* Green 10 Dec 15:35: a HomePod is advertised as AirPlay 2 (_airplay._tcp)
++ * and AirPlay 1 (_raop._tcp) under the same id. outputs_device_add() keeps
++ * only the higher-priority type and ignores the other. The stopped
++ * advertisement of that ignored type used to clear the addresses of the
++ * AirPlay 2 output in use and mark it unadvertised while its session kept
++ * playing. transport_identity_get() then refused every bound read (409 on
++ * bound-state: queue read-only, Native pause "alias_conflict") until the
++ * AirPlay 2 record was announced again. A stopped advertisement now changes
++ * only an output of its own type. Returns true when the output is no longer
++ * advertised at all. */
++bool
++outputs_device_family_removed(struct output_device *device, const struct output_device *remove)
++{
++  if (!device || !remove)
++    return false;
++  if (device->type != remove->type)
++    {
++      DPRINTF(E_LOG, L_PLAYER, "Output '%s' stopped advertising %s; kept, it is used as %s\n",
++        device->name ? device->name : "", remove->type_name ? remove->type_name : "", device->type_name ? device->type_name : "");
++      return false;
++    }
++  if (remove->v4_port && device->v4_address)
++    {
++      free(device->v4_address);
++      device->v4_address = NULL;
++      device->v4_port = 0;
++    }
++  if (remove->v6_port && device->v6_address)
++    {
++      free(device->v6_address);
++      device->v6_address = NULL;
++      device->v6_port = 0;
++    }
++  if (device->v4_address || device->v6_address)
++    return false;
++  // If there is a session we keep the device in the list until the backend
++  // gives us a callback with a failure. Then outputs.c will remove it.
++  device->advertised = 0;
++  return true;
++}
++
+ void
+ outputs_device_remove(struct output_device *remove)
+ {
+diff --git a/src/outputs.h b/src/outputs.h
+index 58e54ac..eb22e24 100644
+--- a/src/outputs.h
++++ b/src/outputs.h
+@@ -725,6 +725,13 @@ outputs_device_add(struct output_device *add, bool new_deselect);
+ void
+ outputs_device_remove(struct output_device *remove);
+ 
++bool
++outputs_device_family_removed(struct output_device *device, const struct output_device *remove);
++
++/* One log line per changed reason a bound route read is refused (player thread). */
++void
++outputs_transport_bound_refusal(uint64_t id, const char *reason);
++
+ void
+ outputs_device_select(struct output_device *device, int max_volume);
+ 
+diff --git a/src/outputs_queue.inc.c b/src/outputs_queue.inc.c
+index 908994a..31297f4 100644
+--- a/src/outputs_queue.inc.c
++++ b/src/outputs_queue.inc.c
+@@ -37,11 +37,14 @@ int outputs_queue_state_get(uint64_t id,const struct output_native_owner *owner,
+     const struct output_queue_writer *writer,struct output_transport_identity *identity,bool *busy)
+ {
+   struct output_transport_identity after;
+-  if(!busy || !native_owner_valid(owner,id) || !transport_hex(owner->alias_incarnation,32) || !transport_hex(owner->alias_registry,64) || transport_identity_get(id,identity)<0
+-      || !queue_writer_current(writer,identity,NULL))return -1;
++  if(!busy || !native_owner_valid(owner,id) || !transport_hex(owner->alias_incarnation,32) || !transport_hex(owner->alias_registry,64))
++    { if(busy)transport_bound_refusal_note(id,"owner"); return -1; }
++  if(transport_identity_get(id,identity)<0){transport_bound_refusal_note(id,transport_identity_refusal(id));return -1;}
++  if(!queue_writer_current(writer,identity,NULL)){transport_bound_refusal_note(id,"queue_writer");return -1;}
+   *busy=!transport_bound_available(id,owner,0);
+   /* bound custody can itself inspect proc/input owners. Recheck after it. */
+   if(!queue_writer_current(writer,identity,NULL) || transport_identity_get(id,&after)<0
+-      || !transport_identity_equal(identity,&after))return -1;
++      || !transport_identity_equal(identity,&after)){transport_bound_refusal_note(id,"queue_changed");return -1;}
++  transport_bound_refusal_note(id,NULL);
+   return 0;
+ }
+diff --git a/src/outputs_transport_custody.inc.c b/src/outputs_transport_custody.inc.c
+index 6b117b6..2f643d7 100644
+--- a/src/outputs_transport_custody.inc.c
++++ b/src/outputs_transport_custody.inc.c
+@@ -120,8 +120,10 @@ static unsigned transport_custody_remaining(const struct output_native_owner *ow
+ }
+ int outputs_transport_bound_state_get(uint64_t id,const struct output_native_owner *owner,struct output_transport_identity *identity,bool *busy,bool *start_owned,bool *clean_absent)
+ {
+-  if (!busy || !start_owned || !clean_absent || !native_owner_valid(owner,id)
+-      || transport_identity_get(id,identity)<0) return -1;
++  if (!busy || !start_owned || !clean_absent) return -1;
++  if (!native_owner_valid(owner,id)) { transport_bound_refusal_note(id,"owner"); return -1; }
++  if (transport_identity_get(id,identity)<0) { transport_bound_refusal_note(id,transport_identity_refusal(id)); return -1; }
++  transport_bound_refusal_note(id,NULL);
+   *busy=!transport_bound_available(id,owner,0);
+   *start_owned=!*busy && start_route_owned(owner,identity);
+   *clean_absent=!*busy && !*start_owned && start_route_clean_absent();
+diff --git a/src/player.c b/src/player.c
+index 0d893fd..6afca3b 100644
+--- a/src/player.c
++++ b/src/player.c
+@@ -1455,32 +1455,10 @@ device_remove_family(void *arg, int *retval)
+       return COMMAND_END;
+     }
+ 
+-  // v{4,6}_port non-zero indicates the address family stopped advertising
+-  if (remove->v4_port && device->v4_address)
+-    {
+-      free(device->v4_address);
+-      device->v4_address = NULL;
+-      device->v4_port = 0;
+-    }
+-
+-  if (remove->v6_port && device->v6_address)
+-    {
+-      free(device->v6_address);
+-      device->v6_address = NULL;
+-      device->v6_port = 0;
+-    }
+-
+-  if (!device->v4_address && !device->v6_address)
+-    {
+-      device->advertised = 0;
+-
+-      // If there is a session we will keep the device in the list until the
+-      // backend gives us a callback with a failure. Then outputs.c will remove
+-      // the device. If the output backend never gives a callback (can that
+-      // happen?) then the device will never be removed.
+-      if (!device->session)
+-	outputs_device_remove(device);
+-    }
++  // v{4,6}_port non-zero indicates the address family stopped advertising.
++  // Only the advertisement of the type in use can change the output.
++  if (outputs_device_family_removed(device, remove) && !device->session)
++    outputs_device_remove(device);
+ 
+   outputs_device_free(remove);
+ 
+@@ -3192,7 +3170,11 @@ transport_command(void *arg, int *retval)
+   if (c->action != 2 && c->action != 7
+       && (!pb_session.playing_now || pb_session.playing_now != pb_session.source_list
+           || pb_session.reading_now != pb_session.playing_now))
+-    { *retval=-1; return COMMAND_END; }
++    {
++      if (c->action == 4 || c->action == 5)
++        outputs_transport_bound_refusal(c->id, !pb_session.playing_now ? "player_stopped" : "player_source");
++      *retval=-1; return COMMAND_END;
++    }
+   if (c->action == 7)
+     *retval
+         = outputs_transport_release_confirm(c->id, c->token, c->prepare, c->revision, c->native_close_done, c->result);
+diff --git a/tests/outputs_attention_owner.c b/tests/outputs_attention_owner.c
+index a845884..5e410a3 100644
+--- a/tests/outputs_attention_owner.c
++++ b/tests/outputs_attention_owner.c
+@@ -2088,6 +2088,42 @@ static void exact_pause_confirmation_http_contract(void)
+   }
+ }
+ 
++/* Green 10 Dec 15:35 (0.26.128, also 0.26.123): Spotify played in the room,
++ * but every bound route read answered 409 (bound-state), so the queue stayed
++ * read-only and the Native pause fell back to a local engine pause
++ * (alias_conflict). The HomePod is advertised as AirPlay 2 and as AirPlay 1
++ * (RAOP) under one id; OwnTone uses the AirPlay 2 output and ignores RAOP.
++ * When RAOP stopped advertising, its removal cleared the AirPlay 2 output's
++ * addresses and marked it unadvertised while its session kept playing, and
++ * transport_identity_get() refused every bound read until the AirPlay 2
++ * record was announced again. Now only a removal of the type in use counts. */
++static void raop_stop_advertising_keeps_airplay_route(void)
++{
++  struct output_device *a=add_device(1);
++  struct output_device raop={.id=1,.type=OUTPUT_TYPE_RAOP,.type_name="RAOP",.v4_port=1,.v6_port=1};
++  struct output_device airplay={.id=1,.type=OUTPUT_TYPE_AIRPLAY,.type_name="AirPlay",.v4_port=1,.v6_port=1};
++  struct output_native_owner owner=burst_owner();
++  struct output_transport_identity identity;bool busy,start_owned,clean_absent;
++  int session=0;
++  a->v4_address=strdup("192.0.2.10");a->v6_address=strdup("2001:db8::10");
++  assert(a->v4_address && a->v6_address && a->advertised);
++  outputs_device_select(a,-1);assert(outputs_device_session_add(1,&session)==0);a->state=OUTPUT_STATE_CONNECTED;
++  outputs_transport_input_changed(777,"/srv/media/spotify",true);
++  assert(outputs_transport_bound_state_get(1,&owner,&identity,&busy,&start_owned,&clean_absent)==0 && !busy);
++  /* The ignored RAOP advertisement of the same HomePod stops (both families). */
++  assert(!outputs_device_family_removed(a,&raop));
++  assert(a->advertised && a->v4_address && a->v6_address && a->session==&session);
++  assert(outputs_transport_bound_state_get(1,&owner,&identity,&busy,&start_owned,&clean_absent)==0 && !busy);
++  /* The guard is kept: the AirPlay 2 output itself stopping advertising still
++   * refuses the bound route (what the RAOP removal used to cause: 409). */
++  assert(outputs_device_family_removed(a,&airplay) && !a->advertised && !a->v4_address && !a->v6_address);
++  assert(outputs_transport_bound_state_get(1,&owner,&identity,&busy,&start_owned,&clean_absent)<0);
++  assert(!strcmp(transport_identity_refusal(1),"unadvertised"));
++  a->session=NULL;a->state=OUTPUT_STATE_STOPPED;outputs_transport_input_changed(0,NULL,false);
++  clear_devices();
++  puts("PASS RAOP stop-advertising keeps the AirPlay 2 route: bound read stays 200; AirPlay 2 removal still refuses");
++}
++
+ int main(int argc,char **argv)
+ {
+   if(argc==2 && !strcmp(argv[1],"--deployed-uid-proc")){
+@@ -2142,6 +2178,7 @@ int main(int argc,char **argv)
+   exact_room_volume_owner();
+   exact_room_volume_http_contract();
+   exact_same_owner_burst();
++  raop_stop_advertising_keeps_airplay_route();
+   exact_bound_http_contract();
+   exact_bound_volume_http_contract();
+   move_fd_wire_parser();
