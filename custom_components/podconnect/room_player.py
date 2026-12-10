@@ -7,6 +7,7 @@ source is Spotify or radio. Every control is one direct Speakers call; last comm
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from datetime import datetime, timedelta
 
@@ -30,6 +31,8 @@ from .api import SpotifyApiError
 from .const import DOMAIN, LOGGER
 from .speaker_rules import enforce, room_account
 from .speakers import SpeakersError
+
+_LOGGER = logging.getLogger(__name__)
 
 # Only for a Speakers without room events (older than 0.26.117, or while it does not answer): then rooms are read
 # this often. A Speakers with events answers a waiting read when a room changes, and nothing polls.
@@ -400,6 +403,13 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
                 await api.play(engine, context_uri=uri)
             self.coordinator.acknowledge(self.room_id)
         except (SpeakersError, SpotifyApiError) as err:
+            # Green 10 Dec 11:38: refused starts left no line in HA's log either.
+            _LOGGER.warning(
+                "room_start event=failed room=%s kind=%s error=%s",
+                self.room_id,
+                type(err).__name__,
+                str(err)[:120],
+            )
             raise HomeAssistantError(f"{self.name or self.room_id}: start failed") from err
         finally:
             await self.coordinator.async_refresh()

@@ -28,12 +28,31 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
 var errRoomOutput = errors.New("the room's HomePod could not be made the only output; nothing played")
+
+// roomOutputRefused names the step that refused: a refused start used to leave
+// no line at all (Green 10 Dec 11:38, 0.26.126: every Spotify start refused,
+// the log silent). errors.Is(err, errRoomOutput) still holds.
+func roomOutputRefused(stage string) error { return fmt.Errorf("%w (stage=%s)", errRoomOutput, stage) }
+
+// roomOutputStage is the stage a refusal names ("" when none).
+func roomOutputStage(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	if i := strings.Index(msg, "(stage="); i >= 0 {
+		return strings.TrimSuffix(msg[i+len("(stage="):], ")")
+	}
+	return "other"
+}
 
 // roomSelectHold keeps a freshly selected HomePod at its level (replaced in tests).
 var roomSelectHold = holdLevelAfterSelect
@@ -60,7 +79,7 @@ func playInRoom(primary, room *Room, play func() error) error {
 // engine's room with its HomePod alone selected gets no write.
 func prepareRoomOutput(primary, room *Room) error {
 	if primary == nil || room == nil || room.HomepodID == "" {
-		return errRoomOutput
+		return roomOutputRefused("no_room")
 	}
 	gl := librespotStatus(primary.Librespot)
 	if gl.AliasBinding != nil && gl.AliasBinding.valid() {
@@ -72,7 +91,7 @@ func prepareRoomOutput(primary, room *Room) error {
 		// session elsewhere: paused or playing content that belongs to another
 		// room's route is never resumed or moved by a play addressed to this room.
 		if spotifyRouteRoomID(gl, loadRooms()) != room.ID && gl.Active && !gl.Stopped {
-			return errRoomOutput
+			return roomOutputRefused("engine_busy_elsewhere")
 		}
 		if err := alignEngineAlias(primary, room); err != nil {
 			return err
@@ -93,7 +112,9 @@ func prepareRoomOutput(primary, room *Room) error {
 			// that follows deselects everything and selects the same HomePod.
 			// No level hold here: a START owns the level (it seats 35 itself), and a
 			// manual level write during it would reject it (base revision).
-			return selectRoomOutputAloneHold(primary.OwnTone, room.HomepodID, false, false)
+			err := selectRoomOutputAloneHold(primary.OwnTone, room.HomepodID, false, false)
+			log.Printf("room-play[%s]: engine proven idle; HomePod made the only output: %s", room.ID, orStage(err))
+			return err
 		}
 		return nil
 	}
@@ -115,14 +136,14 @@ func alignEngineAlias(primary, room *Room) error {
 	}
 	if gl.AliasBinding == nil || !gl.AliasBinding.valid() ||
 		!selectIdleStartAlias(primary.Librespot, room.ID, gl.AliasBinding) {
-		return errRoomOutput
+		return roomOutputRefused("alias_not_selectable")
 	}
 	for deadline := time.Now().Add(roomAliasSettle); ; {
 		if spotifyRouteRoomID(librespotStatus(primary.Librespot), loadRooms()) == room.ID {
 			return nil
 		}
 		if !time.Now().Before(deadline) {
-			return errRoomOutput
+			return roomOutputRefused("alias_not_settled")
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -141,7 +162,7 @@ func selectRoomOutputAlone(base, outputID string, released bool) error {
 func selectRoomOutputAloneHold(base, outputID string, released, holdLevel bool) error {
 	devs, ok := fetchOutputsFrom(base)
 	if !ok {
-		return errRoomOutput
+		return roomOutputRefused("outputs_unreadable")
 	}
 	found, alone := false, true
 	for _, d := range devs {
@@ -157,14 +178,24 @@ func selectRoomOutputAloneHold(base, outputID string, released, holdLevel bool) 
 	}
 	level := startLevelForOutput(outputID)
 	if fresh && !primeConfiguredStartVolume(base, outputID, false) {
-		return errRoomOutput
+		return roomOutputRefused("start_level_prime")
 	}
 	if !(found && alone) && !selectOnOwntoneAt(base, outputID) {
-		return errRoomOutput
+		return roomOutputRefused("output_select")
 	}
 	volume, selected, exact := knownStartOutput(base, outputID)
+	if exact && selected && fresh && volume > level {
+		// A HomePod comes back at its own earlier level a moment after its
+		// selection (Green check 29 Nov). Green 10 Dec 11:38: after a clean
+		// boot the kitchen came back louder than its start level, this readback
+		// refused, and every Spotify start in the room answered 409 with
+		// nothing played. Seat it at the level again, then read once more.
+		setOwntoneOutputVolume(base, outputID, level)
+		log.Printf("room-play: HomePod %s came back at %d%% after its selection; set back to the start level %d%%", outputID, volume, level)
+		volume, selected, exact = knownStartOutput(base, outputID)
+	}
 	if !exact || !selected || (fresh && !startLevelAccepted(volume, level)) {
-		return errRoomOutput
+		return roomOutputRefused("output_readback")
 	}
 	if fresh && holdLevel {
 		// A HomePod can come back at its own earlier level a moment after its
@@ -205,4 +236,11 @@ func nativeEngineProvenIdle(base, roomID string, binding *aliasBinding) bool {
 	return json.Unmarshal(raw, &reply) == nil && reply.IdleOnly && reply.Binding.valid() &&
 		reply.Binding.RoomID == roomID && reply.Binding.Registry == binding.Registry &&
 		reply.Binding.Incarnation == binding.Incarnation
+}
+
+func orStage(err error) string {
+	if err == nil {
+		return "ok"
+	}
+	return "refused stage=" + roomOutputStage(err)
 }

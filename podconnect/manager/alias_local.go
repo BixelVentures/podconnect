@@ -189,6 +189,7 @@ func roomSwitchAt(w http.ResponseWriter, r *http.Request, base string, prepare f
 		}
 		store.mu.Unlock()
 		if !valid {
+			log.Printf("room-switch[%s]: refused stage=registry", body.RoomID)
 			w.WriteHeader(http.StatusConflict)
 			return
 		}
@@ -207,6 +208,9 @@ func roomSwitchAt(w http.ResponseWriter, r *http.Request, base string, prepare f
 	client := &http.Client{Timeout: 4 * time.Second}
 	response, err := client.Do(request)
 	if err != nil {
+		if r.Method == http.MethodPost {
+			log.Printf("room-switch[%s]: refused stage=engine_unreachable", body.RoomID)
+		}
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
@@ -229,12 +233,16 @@ func roomSwitchAt(w http.ResponseWriter, r *http.Request, base string, prepare f
 			return
 		}
 		if r.Method == http.MethodPost && (!reply.AcceptedLocal || body.IdleOnly && !reply.IdleOnly || reply.Binding.RoomID != body.RoomID || reply.Binding.Registry != body.ExpectedRegistry || reply.Binding.Incarnation != body.ExpectedIncarnation) {
+			log.Printf("room-switch[%s]: refused stage=engine_reply", body.RoomID)
 			w.WriteHeader(http.StatusBadGateway)
 			return
 		}
-		if r.Method == http.MethodPost && prepare(body.RoomID) != nil {
-			w.WriteHeader(http.StatusConflict)
-			return
+		if r.Method == http.MethodPost {
+			if err := prepare(body.RoomID); err != nil {
+				log.Printf("room-switch[%s]: refused stage=prepare_%s", body.RoomID, roomOutputStage(err))
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
 		}
 		if r.Method == http.MethodPost {
 			// The first half of a start in that room (reconciler).
@@ -244,6 +252,9 @@ func roomSwitchAt(w http.ResponseWriter, r *http.Request, base string, prepare f
 			w.WriteHeader(http.StatusBadGateway)
 			return
 		}
+	}
+	if r.Method == http.MethodPost && response.StatusCode != http.StatusOK {
+		log.Printf("room-switch[%s]: refused stage=engine_status_%d", body.RoomID, response.StatusCode)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(response.StatusCode)
