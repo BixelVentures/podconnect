@@ -199,7 +199,7 @@ const routeLost = "route_lost"
 // a free output. It never plays anything and never writes desired state; at
 // most once per watchdogResetEvery.
 func (w *roomWatchdog) lostRoute(obs watchdogObservation, now time.Time) {
-	if obs.Playing || obs.Excluded || !obs.Active || obs.Emission != routeLost || w.act.retire == nil {
+	if obs.Playing || obs.Excluded || obs.Emission != routeLost || w.act.retire == nil {
 		return
 	}
 	if !w.lastRetire.IsZero() && now.Sub(w.lastRetire) < watchdogResetEvery {
@@ -565,7 +565,11 @@ func observeRoomWatchdog(rt *roomRuntime) watchdogObservation {
 	gl, _ := rt.live.transportSnapshot()
 	obs := watchdogObservation{Active: gl.Active, Playing: gl.Active && !gl.Paused && !gl.Stopped}
 	if !obs.Active {
-		return obs
+		// Green 10 Dec 16:56: the route died under a paused START, then the
+		// Spotify session went elsewhere (17:23). With no session the dead
+		// START still holds the HomePod, so the next start stayed silent.
+		// Look for it here too; lostRoute retires it, nothing is played.
+		return idleRouteLost(rt, obs)
 	}
 	now := time.Now()
 	roomID := spotifyRouteRoomID(gl, loadRooms())
@@ -598,6 +602,33 @@ func observeRoomWatchdog(rt *roomRuntime) watchdogObservation {
 	}
 	obs.State, obs.ProgressMS = owntonePlayerProgress(primary.OwnTone)
 	return obs
+}
+
+// idleRouteLost reports a route_lost output on the primary OwnTone while no
+// Spotify session is active: the only observation lostRoute needs.
+func idleRouteLost(rt *roomRuntime, obs watchdogObservation) watchdogObservation {
+	primary := rt.room
+	if fileExists(releasedPath(primary)) || rt.tonePlaying.Load() || rt.att.snapshot(time.Now()).Active {
+		obs.Excluded = true
+		return obs
+	}
+	if devs, ok := fetchOutputsFrom(primary.OwnTone); ok {
+		obs.Known = true
+		if id, lost := routeLostOutput(devs); lost {
+			obs.OutputID, obs.Emission = id, routeLost
+		}
+	}
+	return obs
+}
+
+// routeLostOutput finds the output OwnTone reports as route_lost.
+func routeLostOutput(devs []device) (string, bool) {
+	for _, d := range devs {
+		if d.emission == routeLost {
+			return d.ID, true
+		}
+	}
+	return "", false
 }
 
 // owntonePlayerProgress reads OwnTone's player state and item progress.

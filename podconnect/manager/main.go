@@ -281,7 +281,7 @@ func outputEmitted(v any) int64 {
 func outputEmission(v any) string {
 	s, _ := v.(string)
 	switch s {
-	case "open", "none", "starting", "failed", "gated", "unowned":
+	case "open", "none", "starting", "failed", "gated", "unowned", "route_lost":
 		return s
 	}
 	return ""
