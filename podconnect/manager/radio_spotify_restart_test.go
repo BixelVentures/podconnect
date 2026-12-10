@@ -521,7 +521,7 @@ func TestEngineResetResumesTheSamePlayback(t *testing.T) {
 	t.Cleanup(server.Close)
 	primary, outputs := resetRooms(t, server.URL)
 	snap := playbackSnapshot{RoomID: "r0", ContextURI: xmasPlaylist, TrackURI: lastChristmas, PositionMS: 31_000}
-	if outcome := resumePlaybackAfterReset(primary, snap); outcome != recoveryResumed {
+	if outcome, _ := resumePlaybackAfterReset(primary, snap, alwaysWanted); outcome != recoveryResumed {
 		t.Fatalf("outcome %q", outcome)
 	}
 	engine.mu.Lock()
@@ -559,7 +559,7 @@ func TestEngineResetFallsBackToTheTrackThenStopsHonestly(t *testing.T) {
 	t.Cleanup(server.Close)
 	primary, _ := resetRooms(t, server.URL)
 	snap := playbackSnapshot{RoomID: "r0", ContextURI: xmasPlaylist, TrackURI: lastChristmas, PositionMS: 500}
-	if outcome := resumePlaybackAfterReset(primary, snap); outcome != recoveryResumed {
+	if outcome, _ := resumePlaybackAfterReset(primary, snap, alwaysWanted); outcome != recoveryResumed {
 		t.Fatalf("track fallback outcome %q", outcome)
 	}
 	engine.mu.Lock()
@@ -574,7 +574,7 @@ func TestEngineResetFallsBackToTheTrackThenStopsHonestly(t *testing.T) {
 	t.Cleanup(deadServer.Close)
 	deadPrimary := *primary
 	deadPrimary.Librespot = deadServer.URL
-	if outcome := resumePlaybackAfterReset(&deadPrimary, snap); outcome != recoveryStopped {
+	if outcome, _ := resumePlaybackAfterReset(&deadPrimary, snap, alwaysWanted); outcome != recoveryStopped {
 		t.Fatalf("impossible resume outcome %q", outcome)
 	}
 	dead.mu.Lock()

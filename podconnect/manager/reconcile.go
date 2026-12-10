@@ -706,6 +706,7 @@ func (r *reconciler) run(stop <-chan struct{}) {
 // --- hooks: explicit commands and actual actions -----------------------------------
 
 func desiredCommand(roomID, source string, playing bool, by string) {
+	noteUserCommand(roomID) // a user command wins over any heal in flight
 	if rc := reconcileRunning.Load(); rc != nil {
 		rc.desired.command(roomID, source, playing, by)
 	}
@@ -807,6 +808,13 @@ func desiredFromEngineEvent(typ string, st glStatus, engineRoomID string) {
 func applyEngineEvent(s *desiredStore, roomID, typ string, st glStatus, duck bool) {
 	if roomID == "" {
 		return
+	}
+	// A heal's own engine teardown or honest pause is never the user's wish.
+	if healEngineEcho(roomID, typ, time.Now()) {
+		return
+	}
+	if typ == "paused" || (typ == "playing" && !s.get(roomID).Playing) {
+		noteUserCommand(roomID)
 	}
 	switch typ {
 	case "playing":

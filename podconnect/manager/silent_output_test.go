@@ -236,7 +236,7 @@ func TestReconcileReportsSilentOutputTruthfully(t *testing.T) {
 func TestFetchOutputsReadsEmission(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"outputs":[
-			{"id":"1","name":"Køkkenalrum HomePod","type":"AirPlay 2","selected":true,"volume":15,"emission":"unowned"},
+			{"id":"1","name":"Køkkenalrum HomePod","type":"AirPlay 2","selected":true,"volume":15,"emission":"unowned","emitted_packets":12345},
 			{"id":"2","name":"B","type":"AirPlay 2","selected":false,"volume":10,"emission":"open"},
 			{"id":"3","name":"C","type":"AirPlay 2","selected":false,"volume":10,"emission":"<script>"},
 			{"id":"4","name":"D","type":"AirPlay 2","selected":false,"volume":10}]}`)
@@ -250,6 +250,9 @@ func TestFetchOutputsReadsEmission(t *testing.T) {
 		if devs[i].emission != want {
 			t.Fatalf("output %d emission %q, want %q", i, devs[i].emission, want)
 		}
+	}
+	if devs[0].emitted != 12345 || devs[3].emitted != -1 {
+		t.Fatalf("emitted %d / %d", devs[0].emitted, devs[3].emitted)
 	}
 }
 
