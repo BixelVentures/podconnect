@@ -1,3 +1,8 @@
+## Speakers 0.26.127 / Control 0.10.60 — Spotify starter igen i Køkkenalrum efter en genstart
+
+- Rettet: efter 0.26.126 kunne ingen Spotify-start fra PodView spille i Køkkenalrum (10. december 11:38). Radio virkede, og loggen var tom. Med 0.26.126 starter OwnTone nu rent efter en genstart, så motorens tomgangsbevis holder for første gang efter en genstart. Speakers vælger derfor selv rummets HomePod som eneste højttaler, før starten svarer (0.26.121). HomePod'en kom tilbage med sin egen tidligere, højere lydstyrke et øjeblik efter valget, kontrollen afviste det, og starten fik 409 uden at spille. Nu sættes HomePod'en ned på startniveauet igen og læses én gang til. Før 0.26.126 kørte denne gren aldrig efter en genstart, fordi OwnTone startede i karantæne.
+- Synligt: en afvist rumskift- eller startforberedelse skriver nu én linje med trinnet (`room-switch[r0]: refused stage=…`), og Control logger en fejlet rumstart (`room_start event=failed`). Før var begge tavse.
+
 ## Speakers 0.26.126 — en HomePod, der »spiller« uden lyd, bliver opdaget og rettet
 
 - Rettet: Køkkenalrum kunne stå som »spiller« i PodView og Spotify, mens HomePod'en var tavs, og kun en genstart af tilføjelsen hjalp (8.–10. december). Årsagen var OwnTones START-spor: når en tidligere bundet start ikke kunne afsluttes (fx genstart midt i en fastlåst rute), startede OwnTone næste gang med sin lydport lukket og kun den gamle motor som ejer. Musikken blev læst og uret talte, men hver pakke blev kasseret før HomePod'en, og pause/kø svarede 409 (`alias_conflict`). Nu fjerner Speakers et START-spor, hvis motor beviseligt er lukket, før OwnTone starter, så OwnTone starter rent. Et spor, hvis motor stadig kører, og et manuelt frigivet rum røres ikke.
