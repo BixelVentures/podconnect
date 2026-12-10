@@ -1,0 +1,174 @@
+diff --git a/src/outputs.c b/src/outputs.c
+index 4da325a..d9c7e47 100644
+--- a/src/outputs.c
++++ b/src/outputs.c
+@@ -192,7 +192,7 @@ outputs_transport_busy_reason(void)
+   if (transport_custody_busy()) return "transport_custody";
+   if (room_volume_undrained()) return "volume_undrained";
+   if (outputs_start_busy()) return "start_gate_or_writer";
+-  if (outputs_start_source_owned()) return "retained_source";
++  if (outputs_start_source_owned()) return outputs_start_route_lost(NULL) ? "retained_source_route_lost" : "retained_source";
+   return NULL;
+ }
+ 
+@@ -1777,6 +1777,7 @@ outputs_device_session_remove(uint64_t device_id)
+       device->session = NULL;
+       if (device->session_epoch != UINT64_MAX)
+         device->session_epoch++;
++      outputs_start_route_lost_note();
+     }
+ 
+   return;
+diff --git a/src/outputs.h b/src/outputs.h
+index f52f1df..58e54ac 100644
+--- a/src/outputs.h
++++ b/src/outputs.h
+@@ -241,6 +241,8 @@ bool outputs_start_gate_closed(void);
+  * "failed", "gated" (START emission gate closed) or "unowned" (a START owns
+  * the source and this session is not the one it admitted). Never mutates. */
+ const char *outputs_device_emission(struct output_device *device);
++bool outputs_start_route_lost(const struct output_device *device);
++void outputs_start_route_lost_note(void);
+ /* Count one RTP packet sent to the device's current session (player thread). */
+ void outputs_device_emitted(uint64_t device_id, const void *session);
+ bool outputs_start_retired_normal_staging(const char *);
+diff --git a/src/outputs_start.inc.c b/src/outputs_start.inc.c
+index 571649a..b6c1711 100644
+--- a/src/outputs_start.inc.c
++++ b/src/outputs_start.inc.c
+@@ -517,8 +517,35 @@ bool outputs_start_emission_current(uint64_t id,uint64_t incarnation,uint64_t ep
+  * closed or a stale START owned the source, so outputs_write()/the AirPlay
+  * emission fence dropped every packet. Expose that truth read-only; the same
+  * predicates as the emission path, no owner, gate, journal or route change. */
++/* Green 10 Dec 13:10: an idle HomePod closed RTSP under a paused, retained
++ * completed START. The START still owns the source, so every later selection
++ * is transport-busy (outputs/set 500), no session may be opened outside a
++ * START transition, and retirement rejects the lost session
++ * (session_changed). Only the Native writer can end that owner (closing its
++ * writer retires the START). Report the dead route truthfully; read-only. */
++bool outputs_start_route_lost(const struct output_device *d)
++{
++  struct start_slot *s=start_active;struct output_device *scan;
++  if(!s || s->cancelled || s->writer_pending || s->result.phase!=OUTPUT_START_COMPLETED
++      || s->retirement.outcome!=OUTPUT_RETIRE_NONE || !outputs_start_source_owned())return false;
++  if(d && d->id!=s->result.command.device_id)return false;
++  for(scan=outputs_device_list;scan;scan=scan->next)if(scan->id==s->result.command.device_id)break;
++  return !scan || scan->incarnation!=s->result.target_incarnation
++    || !scan->session || scan->session_epoch!=s->target_epoch;
++}
++/* One log line per lost route (per START token), never per refusal. */
++void outputs_start_route_lost_note(void)
++{
++  static char noted[33];
++  struct start_slot *s=start_active;
++  if(!outputs_start_route_lost(NULL) || !strcmp(noted,s->result.command.token))return;
++  memcpy(noted,s->result.command.token,33);
++  DPRINTF(E_LOG,L_PLAYER,"START route lost: output %llu has no session of its retained START; "
++    "selection stays refused until the Native writer retires it\n",(unsigned long long)s->result.command.device_id);
++}
+ const char *outputs_device_emission(struct output_device *d)
+ {
++  if(d && outputs_start_route_lost(d))return "route_lost";
+   if(!d || !d->session)return "none";
+   if(d->state<OUTPUT_STATE_STOPPED)return "failed";
+   if(d->state<OUTPUT_STATE_CONNECTED)return "starting";
+diff --git a/src/player.c b/src/player.c
+index 74ccf4b..0d893fd 100644
+--- a/src/player.c
++++ b/src/player.c
+@@ -2749,7 +2749,7 @@ static enum command_state
+ speaker_set(void *arg, int *retval)
+ {
+   bool retired_stage=outputs_start_retired_normal_ready(NULL);
+-  if (outputs_transport_busy() && !retired_stage) { *retval=-1; return COMMAND_END; }
++  if (outputs_transport_busy() && !retired_stage) { outputs_start_route_lost_note(); *retval=-1; return COMMAND_END; }
+   struct speaker_set_param *speaker_set_param = arg;
+   struct output_device *device;
+   uint64_t *ids;
+diff --git a/tests/outputs_attention_owner.c b/tests/outputs_attention_owner.c
+index ed8c5ff..a845884 100644
+--- a/tests/outputs_attention_owner.c
++++ b/tests/outputs_attention_owner.c
+@@ -1203,7 +1203,8 @@ static void emission_truth_from_actual_owner(void)
+   owned.result.phase=OUTPUT_START_COMPLETED;owned.result.command.device_id=1;
+   owned.result.target_incarnation=a->incarnation;owned.target_epoch=a->session_epoch+1;
+   owned.session=&session_token;start_active=&owned;a->selected=true;
+-  assert(!strcmp(outputs_device_emission(a),"unowned"));
++  /* That START's own session is gone: its route is lost, not merely unowned. */
++  assert(!strcmp(outputs_device_emission(a),"route_lost"));
+   start_active=NULL;a->selected=false;
+   atomic_store(&start_owned_latch,false);
+   assert(!strcmp(outputs_device_emission(a),"open"));
+@@ -1223,6 +1224,64 @@ static void emission_truth_from_actual_owner(void)
+   puts("PASS emission truth: no session, starting, gated and unowned START reported; open only when PCM reaches the session");
+ }
+ 
++/* Green 10 Dec 13:10 reproduced: the HomePod closed RTSP ~55 min after a
++ * pause while a completed START retained the source. The device keeps
++ * selected=1 internally but its state is FAILED (outputs/set shows
++ * selected=false), the retained owner keeps the transport busy (speaker_set
++ * returns -1: outputs/set 500), no session can be opened outside a START
++ * transition (the paused player cannot reconnect), and the START's session
++ * is gone (retirement: session_changed). Only the Native writer retiring the
++ * START frees it. The route loss is now reported, never a plain "none". */
++static void rtsp_close_under_retained_start_reproduced(void)
++{
++  struct output_device *a=add_device(1);
++  struct start_slot owned={0};
++  int session_token=0,fresh=0;
++  uint64_t incarnation;
++  a->selected=true;a->state=OUTPUT_STATE_CONNECTED;
++  assert(outputs_device_session_add(1,&session_token)==0);
++  owned.result.phase=OUTPUT_START_COMPLETED;owned.result.command.device_id=1;
++  owned.result.target_incarnation=a->incarnation;owned.target_epoch=a->session_epoch;
++  owned.session=&session_token;start_active=&owned;
++  atomic_store(&start_owned_latch,true);
++  assert(outputs_transport_busy() && !strcmp(outputs_transport_busy_reason(),"retained_source"));
++  assert(!outputs_start_route_lost(a) && !outputs_start_route_lost(NULL));
++  assert(strcmp(outputs_device_emission(a),"route_lost"));
++  /* airplay rtsp_close_cb -> session failure: the session is removed and the
++   * deferred status callback leaves the device FAILED. */
++  outputs_device_session_remove_exact(1,&session_token);
++  a->state=OUTPUT_STATE_FAILED;
++  assert(a->selected && !OUTPUTS_DEVICE_DISPLAY_SELECTED(a));
++  assert(outputs_transport_busy());                               /* outputs/set -> 500 */
++  assert(!strcmp(outputs_transport_busy_reason(),"retained_source_route_lost"));
++  assert(outputs_device_session_add(1,&fresh)<0 && !a->session); /* no reconnect */
++  outputs_device_deselect(a);assert(a->selected);                /* nothing changes */
++  assert(a->session!=owned.session);                              /* retirement: session_changed */
++  assert(outputs_start_route_lost(a) && outputs_start_route_lost(NULL));
++  assert(!strcmp(outputs_device_emission(a),"route_lost"));
++  outputs_start_route_lost_note();outputs_start_route_lost_note(); /* one line per START */
++  /* The same loss when the HomePod re-advertises as a new incarnation. */
++  incarnation=a->incarnation;a->incarnation++;
++  assert(outputs_start_route_lost(a));
++  a->incarnation=incarnation;
++  /* Another output is never reported for this START. */
++  {
++    struct output_device *b=add_device(2);
++    assert(!outputs_start_route_lost(b) && strcmp(outputs_device_emission(b),"route_lost"));
++  }
++  /* Once the Native writer retires the START (a fresh Native process), the
++   * transport is free: the next selection and session open work. */
++  atomic_store(&start_owned_latch,false);start_active=NULL;
++  assert(!outputs_transport_busy() && !outputs_start_route_lost(a));
++  a->state=OUTPUT_STATE_STOPPED;
++  outputs_device_select(a,-1);
++  assert(a->selected && OUTPUTS_DEVICE_DISPLAY_SELECTED(a));
++  assert(outputs_device_session_add(1,&fresh)==0 && a->session==&fresh);
++  a->session=NULL;a->state=OUTPUT_STATE_STOPPED;
++  clear_devices();
++  puts("PASS RTSP close under a retained START reproduced: selection busy, no reconnect, session_changed; reported as route_lost; free after writer retirement");
++}
++
+ /* Real stream progress: only a packet sent to the output's CURRENT session
+  * counts; a stale session or another output never advances it. */
+ static void emitted_packets_count_only_the_current_session(void)
+@@ -2072,6 +2131,7 @@ int main(int argc,char **argv)
+   plain_pause_http_is_idempotent();
+   plain_stop_http_is_idempotent();
+   emission_truth_from_actual_owner();
++  rtsp_close_under_retained_start_reproduced();
+   emitted_packets_count_only_the_current_session();
+   restart_journal_quarantine_reproduced_and_cleared();
+   durable_crash_origin_all_outputs_and_terminal_proof();

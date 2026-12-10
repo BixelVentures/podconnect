@@ -35,6 +35,13 @@ package main
 //	                       the fresh pair; only if that fails is the room
 //	                       stopped and reported as such (/api/state recovery)
 //
+// First-class faults skip the ladder (Green 10 Dec 13:10, the HomePod closed
+// RTSP under a paused, retained START): an output OwnTone refuses to select
+// (the selection tick fails: "output_unselectable") or one OwnTone reports
+// as "route_lost" goes to the fresh Spotify engine on the next tick, then the
+// engine pair at watchdogResetAfter. A route_lost output while nothing plays
+// is retired at once (fresh engine, nothing resumed) so the next start works.
+//
 // It never starts new audio: it acts only while the engine already reports
 // playing, and only ever continues that playback. A paused or idle session is
 // never touched. It stands aside
@@ -98,6 +105,7 @@ type watchdogActions struct {
 	reload   func(obs watchdogObservation) bool // load the current track again at its position (nil = none)
 	native   func(obs watchdogObservation) bool // fresh Spotify engine, then resume the playback (nil = none)
 	reset    func()                             // fresh go-librespot + OwnTone, then resume the playback
+	retire   func(obs watchdogObservation) bool // fresh Spotify engine, nothing resumed (nil = none)
 	giveUp   func(reason string)                // pause honestly when nothing healed (nil = none)
 	now      func() time.Time
 	logf     func(format string, args ...any)
@@ -109,12 +117,14 @@ type roomWatchdog struct {
 
 	since        time.Time // start of the current violation (zero = invariant holds)
 	selected     bool      // this violation already ran the selection tick
+	unselectable bool      // the selection tick failed: OwnTone refuses the room's output
 	reloaded     bool      // this violation already reloaded the track
 	rebound      bool      // this violation already re-selected and re-bound
 	nativeDone   bool      // this violation already replaced the Spotify engine
 	reason       string    // the current violation's latest reason
 	resetDone    bool      // this violation already reset the engines
 	lastNative   time.Time
+	lastRetire   time.Time
 	lastReset    time.Time
 	lastProgress int64
 	lastState    string
@@ -178,24 +188,65 @@ func (w *roomWatchdog) trackProgress(obs watchdogObservation, now time.Time) {
 	}
 }
 
+// routeLost is OwnTone's word for an output whose session died under a
+// retained, completed Spotify START (Green 10 Dec 13:10: the HomePod closed
+// RTSP ~55 min after a pause). Selecting it answers 500, the player cannot
+// reconnect it, and the START cannot be retired by session; only the Native
+// writer retiring that START (a fresh Spotify engine) frees the output.
+const routeLost = "route_lost"
+
+// lostRoute retires a dead route while nothing plays, so the next start finds
+// a free output. It never plays anything and never writes desired state; at
+// most once per watchdogResetEvery.
+func (w *roomWatchdog) lostRoute(obs watchdogObservation, now time.Time) {
+	if obs.Playing || obs.Excluded || !obs.Active || obs.Emission != routeLost || w.act.retire == nil {
+		return
+	}
+	if !w.lastRetire.IsZero() && now.Sub(w.lastRetire) < watchdogResetEvery {
+		return
+	}
+	w.lastRetire = now
+	ok := w.act.retire(obs)
+	w.act.logf("watchdog[%s]: output %s lost its session under a paused Spotify START (route_lost); fresh Spotify engine so the next start can select it, nothing resumed, started=%t", w.roomID, obs.OutputID, ok)
+	healCount(w.roomID, func(s *healStats) {
+		s.Incidents++
+		s.Steps++
+		s.LastReason, s.LastStep, s.LastResult = "output_route_lost", "retire_route", "idle"
+	})
+	reconcileDid(watchdogRoom(w.roomID, obs), "engine_native", "", "", "watchdog", ok)
+}
+
 // tick runs one observation and at most one action.
 func (w *roomWatchdog) tick() {
 	now := w.act.now()
 	obs := w.act.observe()
 	w.trackProgress(obs, now)
+	w.lostRoute(obs, now)
 	reason := w.violation(obs, now)
 	if reason == "" {
 		if !w.since.IsZero() {
 			w.act.logf("watchdog[%s]: %s cleared after %ds", w.roomID, w.reason, int(now.Sub(w.since).Seconds()))
 			healCount(w.roomID, func(s *healStats) { s.Cleared++; s.LastResult = "cleared" })
 		}
-		w.since, w.selected, w.reloaded, w.rebound, w.nativeDone, w.resetDone = time.Time{}, false, false, false, false, false
+		w.since, w.selected, w.unselectable, w.reloaded, w.rebound, w.nativeDone, w.resetDone = time.Time{}, false, false, false, false, false, false
 		setRoomSoundFault(w.roomID, "")
 		return
 	}
-	if w.since.IsZero() || w.reason != reason {
-		w.reason = reason
+	// A selection OwnTone refused is its own fault (Green 10 Dec 13:10: the
+	// HomePod closed RTSP and came back as a new device while a retained
+	// START held the transport; every outputs/set answered 500 until the
+	// Spotify engine was replaced). Re-selecting and re-binding cannot cure it.
+	if w.unselectable && (reason == "output_not_selected" || reason == "transport_busy") {
+		reason = "output_unselectable"
 	}
+	// OwnTone itself says the route died: no selection or re-bind can help.
+	if obs.Emission == routeLost && reason != "" {
+		reason = "output_route_lost"
+	}
+	if w.reason != reason && !w.since.IsZero() {
+		healCount(w.roomID, func(s *healStats) { s.LastReason = reason })
+	}
+	w.reason = reason
 	if w.since.IsZero() {
 		w.since = now
 		w.act.logf("watchdog[%s]: %s (ot=%s selected=%t emission=%s emitted=%d busy=%t)", w.roomID, reason, orDash(obs.State), obs.Selected, orDash(obs.Emission), obs.Emitted, obs.Busy)
@@ -224,8 +275,10 @@ func (w *roomWatchdog) tick() {
 		w.act.reset()
 	// A gated or START-fenced OwnTone stays silent for a new engine's ordinary
 	// resume too: that waits for the engine pair (its OwnTone starts clean).
-	case held >= watchdogNativeAfter && !w.nativeDone && w.act.native != nil &&
-		(reason == "transport_busy" || reason == "output_silent" && !emissionBlocksPCM(obs.Emission)):
+	// An output OwnTone refuses to select goes straight to the fresh engine:
+	// the new Native process retires the stale START owner that blocks it.
+	case !w.nativeDone && w.act.native != nil && (reason == "output_unselectable" || reason == "output_route_lost" ||
+		held >= watchdogNativeAfter && (reason == "transport_busy" || reason == "output_silent" && !emissionBlocksPCM(obs.Emission))):
 		w.nativeDone = true
 		if !w.lastNative.IsZero() && now.Sub(w.lastNative) < watchdogResetEvery {
 			w.act.logf("watchdog[%s]: %s for %ds; fresh Spotify engine skipped (last one %ds ago)", w.roomID, reason, int(held.Seconds()), int(now.Sub(w.lastNative).Seconds()))
@@ -266,6 +319,7 @@ func (w *roomWatchdog) tick() {
 	case held >= watchdogSelectAfter && !w.selected && reason == "output_not_selected":
 		w.selected = true
 		ok := w.act.reselect(obs)
+		w.unselectable = !ok
 		w.act.logf("watchdog[%s]: room plays but its output is not selected; selection tick re-selected=%t", w.roomID, ok)
 		reconcileDid(watchdogRoom(w.roomID, obs), "select_output", playerSpotify, obs.OutputID, "watchdog", ok)
 	}
@@ -419,6 +473,13 @@ func productionWatchdogActions(rt *roomRuntime) watchdogActions {
 			})
 			return true
 		},
+		retire: func(watchdogObservation) bool {
+			// Nothing plays: the new Native process only retires the dead
+			// START. Engine events from the swap are the heal's, not the user's.
+			end := healBegin(primary.ID)
+			rt.freshNative("watchdog: route lost", end)
+			return true
+		},
 		giveUp: func(reason string) {
 			// The honest pause is the heal's, not the user's: desired[room] stays.
 			healEchoUntil(primary.ID, time.Now().Add(15*time.Second))
@@ -516,9 +577,6 @@ func observeRoomWatchdog(rt *roomRuntime) watchdogObservation {
 		obs.Excluded = true
 		return obs
 	}
-	if !obs.Playing {
-		return obs
-	}
 	room := roomByID(roomID)
 	if room == nil || room.HomepodID == "" {
 		return obs
@@ -533,6 +591,10 @@ func observeRoomWatchdog(rt *roomRuntime) watchdogObservation {
 				obs.Emitted, obs.EmitKnown = d.emitted, d.emitted >= 0
 			}
 		}
+	}
+	if !obs.Playing {
+		// Paused or idle: only the route_lost word is used (lostRoute).
+		return obs
 	}
 	obs.State, obs.ProgressMS = owntonePlayerProgress(primary.OwnTone)
 	return obs
