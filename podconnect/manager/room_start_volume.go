@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -244,12 +245,12 @@ func startLevelAccepted(volume, level int) bool {
 
 // setQuietRoomVolume puts the chosen volume on the quiet room's HomePod output.
 // That output volume is the room's start level (capped at 35 % by every start).
-func setQuietRoomVolume(primary, room *Room, pct int) error {
+func setQuietRoomVolume(ctx context.Context, primary, room *Room, pct int) error {
 	if room.HomepodID == "" {
 		return fmt.Errorf("room has no HomePod output")
 	}
 	query := url.Values{"volume": {strconv.Itoa(clampPct(pct))}, "output_id": {room.HomepodID}}
-	req, err := http.NewRequest(http.MethodPut, primary.OwnTone+"/api/player/volume?"+query.Encode(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, primary.OwnTone+"/api/player/volume?"+query.Encode(), nil)
 	if err != nil {
 		return err
 	}

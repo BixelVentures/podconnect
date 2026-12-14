@@ -234,3 +234,31 @@ func TestSpotifyRoomCarriesEngineAccountDigestOnly(t *testing.T) {
 		}
 	}
 }
+
+// A playing OwnTone player and a selected route can still discard every packet.
+// Keep the track visible while connecting, but never borrow another output's state.
+func TestRoomsPlayingRequiresEmissionOnBoundOutput(t *testing.T) {
+	for _, word := range []string{"none", "gated", "starting", "unowned", "failed", "route_lost", "open"} {
+		t.Run(word, func(t *testing.T) {
+			outputs := strings.Replace(fridaSelected, `"selected":true`, `"selected":true,"emission":"`+word+`"`, 1)
+			outputs = strings.Replace(outputs, `"selected":false`, `"selected":false,"emission":"open"`, 1)
+			got := roomsRead(t, playingEngine, outputs, "play")["r7"]
+			want := "connecting"
+			if word == "open" {
+				want = "playing"
+			}
+			if got.Playing != (word == "open") || got.State != want || got.Source != "spotify" || got.Track == nil {
+				t.Fatalf("emission %s: playing=%t state=%s source=%s track=%t", word, got.Playing, got.State, got.Source, got.Track != nil)
+			}
+		})
+	}
+}
+
+func TestRoomsPlayingRejectsSameNameWithDifferentOutputID(t *testing.T) {
+	outputs := strings.Replace(fridaSelected, `"id":"226915153478190"`, `"id":"909","emission":"open"`, 1)
+	for id, got := range roomsRead(t, playingEngine, outputs, "play") {
+		if got.Playing || got.State == "playing" {
+			t.Fatalf("different HomePod with the same name reported playing in %s", id)
+		}
+	}
+}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -55,8 +56,33 @@ func roomControlHandler(w http.ResponseWriter, r *http.Request) {
 		roomControlRadio(w, r, q)
 		return
 	}
-	gl := librespotStatus(primary.Librespot)
-	devs, _ := fetchOutputsFrom(primary.OwnTone)
+	ctx := r.Context()
+	var wish roomVolumeWish
+	if q.Action == "volume" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+		wish = newRoomVolumeWish(primary, room.ID)
+	}
+	gl, statusKnown := librespotStatusContext(ctx, primary.Librespot)
+	devs, known := fetchOutputsContext(ctx, primary.OwnTone)
+	if q.Action == "volume" {
+		if wish.superseded() {
+			writeJSON(w, roomControlReply{OK: true})
+			return
+		}
+		if !statusKnown || !known || ctx.Err() != nil || wish.generation != roomControlOrder.gen.Load() || radioOwner.playingOn(room.ID) {
+			roomControlFail(w, http.StatusConflict, "", "room_output_unavailable")
+			return
+		}
+		// An old selection during transfer cannot turn a bound command into
+		// a quiet-room write, or grant control of the new room's engine.
+		if gl.Active && !gl.Stopped && gl.AliasBinding != nil &&
+			(gl.AliasBinding.RoomID == room.ID) != (activeRouteRoomID(rooms, devs, gl) == room.ID) {
+			roomControlFail(w, http.StatusConflict, "spotify", "room_output_unavailable")
+			return
+		}
+	}
 	// A resume of the paused session plays in the addressed room: playInRoom
 	// moves it there first, never resumes it in place on another room's HomePod.
 	pausedResume := q.Action == "resume" && gl.Active && gl.Paused && !gl.Stopped
@@ -64,7 +90,7 @@ func roomControlHandler(w http.ResponseWriter, r *http.Request) {
 		if q.Action == "volume" {
 			// A quiet room always accepts its volume: it goes on the room's
 			// HomePod output, which is also the room's start level (max 35 %).
-			if err := setQuietRoomVolume(primary, room, *q.Volume); err != nil {
+			if err := setQuietRoomVolume(ctx, primary, room, *q.Volume); err != nil {
 				log.Printf("room-control[%s]: quiet volume failed: %v", room.ID, err)
 				roomControlFail(w, http.StatusBadGateway, "", "speaker_unavailable")
 				return
@@ -76,7 +102,13 @@ func roomControlHandler(w http.ResponseWriter, r *http.Request) {
 		roomControlFail(w, http.StatusConflict, "", "room_not_playing")
 		return
 	}
-	if err := roomControlSpotify(primary, room, q); err != nil {
+	var err error
+	if q.Action == "volume" {
+		err = wish.send(ctx, primary, room, gl, *q.Volume)
+	} else {
+		err = roomControlSpotify(primary, room, q)
+	}
+	if err != nil {
 		log.Printf("room-control[%s]: %s failed: %v", room.ID, q.Action, err)
 		if errors.Is(err, errRoomOutput) {
 			roomControlFail(w, http.StatusConflict, "spotify", "room_output_unavailable")
@@ -125,25 +157,8 @@ func roomControlSpotify(primary, room *Room, q roomControlRequest) error {
 	if q.Action == "resume" {
 		return roomControlResume(primary, room, healTicket(my))
 	}
-	vol := uint64(0)
-	if q.Action == "volume" {
-		vol = roomVolumeLatest.Add(1)
-	}
 	roomControlOrder.mu.Lock()
 	defer roomControlOrder.mu.Unlock()
-	if q.Action == "volume" {
-		// Latest wins: a level a newer drag step has replaced is never sent, so a
-		// drag never plays its backlog late; and the engine (which tells Spotify
-		// each change) gets at most one level per roomVolumeGap (owner 2 Dec: lag
-		// while dragging, Spotify 429 »Too many requests« on put state).
-		if wait := time.Until(roomVolumeSent.Add(roomVolumeGap)); wait > 0 {
-			time.Sleep(wait)
-		}
-		if roomVolumeLatest.Load() != vol {
-			return nil
-		}
-		defer func() { roomVolumeSent = time.Now() }()
-	}
 	base := primary.Librespot
 	switch q.Action {
 	case "pause":
@@ -154,20 +169,12 @@ func roomControlSpotify(primary, room *Room, q roomControlRequest) error {
 		return librespotTransport(base, "prev")
 	case "seek":
 		return librespotPostJSON(base, "/player/seek", map[string]int{"position": *q.PositionMS})
-	case "volume":
-		// The bridge mirrors the engine volume onto the room's HomePod.
-		setLibrespotVolumePct(base, *q.Volume)
-		return nil
 	}
 	return fmt.Errorf("unsupported action %q", q.Action)
 }
 
-// roomVolumeLatest numbers volume commands (the newest wins); roomVolumeSent is
-// when the last level was sent (guarded by roomControlOrder.mu).
-var (
-	roomVolumeLatest atomic.Uint64
-	roomVolumeSent   time.Time
-)
+// roomVolumeSent is guarded by roomControlOrder.mu.
+var roomVolumeSent time.Time
 
 // roomVolumeGap is the least time between two volume levels sent to the engine.
 const roomVolumeGap = 300 * time.Millisecond
@@ -298,12 +305,16 @@ func roomControlActionID() string {
 }
 
 func librespotPostJSON(base, path string, body any) error {
+	return librespotPostJSONContext(context.Background(), base, path, body)
+}
+
+func librespotPostJSONContext(ctx context.Context, base, path string, body any) error {
 	encoded, err := json.Marshal(body)
 	if err != nil {
 		return err
 	}
 	cl := &http.Client{Timeout: 3 * time.Second}
-	req, err := http.NewRequest(http.MethodPost, base+path, bytes.NewReader(encoded))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+path, bytes.NewReader(encoded))
 	if err != nil {
 		return err
 	}

@@ -208,20 +208,30 @@ func readAttentionToken() string {
 // it answered. Parsed defensively (map + UseNumber) so a field OwnTone serializes as a number rather
 // than a string — notably the 64-bit output "id" — can't make a strict decoder drop every device.
 func fetchOutputsFrom(base string) ([]device, bool) {
+	return fetchOutputsContext(context.Background(), base)
+}
+
+func fetchOutputsContext(ctx context.Context, base string) ([]device, bool) {
 	cl := &http.Client{Timeout: 4 * time.Second}
-	resp, err := cl.Get(base + "/api/outputs")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/outputs", nil)
+	if err != nil {
+		return nil, false
+	}
+	resp, err := cl.Do(req)
 	if err != nil {
 		return nil, false
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, false
+	}
 	dec := json.NewDecoder(resp.Body)
 	dec.UseNumber()
 	var raw struct {
 		Outputs []map[string]any `json:"outputs"`
 	}
-	if err := dec.Decode(&raw); err != nil {
-		log.Printf("outputs decode error: %v", err)
-		return nil, true
+	if err := dec.Decode(&raw); err != nil || raw.Outputs == nil || dec.Decode(new(any)) != io.EOF {
+		return nil, false
 	}
 	out := []device{}
 	for _, o := range raw.Outputs {
@@ -377,6 +387,7 @@ func setOwntoneOutputVolume(base, id string, pct int) {
 // glStatus is the slice of go-librespot's /status the bridge needs.
 type glStatus struct {
 	Active       bool // a Spotify session is present (status returned data)
+	volumeSteps  float64
 	HasVol       bool
 	VolPct       int // 0-100
 	Paused       bool
@@ -391,12 +402,26 @@ type glStatus struct {
 // go-librespot reports the volume (0..volume_steps) instead of scaling the PCM. Active=false when
 // there's no session (idle /status is empty).
 func librespotStatus(base string) glStatus {
+	st, _ := librespotStatusContext(context.Background(), base)
+	return st
+}
+func librespotStatusContext(ctx context.Context, base string) (glStatus, bool) {
 	cl := &http.Client{Timeout: 3 * time.Second}
-	resp, err := cl.Get(base + "/status")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/status", nil)
 	if err != nil {
-		return glStatus{}
+		return glStatus{}, false
+	}
+	resp, err := cl.Do(req)
+	if err != nil {
+		return glStatus{}, false
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNoContent {
+		return glStatus{}, true
+	}
+	if resp.StatusCode != http.StatusOK {
+		return glStatus{}, false
+	}
 	dec := json.NewDecoder(resp.Body)
 	dec.UseNumber()
 	var st struct {
@@ -409,8 +434,8 @@ func librespotStatus(base string) glStatus {
 		AliasBinding  *aliasBinding   `json:"alias_binding"`
 		Track         json.RawMessage `json:"track"`
 	}
-	if err := dec.Decode(&st); err != nil {
-		return glStatus{} // empty body / no session
+	if err := dec.Decode(&st); err != nil || dec.Decode(new(any)) != io.EOF {
+		return glStatus{}, false // only an explicit 204 proves no session
 	}
 	out := glStatus{Active: st.Username != "" || st.Volume != nil, Paused: st.Paused, Stopped: st.Stopped, AliasBinding: st.AliasBinding}
 	out.accountSHA = canonicalUsernameDigest(st.Username)
@@ -425,14 +450,17 @@ func librespotStatus(base string) glStatus {
 			out.SelAlias = int(n)
 		}
 	}
+	if st.VolumeSteps != nil {
+		out.volumeSteps, _ = st.VolumeSteps.Float64()
+	}
 	if st.Volume != nil && st.VolumeSteps != nil {
 		v, _ := st.Volume.Float64()
-		m, _ := st.VolumeSteps.Float64()
+		m := out.volumeSteps
 		if m > 0 {
 			out.VolPct, out.HasVol = clampPct(int(math.Round(v/m*100))), true
 		}
 	}
-	return out
+	return out, out.Active || out.Stopped
 }
 
 // setLibrespotVolumePct best-effort sets go-librespot's volume from a percent (it reports
@@ -445,41 +473,23 @@ func setLibrespotVolumePctOwned(base string, pct int) {
 	setLibrespotVolumePctOrigin(base, pct, true)
 }
 func setLibrespotVolumePctOrigin(base string, pct int, owned bool) {
-	cl := &http.Client{Timeout: 3 * time.Second}
-	resp, err := cl.Get(base + "/status")
-	if err != nil {
-		return
-	}
-	dec := json.NewDecoder(resp.Body)
-	dec.UseNumber()
-	var st struct {
-		VolumeSteps json.Number `json:"volume_steps"`
-	}
-	_ = dec.Decode(&st)
-	resp.Body.Close()
-	max, _ := st.VolumeSteps.Float64()
-	if max <= 0 {
-		return
+	_ = postVolume(context.Background(), base, pct, librespotStatus(base).volumeSteps, owned)
+}
+func postVolume(ctx context.Context, base string, pct int, max float64, owned bool) error {
+	if max <= 0 || math.IsInf(max, 0) || math.IsNaN(max) {
+		return errors.New("invalid engine volume steps")
 	}
 	raw := int(math.Round(float64(clampPct(pct)) / 100 * max))
 	body := map[string]any{"volume": raw}
 	if owned {
 		process, id := attentionManagerProcess(), attentionUUID()
 		if process == "" || id == "" {
-			return
+			return errors.New("missing manager volume identity")
 		}
 		body["manager_process"] = process
 		body["request_id"] = id
 	}
-	encoded, err := json.Marshal(body)
-	if err != nil {
-		return
-	}
-	req, _ := http.NewRequest(http.MethodPost, base+"/player/volume", bytes.NewReader(encoded))
-	req.Header.Set("Content-Type", "application/json")
-	if r, e := cl.Do(req); e == nil {
-		r.Body.Close()
-	}
+	return librespotPostJSONContext(ctx, base, "/player/volume", body)
 }
 
 // owntonePlayerState returns OwnTone's player state ("play"/"pause"/"stop"), or "" on error.

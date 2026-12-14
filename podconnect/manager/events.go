@@ -44,6 +44,7 @@ type glLive struct {
 	acceptedRequest      uint64
 	wireRevision         [3]uint64 // transport, volume, selected alias
 	manualOrdinal        uint64
+	remoteVolumeSeq      uint64 // explicit remote changes only, never delayed API echoes
 	manualIncarnation    string
 	manualAction         *nativeManualAction
 	manualObservation    *nativeManualObservation

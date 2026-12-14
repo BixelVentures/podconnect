@@ -81,7 +81,7 @@ type watchdogObservation struct {
 	Playing    bool   // the engine reports playing
 	Excluded   bool   // released, tone, voice duck or radio: the watchdog stands aside
 	OutputID   string // the playing room's saved HomePod output
-	Known      bool   // the outputs could be read
+	Known      bool   // OwnTone reported this exact OutputID
 	Selected   bool   // OutputID is selected on Spotify's OwnTone
 	State      string // OwnTone player state ("play", "pause", "stop", "" unknown)
 	ProgressMS int64  // OwnTone item progress
@@ -115,6 +115,7 @@ type roomWatchdog struct {
 	roomID string
 	act    watchdogActions
 
+	outputID     string    // the output whose progress and violations we are tracking
 	since        time.Time // start of the current violation (zero = invariant holds)
 	selected     bool      // this violation already ran the selection tick
 	unselectable bool      // the selection tick failed: OwnTone refuses the room's output
@@ -149,11 +150,12 @@ func (w *roomWatchdog) violation(obs watchdogObservation, now time.Time) string 
 	if obs.Excluded || !obs.Active || !obs.Playing {
 		return ""
 	}
-	if obs.Busy {
-		return "transport_busy"
-	}
+	// A process-wide 409 cannot identify an undiscovered output.
 	if obs.OutputID == "" || !obs.Known {
 		return ""
+	}
+	if obs.Busy {
+		return "transport_busy"
 	}
 	if !obs.Selected {
 		return "output_not_selected"
@@ -216,10 +218,22 @@ func (w *roomWatchdog) lostRoute(obs watchdogObservation, now time.Time) {
 	reconcileDid(watchdogRoom(w.roomID, obs), "engine_native", "", "", "watchdog", ok)
 }
 
+func (w *roomWatchdog) clearIncident() {
+	w.since, w.reason = time.Time{}, ""
+	w.selected, w.unselectable, w.reloaded, w.rebound, w.nativeDone, w.resetDone = false, false, false, false, false, false
+}
+
 // tick runs one observation and at most one action.
 func (w *roomWatchdog) tick() {
 	now := w.act.now()
 	obs := w.act.observe()
+	if w.outputID != obs.OutputID {
+		// A move starts a new observation window, but engine cooldowns
+		// still apply to the shared player across all its outputs.
+		w.outputID = obs.OutputID
+		w.clearIncident()
+		w.progressAt, w.emittedAt = time.Time{}, time.Time{}
+	}
 	w.trackProgress(obs, now)
 	w.lostRoute(obs, now)
 	reason := w.violation(obs, now)
@@ -228,7 +242,7 @@ func (w *roomWatchdog) tick() {
 			w.act.logf("watchdog[%s]: %s cleared after %ds", w.roomID, w.reason, int(now.Sub(w.since).Seconds()))
 			healCount(w.roomID, func(s *healStats) { s.Cleared++; s.LastResult = "cleared" })
 		}
-		w.since, w.selected, w.unselectable, w.reloaded, w.rebound, w.nativeDone, w.resetDone = time.Time{}, false, false, false, false, false, false
+		w.clearIncident()
 		setRoomSoundFault(w.roomID, "")
 		return
 	}
@@ -529,6 +543,7 @@ func watchdogReselect(base, outputID string) bool {
 	if outputID == "" {
 		return false
 	}
+	defer beginLevelHold()()
 	level := startLevelForOutput(outputID)
 	if !primeConfiguredStartVolume(base, outputID, false) || !selectOnOwntoneAt(base, outputID) {
 		return false
@@ -548,7 +563,7 @@ var reselectSettle = 2 * time.Second
 func holdLevelAfterSelect(base, outputID string, level int) {
 	deadline := time.Now().Add(reselectSettle)
 	for {
-		if volume, _, ok := knownStartOutput(base, outputID); ok && volume > level+volTol {
+		if volume, selected, ok := knownStartOutput(base, outputID); ok && selected && volume > level+volTol {
 			setOwntoneOutputVolume(base, outputID, level)
 			log.Printf("watchdog: re-selected HomePod came back at %d%%; set back to the room's %d%%", volume, level)
 			return
@@ -586,13 +601,14 @@ func observeRoomWatchdog(rt *roomRuntime) watchdogObservation {
 		return obs
 	}
 	obs.OutputID = room.HomepodID
-	if devs, ok := fetchOutputsFrom(primary.OwnTone); ok && len(devs) > 0 {
-		obs.Known = true
+	if devs, ok := fetchOutputsFrom(primary.OwnTone); ok {
 		for _, d := range devs {
 			if d.ID == obs.OutputID {
+				obs.Known = true
 				obs.Selected = d.Selected
 				obs.Emission = d.emission
 				obs.Emitted, obs.EmitKnown = d.emitted, d.emitted >= 0
+				break
 			}
 		}
 	}
@@ -613,8 +629,8 @@ func idleRouteLost(rt *roomRuntime, obs watchdogObservation) watchdogObservation
 		return obs
 	}
 	if devs, ok := fetchOutputsFrom(primary.OwnTone); ok {
-		obs.Known = true
 		if id, lost := routeLostOutput(devs); lost {
+			obs.Known = true
 			obs.OutputID, obs.Emission = id, routeLost
 		}
 	}

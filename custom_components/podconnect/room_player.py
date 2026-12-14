@@ -136,6 +136,7 @@ class RoomStatus(DataUpdateCoordinator[dict[str, dict]]):
         """One waiting read at a time. A change answers it at once; a quiet one ends empty and waits again."""
         while self._rooms_revision is not None and not self.hass.is_stopping:
             issued = dict(self._commands)
+            published = self.revisions
             started = self.hass.loop.time()
             try:
                 reply = await self.speakers.rooms_read(self._rooms_revision, budget=ROOM_WAIT_BUDGET_S)
@@ -146,6 +147,11 @@ class RoomStatus(DataUpdateCoordinator[dict[str, dict]]):
             if reply is None:
                 if self.hass.loop.time() - started < 1:
                     await asyncio.sleep(1)  # A quiet wait lasts ~20 s; never a hot loop on a broken server.
+                continue
+            if self.revisions is not published:
+                # A direct read published a full snapshot during this wait. Its revision is a hash,
+                # not an ordered counter. Wait from it again so a delayed reply cannot undo a move
+                # or a volume change; Speakers returns any still-new change on that next read.
                 continue
             rows, revision = reply
             self.async_set_updated_data(self._publish(issued, rows, revision))
