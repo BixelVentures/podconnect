@@ -178,6 +178,9 @@ func (l *glLive) admitManualEventLocked(data map[string]any) {
 	}
 	l.manualIncarnation = binding.Incarnation
 	l.manualOrdinal = sequence
+	if origin == "spotify_connect" {
+		l.remoteVolumeSeq++
+	}
 	action := &nativeManualAction{ID: id, Origin: origin, Ordinal: ordinal, Binding: *binding, Alias: int(alias), Value: int(value), AliasRevision: l.aliasRevision, Run: l.runEpoch, Phase: l.phaseEpoch}
 	observed := l.manualObservation
 	if observed != nil && observed.AliasRevision == action.AliasRevision && observed.Run == action.Run && observed.Phase == action.Phase && observed.Binding == action.Binding && observed.Alias == action.Alias {

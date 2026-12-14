@@ -334,10 +334,9 @@ func roomRows(r *http.Request, includeRelease bool) []roomInfo {
 	}
 	route := activeRouteRoomID(rooms, devs, gl)
 	spotifyPlaying := gl.Active && !gl.Paused && !gl.Stopped
-	// "Playing" is what the speaker outputs: the engine plays, OwnTone plays and
-	// the room's HomePod is the selected output. The engine alone is not proof.
+	// OwnTone can play and advance even while the selected output drops every packet.
 	outputPlaying := false
-	if primary != nil && spotifyPlaying && outputSelected(devs, roomByIDIn(rooms, route)) {
+	if primary != nil && spotifyPlaying && outputCanEmit(devs, roomByIDIn(rooms, route)) {
 		outputPlaying = owntonePlayerState(primary.OwnTone) == "play"
 	}
 	nowPlayingText := ""
@@ -413,13 +412,18 @@ func roomSource(roomID, route string, gl glStatus, outputPlaying bool) (string, 
 	return "spotify", "connecting"
 }
 
-// outputSelected reports whether the room's HomePod is a selected OwnTone output.
-func outputSelected(devs []device, rm *Room) bool {
-	if rm == nil {
+// A name fallback can locate a route, but cannot prove playback on the bound
+// HomePod. As in the watchdog, older OwnTone builds may omit emission.
+func outputCanEmit(devs []device, rm *Room) bool {
+	if rm == nil || rm.HomepodID == "" {
 		return false
 	}
-	idx, _ := matchOutput(devs, rm.HomepodID, rm.HomepodName)
-	return idx >= 0 && devs[idx].Selected
+	for _, d := range devs {
+		if d.ID == rm.HomepodID {
+			return d.Selected && (d.emission == "" || d.emission == "open")
+		}
+	}
+	return false
 }
 
 func roomByIDIn(rooms []*Room, id string) *Room {

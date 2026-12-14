@@ -1,3 +1,9 @@
+## Speakers 0.26.131 / Control 0.10.61 — lydstyrke under opkobling og status efter rumskift
+
+- Speakers venter op til otte sekunder på den valgte HomePod og den sikre startlydstyrke, når du justerer lyden i PodView under en Spotify-opkobling. Kun det seneste valg i rummet sendes videre. En pause, et rumskift eller en nyere justering i Spotify kan afbryde ventetiden. En afvist kommando meldes som en fejl.
+- Speakers viser, at forbindelsen er på vej, når OwnTone melder, at lyden endnu ikke sendes til rummets HomePod. Ved rumskift starter overvågningen forfra på den nye højttaler.
+- Control ignorerer forsinkede rumopdateringer, der ellers kunne gendanne den gamle afspilningsstatus og lydstyrke efter et rumskift.
+
 ## Speakers 0.26.130 — oprydningen efter en død HomePod-forbindelse kører nu faktisk
 
 - Rettet: 0.26.128 skulle rydde op, når HomePod'en lukker forbindelsen under en lang pause, men det skete aldrig på Green (10. december 16:56). OwnTone meldte korrekt `emission=route_lost`, men managerens liste over kendte ord manglede `route_lost`, så ordet blev smidt væk, og vagthunden så aldrig den døde rute. Den næste start kl. 17:39 spillede derfor »på papiret« uden lyd i HomePod'en (`output_silent`). Det var samme fejl som kl. 14:57, hvor afspil efter en lang pause gav stilhed. Testene fra 0.26.128 gav ordet direkte til vagthunden og sprang selve læsningen over; nu læses det gennem den rigtige `/api/outputs`-parser i testen.

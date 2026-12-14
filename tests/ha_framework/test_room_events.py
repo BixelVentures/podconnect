@@ -2,6 +2,7 @@
 
 import asyncio
 import unittest
+from unittest.mock import patch
 
 import test_room_player as rooms_fixture
 from aiohttp import web
@@ -82,6 +83,53 @@ class RoomEventsFrameworkTests(unittest.IsolatedAsyncioTestCase):
             "media_player", "media_pause", {"entity_id": self.entity_id("room-alpha")}, blocking=True
         )
         self.assertEqual(self.hass.states.get(self.entity_id("room-alpha")).state, "paused")
+
+    async def test_late_event_cannot_restore_previous_room_or_volume_after_command(self):
+        status = self.hass.config_entries.async_get_entry("account-alpha").runtime_data.rooms
+        started, held, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        read = status.speakers.rooms_read
+
+        async def delay_one_event(since=None, **kwargs):
+            if since is None or held.is_set():
+                return await read(since, **kwargs)
+            started.set()
+            response = await read(since, **kwargs)
+            if response is not None:
+                held.set()
+                await release.wait()
+            return response
+
+        self.enterContext(patch.object(status.speakers, "rooms_read", delay_one_event))
+        await asyncio.wait_for(started.wait(), 3)
+        self.event("room-alpha", volume=47)
+        await asyncio.wait_for(held.wait(), 2)
+        try:
+            self.event("room-alpha", state="idle", playing=False, source="")
+            self.event("room-beta", state="playing", playing=True, source="spotify", volume=31)
+            await self.hass.services.async_call(
+                "media_player",
+                "volume_set",
+                {"entity_id": self.entity_id("room-beta"), "volume_level": 0.31},
+                blocking=True,
+            )
+            revision = status.revision_of("room-beta")
+            observed = []
+
+            def observe():
+                observed.append((
+                    status.data["room-alpha"]["state"],
+                    status.data["room-beta"]["volume"],
+                    status.revision_of("room-beta"),
+                ))
+
+            self.addCleanup(status.async_add_listener(observe))
+            observe()
+        finally:
+            release.set()
+        # A later real event must still reach the player, with no transient rollback.
+        self.event("room-beta", state="paused", playing=False)
+        await self._state_becomes("room-beta", "paused")
+        self.assertEqual(set(observed), {("idle", 31, revision)})
 
     async def test_speakers_not_answering_falls_back_to_the_timer_until_it_sends_events_again(self):
         status = self.hass.config_entries.async_get_entry("account-alpha").runtime_data.rooms

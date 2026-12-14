@@ -176,6 +176,9 @@ func selectRoomOutputAloneHold(base, outputID string, released, holdLevel bool) 
 	if !fresh && alone {
 		return nil
 	}
+	if fresh && holdLevel {
+		defer beginLevelHold()()
+	}
 	level := startLevelForOutput(outputID)
 	if fresh && !primeConfiguredStartVolume(base, outputID, false) {
 		return roomOutputRefused("start_level_prime")
@@ -201,7 +204,8 @@ func selectRoomOutputAloneHold(base, outputID string, released, holdLevel bool) 
 		// A HomePod can come back at its own earlier level a moment after its
 		// selection (Green check 29 Nov): hold it at the room's level meanwhile.
 		hold := roomSelectHold
-		go hold(base, outputID, level)
+		finish := beginLevelHold()
+		go func() { defer finish(); hold(base, outputID, level) }()
 	}
 	return nil
 }

@@ -52,6 +52,71 @@ func playingObs() watchdogObservation {
 	return watchdogObservation{Active: true, Playing: true, OutputID: "47226606268305", Known: true, Selected: true, State: "play"}
 }
 
+func TestWatchdogRequiresExactOutputBeforeRecovery(t *testing.T) {
+	primary, _ := resetRooms(t, "")
+	// Discovery sees 101, while Spotify is routed to room r6 (106).
+	server := httptest.NewServer((&fakeSpotifyOwnTone{selected: true}).handler())
+	t.Cleanup(server.Close)
+	primary.OwnTone = server.URL
+	rt := &roomRuntime{room: primary}
+	rt.live.set(glStatus{Active: true, SelAlias: 2})
+	h, w := newWatchdogHarness(t)
+	h.obs = observeRoomWatchdog(rt)
+	if h.obs.OutputID != "106" || !h.obs.Playing || h.obs.Excluded {
+		t.Fatalf("wrong route in fixture: %+v", h.obs)
+	}
+	h.run(w, 32*time.Second)
+	if h.obs.Known || h.reselects+h.rebinds+h.resets != 0 {
+		t.Fatalf("treated another HomePod as the target: %+v %v", h.obs, h.lines)
+	}
+	// A recent process-wide 409 cannot identify this missing HomePod.
+	h.obs.Busy = true
+	h.run(w, 32*time.Second)
+	if h.reselects+h.rebinds+h.resets != 0 {
+		t.Fatalf("acted on a 409 without a known output: %v", h.lines)
+	}
+	rt.live.set(glStatus{Active: true, SelAlias: 1})
+	if obs := observeRoomWatchdog(rt); obs.OutputID != "101" || !obs.Known || !obs.Selected {
+		t.Fatalf("missed the discovered output: %+v", obs)
+	}
+}
+
+func TestWatchdogOutputChangeStartsFreshIncident(t *testing.T) {
+	h, w := newWatchdogHarness(t)
+	h.obs = playingObs()
+	h.obs.Selected = false
+	h.run(w, 28*time.Second)
+	if h.reselects != 2 || h.rebinds != 1 || h.resets != 0 {
+		t.Fatalf("first output did not reach rebind: %v", h.lines)
+	}
+	h.obs.OutputID = "106"
+	h.run(w, 0)
+	if h.resets != 0 || h.reselects != 2 {
+		t.Fatalf("second output inherited the first output's escalation: %v", h.lines)
+	}
+	h.run(w, 0)
+	if h.reselects != 3 || h.rebinds != 1 || h.resets != 0 {
+		t.Fatalf("new output did not get its own selection tick: %v", h.lines)
+	}
+}
+
+func TestWatchdogOutputChangeRestartsProgressClocks(t *testing.T) {
+	h, w := newWatchdogHarness(t)
+	h.obs = playingObs()
+	h.obs.EmitKnown = true
+	h.run(w, 6*time.Second)
+	h.obs.OutputID = "106"
+	h.run(w, 0)
+	if !w.since.IsZero() {
+		t.Fatalf("same initial counters on a different speaker looked stalled: %v", h.lines)
+	}
+	h.advance = true
+	h.run(w, 0)
+	if !w.since.IsZero() {
+		t.Fatalf("new output inherited old RTP stall: %v", h.lines)
+	}
+}
+
 // Green 2026-11-27: after a source starve the output stayed owned
 // (start_gate_or_writer); OwnTone's bound-state answered 409 every 2 s and
 // every start, pause and phone transfer failed until the add-on restarted.
