@@ -1,3 +1,7 @@
+## Speakers 0.26.132 — hurtigere bekræftelse af opkobling
+
+- Hvis OwnTone kortvarigt melder pause under opkoblingen, tjekker Speakers igen efter 250 ms. Fejlen forsvinder først, når forbindelsen er bekræftet.
+
 ## Speakers 0.26.131 / Control 0.10.61 — lydstyrke under opkobling og status efter rumskift
 
 - Speakers venter op til otte sekunder på den valgte HomePod og den sikre startlydstyrke, når du justerer lyden i PodView under en Spotify-opkobling. Kun det seneste valg i rummet sendes videre. En pause, et rumskift eller en nyere justering i Spotify kan afbryde ventetiden. En afvist kommando meldes som en fejl.

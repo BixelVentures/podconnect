@@ -324,3 +324,35 @@ func TestRadioToSpotifyHandoverKeepsSpotifyOutputSelected(t *testing.T) {
 		t.Fatalf("re-selected loud: %d%%", spotifyOwnTone.volume)
 	}
 }
+
+func TestWatchdogRechecksPausedOutputDuringStart(t *testing.T) {
+	h, w := newWatchdogHarness(t)
+	defer setRoomSoundFault("r0", "")
+	h.obs = playingObs()
+	h.obs.State = "pause"
+	h.obs.Emission = "open"
+	h.obs.EmitKnown = true
+	h.obs.Emitted = 30
+	w.tick()
+	if roomSoundFault("r0") != "output_not_streaming" {
+		t.Fatal("engine alone must not confirm sound")
+	}
+	if w.nextTick() > 250*time.Millisecond || w.nextTick() <= 0 {
+		t.Fatalf("stale startup fault held for %v", w.nextTick())
+	}
+	h.now = h.now.Add(w.nextTick())
+	h.obs.State = "play"
+	h.obs.ProgressMS = 212
+	h.obs.Emitted += 10
+	w.tick()
+	if roomSoundFault("r0") != "" || w.nextTick() != watchdogTick {
+		t.Fatal("verified output must clear the fault and return to normal cadence")
+	}
+	h.obs.State = "pause"
+	w.tick()
+	h.now = h.now.Add(watchdogTick)
+	w.tick()
+	if roomSoundFault("r0") != "output_not_streaming" || w.nextTick() != watchdogTick || h.reselects+h.rebinds+h.resets != 0 {
+		t.Fatal("a persistent stall must remain visible without an early recovery action")
+	}
+}

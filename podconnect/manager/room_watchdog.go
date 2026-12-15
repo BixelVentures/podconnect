@@ -339,8 +339,20 @@ func (w *roomWatchdog) tick() {
 	}
 }
 
+// OwnTone can still report pause while the selected speaker opens. Recheck
+// that transient state promptly, without clearing the fault on elapsed time
+// or changing the deadlines for recovery. A stalled route backs off again.
+func (w *roomWatchdog) nextTick() time.Duration {
+	if w.reason == "output_not_streaming" && w.lastState == "pause" &&
+		!w.since.IsZero() && w.act.now().Sub(w.since) < watchdogTick {
+		return 250 * time.Millisecond
+	}
+	return watchdogTick
+}
+
 func (w *roomWatchdog) run(stop <-chan struct{}) {
-	t := time.NewTicker(watchdogTick)
+	cadence := watchdogTick
+	t := time.NewTicker(cadence)
 	defer t.Stop()
 	for {
 		select {
@@ -348,6 +360,10 @@ func (w *roomWatchdog) run(stop <-chan struct{}) {
 			return
 		case <-t.C:
 			w.tick()
+			if interval := w.nextTick(); interval != cadence {
+				t.Reset(interval)
+				cadence = interval
+			}
 		}
 	}
 }
