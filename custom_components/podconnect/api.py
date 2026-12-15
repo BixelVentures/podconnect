@@ -422,6 +422,23 @@ class SpotifyApi:
         """Bounded GET /me through this entry's existing OAuth session."""
         return await self._request("GET", "/me", max_bytes=16384, priority=USER)
 
+    async def ensure_idle_account(self, expected: str) -> None:
+        """Read through this OAuth owner after the tap, never join an older in-flight poll."""
+        async def fresh_read() -> None:
+            if self.rate_limit_remaining() > 0:
+                raise SpotifyApiError("Account read unavailable")
+
+        user = await self._request(
+            "GET", "/me", max_bytes=16384, priority=USER, async_execution_guard=fresh_read
+        )
+        if not expected or not isinstance(user, dict) or user.get("id") != expected:
+            raise SpotifyApiError("Account changed")
+        state = await self._request(
+            "GET", "/me/player", playback_response=True, priority=USER, async_execution_guard=fresh_read
+        )
+        if state is not None:
+            raise SpotifyApiError("Spotify is in use")
+
     async def playback_state(self) -> dict[str, Any] | None:
         """GET /me/player (None when nothing is playing)."""
         return await self._request("GET", "/me/player", playback_response=True)

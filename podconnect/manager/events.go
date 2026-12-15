@@ -349,6 +349,10 @@ func (l *glLive) applySourceEvent(source glSource, typ string, data map[string]a
 }
 
 func (l *glLive) applyEventLocked(typ string, data map[string]any) {
+	switch typ {
+	case "playing", "will_play", "paused", "seek", "metadata", "selected_alias":
+		cancelInterruption()
+	}
 	initialObservation := false
 	if c := l.connectRecovery; c != nil && c.resumeOrdinal != 0 && (typ == "playing" || typ == "paused") {
 		load, validLoad := numField(data, "initial_load_ordinal")

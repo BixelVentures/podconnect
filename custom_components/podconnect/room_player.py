@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from datetime import datetime, timedelta
 
@@ -57,6 +58,30 @@ _SEARCH_TYPES = {
     "podcast": "show",
     "episode": "episode",
 }
+
+
+RESUME_PREFIX = "podconnect:resume:"
+
+
+def _interruption(row: dict, account: str | None) -> dict | None:
+    """Only the owning account may see a continuation. The speaker itself is still idle."""
+    hint = row.get("interrupted")
+    if (row.get("state") != "idle" or row.get("playing") is not False or row.get("source")
+            or row.get("released") or row.get("owntone_up") is not True or row.get("output_missing")
+            or not row.get("homepod_id") or not isinstance(hint, dict)
+            or room_account(hint, account) != "own"):
+        return None
+    track = hint.get("track")
+    if not isinstance(track, dict) or not all(
+        isinstance(hint.get(k), str) and hint[k] for k in ("id", "registry", "incarnation")
+    ):
+        return None
+    if (not re.fullmatch("[0-9a-f]{32}", hint["id"]) or not isinstance(track.get("uri"), str)
+            or not re.fullmatch("spotify:track:[a-zA-Z0-9]{22}", track["uri"])
+            or type(track.get("position_ms")) is not int or type(track.get("duration_ms")) is not int
+            or not 0 <= track["position_ms"] < track["duration_ms"]):
+        return None
+    return hint
 
 
 def room_unique_id(entry_id: str, room_id: str) -> str:
@@ -225,6 +250,8 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
         self.room_id = room_id
         # Where the room's clock counts from: (track and state, position in s, when it was read).
         self._anchor: tuple[tuple, float, datetime] | None = None
+        self._intent = 0
+        self._claimed: str | None = None
         self._attr_unique_id = room_unique_id(entry.entry_id, room_id)
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, room_device_key(room_id))},
@@ -239,7 +266,10 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
 
     @property
     def available(self) -> bool:
-        return super().available and self._row is not None
+        row = self._row
+        return super().available and row is not None and not (
+            row.get("state") == "idle" and row.get("output_missing") is True
+        )
 
     @property
     def state(self) -> MediaPlayerState | None:
@@ -340,7 +370,14 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
     @property
     def extra_state_attributes(self) -> dict:
         row = self._row or {}
+        attributes = {}
+        hint = _interruption(row, self._entry.unique_id)
+        if hint and hint["id"] != self._claimed:
+            keys = ("uri", "title", "artists", "position_ms", "duration_ms", "artwork_url")
+            track = hint["track"]
+            attributes["podconnect_interrupted"] = {"id": hint["id"], **{k: track[k] for k in keys if k in track}}
         return {
+            **attributes,
             "podconnect_source": row.get("source") or None,
             "podconnect_account": room_account(row, self._entry.unique_id),
             # Grows when a read began after a command Speakers answered for this room (RoomStatus.acknowledge).
@@ -348,6 +385,7 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
         }
 
     async def _control(self, action: str, **arguments) -> None:
+        self._intent += 1
         try:
             await self.coordinator.speakers.room_control(self.room_id, action, **arguments)
             self.coordinator.acknowledge(self.room_id)
@@ -385,11 +423,64 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
         percent = self._allowed("volume", round(volume * 100))
         await self._control("volume", volume=percent)
 
+    async def _continue_interrupted(self, key: str) -> None:
+        """A new, explicit start. Never fall back to a generic play or search."""
+        self._allowed("resume")
+        self._allowed("play_track")
+        entry, row, intent = self._entry, self._row or {}, self._intent
+        hint = _interruption(row, entry.unique_id)
+        if not hint or key != hint["id"] or key == self._claimed or not self.available:
+            raise HomeAssistantError("The interrupted track is no longer available")
+        data = entry.runtime_data
+        speakers, api = data.speakers, data.api
+        engine = await speakers.start_identity()
+        track = hint["track"]
+        claimed = False
+
+        def current() -> bool:
+            live = self._row or {}
+            return (
+                self._intent == intent and entry.runtime_data is data and self.available
+                and live.get("homepod_id") == row["homepod_id"] and live.get("state") == "idle"
+                and not live.get("source") and not live.get("released")
+                and (live.get("interrupted") == hint or (claimed and not live.get("interrupted")))
+            )
+
+        async def claim() -> None:
+            nonlocal claimed
+            # A genuinely fresh /me/player 204 is needed. A paused phone is also someone else's session.
+            await api.ensure_idle_account(entry.unique_id)
+            catalog = await speakers.aliases()
+            if (catalog["binding"] != {"room_id": self.room_id, "ready": True,
+                                       "incarnation": hint["incarnation"], "registry": hint["registry"]}
+                    or await speakers.start_identity() != engine):
+                raise SpeakersError("Speaker changed")
+            rooms = await speakers.rooms()
+            fresh = next((r for r in rooms if r["id"] == self.room_id), {})
+            if (not current() or _interruption(fresh, entry.unique_id) != hint
+                    or fresh.get("homepod_id") != row["homepod_id"] or self._claimed == key):
+                raise SpeakersError("Interrupted route changed")
+            self._allowed("resume")
+            self._allowed("play_track")
+            self._claimed = key
+            await speakers.claim_interruption(self.room_id, key)
+            claimed = True
+            self._allowed("resume")
+            self._allowed("play_track")
+
+        await api.play(engine, uris=[track["uri"]], position_ms=track["position_ms"],
+                       execution_guard=current, async_execution_guard=claim)
+        self.coordinator.acknowledge(self.room_id)
+
     async def async_play_media(self, media_type: str, media_id: str, **kwargs) -> None:
         """Start Spotify content in this room: select the room, then play on the speaker."""
         data = self._entry.runtime_data
         speakers, api = data.speakers, data.api
+        self._intent += 1
         try:
+            if media_id.startswith(RESUME_PREFIX):
+                await self._continue_interrupted(media_id.removeprefix(RESUME_PREFIX))
+                return
             uri = media_id if media_id.startswith("spotify:") else None
             if uri is None:
                 uri = await _search_top_uri(api, media_id, media_type)
@@ -411,10 +502,10 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
         except (SpeakersError, SpotifyApiError) as err:
             # Green 10 Dec 11:38: refused starts left no line in HA's log either.
             _LOGGER.warning(
-                "room_start event=failed room=%s kind=%s error=%s",
+                "room_start event=failed room=%s kind=%s status=%s",
                 self.room_id,
                 type(err).__name__,
-                str(err)[:120],
+                getattr(err, "status", None),
             )
             raise HomeAssistantError(f"{self.name or self.room_id}: start failed") from err
         finally:

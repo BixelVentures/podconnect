@@ -371,6 +371,25 @@ class RoomPlayerFrameworkTests(unittest.IsolatedAsyncioTestCase):
         writes = [(method, path) for method, path, _, _ in self._writes()]
         self.assertEqual(writes, [("POST", "/api/room-switch")])
 
+    async def test_missing_idle_output_unavailable_until_it_returns(self):
+        rooms = self.hass.config_entries.async_get_entry("account-alpha").runtime_data.rooms
+        entity = self.entity_id("room-beta")
+        beta = self.room_rows["room-beta"]
+        beta.update(owntone_up=True, output_missing=True, volume=-1)
+        await rooms.async_refresh()
+        self.assertEqual(self.hass.states.get(entity).state, "unavailable")
+        self.assertEqual(self.hass.states.get(self.entity_id("room-alpha")).state, "playing")
+        # Radio owns a separate engine. Never hide its stop control.
+        beta.update(source="radio", state="playing", playing=True)
+        await rooms.async_refresh()
+        self.assertEqual(self.hass.states.get(entity).state, "playing")
+        beta.pop("output_missing")
+        beta.update(source="", state="idle", playing=False)
+        await rooms.async_refresh()
+        self.assertEqual(self.entity_id("room-beta"), entity)
+        self.assertEqual(self.hass.states.get(entity).state, "idle")
+        self.assertFalse(self.controls())
+
 
 if __name__ == "__main__":
     unittest.main()

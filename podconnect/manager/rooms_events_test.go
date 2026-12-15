@@ -240,3 +240,40 @@ func TestOwnToneNotificationWakesRooms(t *testing.T) {
 		t.Fatal("an OwnTone notification did not wake the rooms")
 	}
 }
+
+// Capture the emission-change signal while the previous snapshot still says
+// connecting. The first opportunity to confirm sound must not sit in the
+// normal burst window, and the new row still needs proof on the bound output.
+func TestRoomsWaitConfirmsOpeningOnFirstEvent(t *testing.T) {
+	f := newRoomsEventFixture(t)
+	outputs := func(state string) string {
+		return strings.Replace(fridaSelected, `"selected":true`, `"selected":true,"emission":"`+state+`"`, 1)
+	}
+	f.set("", outputs("starting"))
+	first := httptest.NewRecorder()
+	roomsStateHandler(first, roomsGet(""))
+	revision := first.Header().Get(roomsRevisionHeader)
+	if revision == "" || !strings.Contains(first.Body.String(), `"state":"connecting"`) {
+		t.Fatal("expected connecting")
+	}
+
+	// The event lands during the last read of the connecting row.
+	next := http.DefaultTransport
+	var sent time.Time
+	http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		resp, err := next.RoundTrip(r)
+		if r.URL.Path == "/api/outputs" && sent.IsZero() {
+			f.set("", outputs("open"))
+			sent = time.Now()
+			roomsChanged.signal()
+		}
+		return resp, err
+	})
+	rec := httptest.NewRecorder()
+	serveRoomsWait(rec, roomsGet(revision), revision, time.Second)
+	elapsed := time.Since(sent)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"state":"playing"`) || elapsed >= roomsSettle {
+		t.Fatalf("opening event returned %d after %s", rec.Code, elapsed)
+	}
+	t.Logf("opening confirmed after %s", elapsed)
+}
