@@ -18,10 +18,11 @@ import (
 // Last command wins: there is no prepare step, lease or token. Whatever source
 // owns the room (Spotify or radio) gets the command.
 type roomControlRequest struct {
-	RoomID     string `json:"room_id"`
-	Action     string `json:"action"` // pause, resume, next, previous, seek, volume
-	PositionMS *int   `json:"position_ms,omitempty"`
-	Volume     *int   `json:"volume,omitempty"`
+	InterruptionID string `json:"interruption_id,omitempty"`
+	RoomID         string `json:"room_id"`
+	Action         string `json:"action"` // pause, resume, next, previous, seek, volume
+	PositionMS     *int   `json:"position_ms,omitempty"`
+	Volume         *int   `json:"volume,omitempty"`
 }
 
 type roomControlReply struct {
@@ -51,6 +52,15 @@ func roomControlHandler(w http.ResponseWriter, r *http.Request) {
 		roomControlFail(w, http.StatusNotFound, "", "unknown_room")
 		return
 	}
+	if q.Action == "claim_interruption" {
+		if !claimInterruption(r, q) {
+			roomControlFail(w, http.StatusConflict, "", "interruption_unavailable")
+			return
+		}
+		writeJSON(w, roomControlReply{OK: true})
+		return
+	}
+	cancelInterruption()
 	desiredFromRoomControl(room.ID, q.Action, q.Volume, radioOwner.playingOn(room.ID))
 	if radioOwner.playingOn(room.ID) {
 		roomControlRadio(w, r, q)
@@ -121,7 +131,14 @@ func roomControlHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func (q roomControlRequest) invalid() string {
+	if q.Action != "claim_interruption" && q.InterruptionID != "" {
+		return "invalid_arguments"
+	}
 	switch q.Action {
+	case "claim_interruption":
+		if len(q.InterruptionID) != 32 || q.Volume != nil || q.PositionMS != nil {
+			return "invalid_arguments"
+		}
 	case "pause", "resume", "next", "previous":
 		if q.PositionMS != nil || q.Volume != nil {
 			return "invalid_arguments"

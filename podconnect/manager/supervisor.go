@@ -43,8 +43,9 @@ type roomRuntime struct {
 	glCmd *exec.Cmd
 	otCmd *exec.Cmd
 
-	freshNativePending bool // a fresh Native process was requested; respawn without the 2 s backoff
-	nativeHealing      bool // one fresh-Native replacement at a time
+	interrupted        *interruptedPause // read-only metadata across one paused route loss; guarded by mu
+	freshNativePending bool              // a fresh Native process was requested; respawn without the 2 s backoff
+	nativeHealing      bool              // one fresh-Native replacement at a time
 
 	tonePlaying boolFlag  // per-room test-tone gate (pauses that room's bridge)
 	live        glLive    // Wave 3: latest go-librespot state, pushed by runGLEvents (poll fallback)
@@ -230,6 +231,7 @@ func (rt *roomRuntime) keepAlive(label string, slot **exec.Cmd, build func() *ex
 		err := cmd.Wait()
 		rt.mu.Lock()
 		*slot = nil
+		rt.interrupted = nil
 		close(joined)
 		rt.mu.Unlock()
 		select {
@@ -374,11 +376,19 @@ func (rt *roomRuntime) restartGL() {
 // restart: the radio hand-over stops Spotify's OwnTone player (after), and a
 // Spotify start resumes a player still suspended on the pipe.
 func (rt *roomRuntime) freshNative(reason string, after func()) {
+	rt.replaceNative(reason, func(bool) {
+		if after != nil {
+			after()
+		}
+	})
+}
+
+func (rt *roomRuntime) replaceNative(reason string, after func(bool)) {
 	rt.mu.Lock()
 	if rt.nativeHealing {
 		rt.mu.Unlock()
 		if after != nil {
-			go after()
+			go after(false)
 		}
 		return
 	}
@@ -388,11 +398,12 @@ func (rt *roomRuntime) freshNative(reason string, after func()) {
 	log.Printf("rooms[%s]: fresh Spotify engine (%s)", rt.room.ID, reason)
 	go func() {
 		defer func() { rt.mu.Lock(); rt.nativeHealing = false; rt.mu.Unlock() }()
-		if !rt.replaceEngines(false) {
+		ok := rt.replaceEngines(false)
+		if !ok {
 			log.Printf("rooms[%s]: Native replacement incomplete or superseded; retirement UNKNOWN", rt.room.ID)
 		}
 		if after != nil {
-			after()
+			after(ok)
 		}
 	}()
 }

@@ -21,6 +21,11 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { retu
 // player state, and returns the rows by room id.
 func roomsRead(t *testing.T, glStatusBody, outputs, playerState string) map[string]roomInfo {
 	t.Helper()
+	return roomsReadFrom(t, func() string { return glStatusBody }, outputs, playerState)
+}
+
+func roomsReadFrom(t *testing.T, status func() string, outputs, playerState string) map[string]roomInfo {
+	t.Helper()
 	oldDir, oldStore, oldTransport := dataDir, store, http.DefaultTransport
 	dataDir = t.TempDir()
 	store = newRoomStore()
@@ -36,7 +41,7 @@ func roomsRead(t *testing.T, glStatusBody, outputs, playerState string) map[stri
 		body := `{}`
 		switch {
 		case r.URL.Host == "localhost:3678" && r.URL.Path == "/status":
-			body = glStatusBody
+			body = status()
 		case r.URL.Host == "localhost:3689" && r.URL.Path == "/api/outputs":
 			body = outputs
 		case r.URL.Host == "localhost:3689" && r.URL.Path == "/api/player":
@@ -260,5 +265,50 @@ func TestRoomsPlayingRejectsSameNameWithDifferentOutputID(t *testing.T) {
 		if got.Playing || got.State == "playing" {
 			t.Fatalf("different HomePod with the same name reported playing in %s", id)
 		}
+	}
+}
+
+// A Spotify alias outlives the HomePod's _airplay advertisement. A stale
+// same-name output or the same id on _raop cannot replace that HomePod.
+func TestRoomAvailabilityFollowsOnlyBoundAirPlayOutput(t *testing.T) {
+	for name, outputs := range map[string]string{
+		"ambiguous": strings.Replace(noneSelected, `{"outputs":[`, `{"outputs":[{"id":"226915153478190","type":"AirPlay 2"},`, 1),
+		"missing":   strings.Replace(noneSelected, `,{"id":"226915153478190","name":"Fridas HomePod","type":"AirPlay 2","selected":false,"volume":8}`, "", 1),
+		"same name": strings.Replace(noneSelected, "226915153478190", "909", 1),
+		"only RAOP": strings.Replace(noneSelected, `"Fridas HomePod","type":"AirPlay 2"`, `"Fridas HomePod","type":"AirPlay 1"`, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			rows := roomsRead(t, `{}`, outputs, "stop")
+			got := rows["r7"]
+			if !got.OwntoneUp || !got.OutputMissing || got.Playing || got.Volume != -1 || got.HomepodID != "226915153478190" ||
+				!got.Alias || rows["r0"].OutputMissing || rows["r6"].OutputMissing {
+				t.Fatalf("missing HomePod or wrong peers: %+v", rows)
+			}
+			// A changed display name and unknown volume are no reason to lose the bound output.
+			back := strings.Replace(noneSelected, `"Fridas HomePod","type":"AirPlay 2","selected":false,"volume":8`, `"Renamed","type":"AirPlay 2","selected":false`, 1)
+			found := roomsRead(t, `{}`, back, "stop")["r7"]
+			if !found.OwntoneUp || found.OutputMissing || found.HomepodID != got.HomepodID || found.Volume != -1 || found.Playing ||
+				roomsRevision([]roomInfo{got}) == roomsRevision([]roomInfo{found}) {
+				t.Fatalf("rediscovery not visible on the same room: %+v", found)
+			}
+		})
+	}
+}
+
+// A start can change the engine between two /status replies. A row must not name
+// a different account's song or wait on another startup to display the first one.
+func TestRoomUsesOneStatusSnapshotAcrossTrackChange(t *testing.T) {
+	reads := 0
+	status := func() string {
+		reads++
+		if reads == 1 {
+			return playingEngine
+		}
+		return `{"username":"other","paused":true,"track":{"uri":"spotify:track:new","name":"Other"}}`
+	}
+	room := roomsReadFrom(t, status, fridaSelected, "play")["r7"]
+	if reads != 1 || room.State != "playing" || room.AccountSHA256 != canonicalUsernameDigest("u") ||
+		room.NowPlaying != "Artist — Song" || room.Track == nil || room.Track.URI != "spotify:track:abc" {
+		t.Fatalf("engine reads=%d, playing=%t, label=%q, track=%+v", reads, room.Playing, room.NowPlaying, room.Track)
 	}
 }

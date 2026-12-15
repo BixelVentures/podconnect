@@ -70,6 +70,7 @@ func roomHealStats(roomID string) *healStats {
 
 // noteUserCommand records an explicit user command for a room.
 func noteUserCommand(roomID string) {
+	cancelInterruption()
 	if roomID == "" {
 		return
 	}

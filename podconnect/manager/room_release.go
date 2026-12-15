@@ -318,6 +318,7 @@ func roomRows(r *http.Request, includeRelease bool) []roomInfo {
 	// (alias) engine status. After a move, the destination room plays.
 	var (
 		gl      glStatus
+		raw     json.RawMessage
 		devs    []device
 		up      bool
 		primary *Room
@@ -328,8 +329,15 @@ func roomRows(r *http.Request, includeRelease bool) []roomInfo {
 			break
 		}
 	}
+	var live *roomRuntime
+	var interruption *interruptedPause
+	if primary != nil && mgr != nil {
+		if live = mgr.runtime(primary.ID); live != nil {
+			interruption = live.pendingInterruption()
+		}
+	}
 	if primary != nil {
-		gl = librespotStatus(primary.Librespot)
+		gl, raw, _ = librespotSnapshot(r.Context(), primary.Librespot)
 		devs, up = fetchOutputsFrom(primary.OwnTone)
 	}
 	route := activeRouteRoomID(rooms, devs, gl)
@@ -339,12 +347,6 @@ func roomRows(r *http.Request, includeRelease bool) []roomInfo {
 	if primary != nil && spotifyPlaying && outputCanEmit(devs, roomByIDIn(rooms, route)) {
 		outputPlaying = owntonePlayerState(primary.OwnTone) == "play"
 	}
-	nowPlayingText := ""
-	var track *roomTrack
-	if primary != nil && route != "" {
-		nowPlayingText = nowPlaying(primary.Librespot)
-		track = currentTrack(primary.Librespot)
-	}
 	out := []roomInfo{}
 	for _, rm := range rooms {
 		isAlias := rm.Idx != 0
@@ -352,7 +354,7 @@ func roomRows(r *http.Request, includeRelease bool) []roomInfo {
 		// alias advertised on the primary; output is routed there on selection.
 		info := roomInfo{
 			ID: rm.ID, Name: rm.Name, HomepodName: rm.HomepodName, HomepodID: rm.HomepodID,
-			OwntoneUp: isAlias || up,
+			OwntoneUp: up,
 			Alias:     isAlias,
 			Playing:   outputPlaying && rm.ID == route,
 			Released:  fileExists(releasedPath(rm)),
@@ -365,7 +367,8 @@ func roomRows(r *http.Request, includeRelease bool) []roomInfo {
 		}
 		info.Source, info.State = roomSource(rm.ID, route, gl, outputPlaying)
 		if rm.ID == route {
-			info.NowPlaying = nowPlayingText
+			track := currentTrack(raw)
+			info.NowPlaying = track.nowPlaying()
 			if info.Source == "spotify" {
 				info.Track = track
 				info.AccountSHA256 = gl.accountSHA
@@ -374,8 +377,10 @@ func roomRows(r *http.Request, includeRelease bool) []roomInfo {
 		if info.Source == "radio" {
 			info.Playing, info.NowPlaying = true, ""
 		}
-		if idx, _ := matchOutput(devs, rm.HomepodID, rm.HomepodName); idx >= 0 && devs[idx].hasVolume {
-			info.Volume = devs[idx].volume
+		output := boundRoomOutput(devs, rm)
+		info.OutputMissing = up && output == nil
+		if output != nil && output.hasVolume {
+			info.Volume = output.volume
 		}
 		// While the radio plays here the HomePod plays the radio player's level, not
 		// Spotify's (idle) output volume on the primary OwnTone (Green 8 Dec: the
@@ -389,6 +394,9 @@ func roomRows(r *http.Request, includeRelease bool) []roomInfo {
 			info.Release = roomReleaseForDisplay(r.Context(), rm)
 		}
 		out = append(out, info)
+	}
+	if live != nil {
+		live.interruptedRoom(interruption, out, rooms, gl, devs)
 	}
 	return out
 }
@@ -412,18 +420,28 @@ func roomSource(roomID, route string, gl glStatus, outputPlaying bool) (string, 
 	return "spotify", "connecting"
 }
 
-// A name fallback can locate a route, but cannot prove playback on the bound
-// HomePod. As in the watchdog, older OwnTone builds may omit emission.
-func outputCanEmit(devs []device, rm *Room) bool {
+// A room alias is configuration. Neither a matching name nor a RAOP advertisement
+// for the same HomePod is evidence of a usable AirPlay 2 output.
+func boundRoomOutput(devs []device, rm *Room) *device {
 	if rm == nil || rm.HomepodID == "" {
-		return false
+		return nil
 	}
-	for _, d := range devs {
-		if d.ID == rm.HomepodID {
-			return d.Selected && (d.emission == "" || d.emission == "open")
+	var output *device
+	for i := range devs {
+		if devs[i].ID == rm.HomepodID {
+			if output != nil || !devs[i].airplay2 {
+				return nil
+			}
+			output = &devs[i]
 		}
 	}
-	return false
+	return output
+}
+
+// As in the watchdog, older OwnTone builds may omit emission.
+func outputCanEmit(devs []device, rm *Room) bool {
+	d := boundRoomOutput(devs, rm)
+	return d != nil && d.Selected && (d.emission == "" || d.emission == "open")
 }
 
 func roomByIDIn(rooms []*Room, id string) *Room {

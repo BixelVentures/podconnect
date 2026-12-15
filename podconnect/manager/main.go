@@ -52,6 +52,8 @@ type device struct {
 	NeedsAuth         bool                     `json:"needs_auth"`
 	AttentionIdentity *nativeAttentionIdentity `json:"attention_identity,omitempty"`
 
+	// OwnTone 29.2 also lists RAOP as "AirPlay 1". Only AirPlay 2 is a bound room output.
+	airplay2 bool
 	// volume is the output's own level (0..100) as OwnTone reports it, valid
 	// when hasVolume. Unexported: it is not part of the /api/state device shape.
 	volume    int
@@ -258,6 +260,7 @@ func fetchOutputsContext(ctx context.Context, base string) ([]device, bool) {
 		out = append(out, device{
 			ID:                fmt.Sprint(o["id"]), // works whether id is a JSON string or number
 			Name:              name,
+			airplay2:          strings.EqualFold(typ, "AirPlay 2"),
 			Selected:          asBool(o["selected"]),
 			NeedsAuth:         asBool(o["needs_auth_key"]) || asBool(o["requires_auth"]),
 			AttentionIdentity: native,
@@ -406,21 +409,28 @@ func librespotStatus(base string) glStatus {
 	return st
 }
 func librespotStatusContext(ctx context.Context, base string) (glStatus, bool) {
+	st, _, ok := librespotSnapshot(ctx, base)
+	return st, ok
+}
+
+// A decoder start can block /status. Keep metadata from the very same read
+// as the account and transport, without retaining it in the shared glStatus.
+func librespotSnapshot(ctx context.Context, base string) (glStatus, json.RawMessage, bool) {
 	cl := &http.Client{Timeout: 3 * time.Second}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/status", nil)
 	if err != nil {
-		return glStatus{}, false
+		return glStatus{}, nil, false
 	}
 	resp, err := cl.Do(req)
 	if err != nil {
-		return glStatus{}, false
+		return glStatus{}, nil, false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNoContent {
-		return glStatus{}, true
+		return glStatus{}, nil, true
 	}
 	if resp.StatusCode != http.StatusOK {
-		return glStatus{}, false
+		return glStatus{}, nil, false
 	}
 	dec := json.NewDecoder(resp.Body)
 	dec.UseNumber()
@@ -435,7 +445,7 @@ func librespotStatusContext(ctx context.Context, base string) (glStatus, bool) {
 		Track         json.RawMessage `json:"track"`
 	}
 	if err := dec.Decode(&st); err != nil || dec.Decode(new(any)) != io.EOF {
-		return glStatus{}, false // only an explicit 204 proves no session
+		return glStatus{}, nil, false // only an explicit 204 proves no session
 	}
 	out := glStatus{Active: st.Username != "" || st.Volume != nil, Paused: st.Paused, Stopped: st.Stopped, AliasBinding: st.AliasBinding}
 	out.accountSHA = canonicalUsernameDigest(st.Username)
@@ -460,7 +470,7 @@ func librespotStatusContext(ctx context.Context, base string) (glStatus, bool) {
 			out.VolPct, out.HasVol = clampPct(int(math.Round(v/m*100))), true
 		}
 	}
-	return out, out.Active || out.Stopped
+	return out, st.Track, out.Active || out.Stopped
 }
 
 // setLibrespotVolumePct best-effort sets go-librespot's volume from a percent (it reports
@@ -622,8 +632,6 @@ func setGLDeviceName(r *Room, name string) bool {
 	return false
 }
 
-// nowPlaying returns a best-effort "Artist — Track" from go-librespot's /status ("" if idle or the
-// field shape differs — it's only a status-line nicety).
 // roomTrack is the Spotify item a room plays, for players that show artwork and a timeline.
 type roomTrack struct {
 	URI        string   `json:"uri"`
@@ -635,59 +643,34 @@ type roomTrack struct {
 	DurationMS int      `json:"duration_ms"`
 }
 
-// currentTrack reads the engine's current item; nil when nothing is loaded.
-func currentTrack(base string) *roomTrack {
-	cl := &http.Client{Timeout: 2 * time.Second}
-	resp, err := cl.Get(base + "/status")
-	if err != nil {
+func currentTrack(raw json.RawMessage) *roomTrack {
+	var track struct {
+		URI         string   `json:"uri"`
+		Name        string   `json:"name"`
+		ArtistNames []string `json:"artist_names"`
+		AlbumName   string   `json:"album_name"`
+		AlbumCover  string   `json:"album_cover_url"`
+		Position    int64    `json:"position"`
+		Duration    int      `json:"duration"`
+	}
+	if json.Unmarshal(raw, &track) != nil || track.Name == "" {
 		return nil
 	}
-	defer resp.Body.Close()
-	var st struct {
-		Track *struct {
-			URI         string   `json:"uri"`
-			Name        string   `json:"name"`
-			ArtistNames []string `json:"artist_names"`
-			AlbumName   string   `json:"album_name"`
-			AlbumCover  *string  `json:"album_cover_url"`
-			Position    int64    `json:"position"`
-			Duration    int      `json:"duration"`
-		} `json:"track"`
+	if track.ArtistNames == nil {
+		track.ArtistNames = []string{}
 	}
-	if json.NewDecoder(resp.Body).Decode(&st) != nil || st.Track == nil || st.Track.Name == "" {
-		return nil
-	}
-	t := &roomTrack{URI: st.Track.URI, Title: st.Track.Name, Artists: st.Track.ArtistNames,
-		Album: st.Track.AlbumName, PositionMS: st.Track.Position, DurationMS: st.Track.Duration}
-	if t.Artists == nil {
-		t.Artists = []string{}
-	}
-	if st.Track.AlbumCover != nil {
-		t.ArtworkURL = *st.Track.AlbumCover
-	}
-	return t
+	return &roomTrack{URI: track.URI, Title: track.Name, Artists: track.ArtistNames,
+		Album: track.AlbumName, ArtworkURL: track.AlbumCover, PositionMS: track.Position, DurationMS: track.Duration}
 }
 
-func nowPlaying(base string) string {
-	cl := &http.Client{Timeout: 2 * time.Second}
-	resp, err := cl.Get(base + "/status")
-	if err != nil {
+func (t *roomTrack) nowPlaying() string {
+	if t == nil {
 		return ""
 	}
-	defer resp.Body.Close()
-	var st struct {
-		Track struct {
-			Name        string   `json:"name"`
-			ArtistNames []string `json:"artist_names"`
-		} `json:"track"`
+	if len(t.Artists) > 0 && t.Artists[0] != "" {
+		return t.Artists[0] + " — " + t.Title
 	}
-	if json.NewDecoder(resp.Body).Decode(&st) != nil || st.Track.Name == "" {
-		return ""
-	}
-	if len(st.Track.ArtistNames) > 0 && st.Track.ArtistNames[0] != "" {
-		return st.Track.ArtistNames[0] + " — " + st.Track.Name
-	}
-	return st.Track.Name
+	return t.Title
 }
 
 const volTol = 2 // ±%, absorbs 0-100 <-> 0-volume_steps rounding so our own writes aren't seen as input
@@ -1433,13 +1416,16 @@ type roomInfo struct {
 	Source      string                 `json:"source"`          // "spotify", "radio" or ""
 	State       string                 `json:"state"`           // "playing", "paused", "connecting" or "idle"
 	Track       *roomTrack             `json:"track,omitempty"` // the Spotify item on this room
+	// The engine answered but there is no unique AirPlay 2 output for the bound id.
+	OutputMissing bool `json:"output_missing,omitempty"`
 	// AccountSHA256 is the sha256 of the Spotify engine's logged-in canonical username, set only
 	// on the room whose source is Spotify. Never the raw username; Control compares it.
-	AccountSHA256 string `json:"account_sha256,omitempty"`
-	Released      bool   `json:"released"`
-	NowPlaying    string `json:"now_playing"`
-	Volume        int    `json:"volume"` // 0..100, or -1 if unknown
-	Alias         bool   `json:"alias"`  // alias-mode: this room is an alias on the primary engine (no own engine)
+	AccountSHA256 string            `json:"account_sha256,omitempty"`
+	Interrupted   *interruptionHint `json:"interrupted,omitempty"`
+	Released      bool              `json:"released"`
+	NowPlaying    string            `json:"now_playing"`
+	Volume        int               `json:"volume"` // 0..100, or -1 if unknown
+	Alias         bool              `json:"alias"`  // alias-mode: this room is an alias on the primary engine (no own engine)
 
 	// Per-room settings (UX-1b): the EFFECTIVE values plus whether each is a per-room override (true)
 	// or inherited from the global add-on default (false), so the panel can prefill + label them.
@@ -1584,12 +1570,12 @@ func main() {
 		}
 		resp := stateResp{OwntoneUp: up, Devices: devs, Volume: -1}
 		if rm != nil {
-			gl := librespotStatus(rm.Librespot)
+			gl, raw, _ := librespotSnapshot(r.Context(), rm.Librespot)
 			resp.Speaker = rm.Name
 			resp.Saved = rm.HomepodName
 			resp.Playing = gl.Active && !gl.Paused && !gl.Stopped
 			resp.Released = fileExists(releasedPath(rm))
-			resp.NowPlaying = nowPlaying(rm.Librespot)
+			resp.NowPlaying = currentTrack(raw).nowPlaying()
 			resp.Recovery = lastRoomRecovery(rm.ID)
 			resp.SoundFault = roomSoundFault(rm.ID)
 			resp.Heal = roomHealStats(rm.ID)

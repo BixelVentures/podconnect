@@ -341,6 +341,14 @@ class SpeakersClient:
         except (ClientError, TimeoutError, ValueError) as err:
             raise SpeakersError("Speakers rooms unavailable") from err
 
+    async def claim_interruption(self, room_id: str, key: str) -> None:
+        """Atomically consume the exact saved pause. This never starts the engine."""
+        reply = await self._request("POST", "/api/room-control", {
+            "room_id": room_id, "action": "claim_interruption", "interruption_id": key,
+        })
+        if not isinstance(reply, dict) or reply.get("ok") is not True:
+            raise SpeakersError("Interruption claim rejected")
+
     async def room_control(
         self,
         room_id: str,

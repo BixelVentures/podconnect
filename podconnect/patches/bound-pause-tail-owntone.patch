@@ -1,0 +1,245 @@
+--- a/src/input.c
++++ b/src/input.c
+@@ -30,6 +30,7 @@
+ #include <inttypes.h>
+ #include <fcntl.h>
+ #include <sys/stat.h>
++#include <sys/ioctl.h>
+ 
+ #include <event2/event.h>
+ #include <event2/buffer.h>
+--- a/src/input.h
++++ b/src/input.h
+@@ -103,6 +103,7 @@
+ };
+ 
+ struct input_fifo_identity { uint64_t device,inode,epoch; };
++int input_fifo_pause_tail(uint32_t, const char *, size_t *);
+ int input_fifo_stage_reader(const char *,struct input_fifo_identity *);
+ int input_fifo_stage_release(const char *,struct input_fifo_identity *);
+ int input_start_fifo_exact(uint32_t,const char *,const struct timespec *);
+--- a/src/input_fifo_barrier.inc.c
++++ b/src/input_fifo_barrier.inc.c
+@@ -42,6 +42,7 @@
+ }
+ struct input_fifo_command {
+   uint32_t item_id;const char *path;bool drain;uint64_t device,inode;
++  size_t *pause_tail;
+   struct timespec deadline;struct input_fifo_identity *out;
+ };
+ static bool input_fifo_deadline(const struct timespec *deadline)
+@@ -60,6 +61,27 @@
+   /* This command's input event cannot interleave while the descriptor and
+    * source evbuf are drained. The shared PCM flush takes its existing mutex. */
+   if(inputs[source->type]->fifo_barrier(source,c->drain,c->device,c->inode,&c->deadline,c->out)<0)return COMMAND_END;
++  if (c->pause_tail)
++    {
++      /* The Native pause has quiesced the writer. Count all of the unread
++       * PCM on this exact input thread, including bytes still in the FIFO.
++       * Never read from the duplicate, flush the input or advance its epoch. */
++      int pending, fd, status;
++      size_t buffered;
++      if (!inputs[source->type]->fifo_hold || !source->evbuf
++          || evbuffer_get_length(source->evbuf) || (fd = inputs[source->type]->fifo_hold(source)) < 0)
++        return COMMAND_END;
++      status = ioctl(fd, FIONREAD, &pending);
++      close(fd);
++      if (status < 0 || pending < 0)
++        return COMMAND_END;
++      pthread_mutex_lock(&input_buffer.mutex);
++      buffered = evbuffer_get_length(input_buffer.evbuf);
++      pthread_mutex_unlock(&input_buffer.mutex);
++      if (buffered > SIZE_MAX - (size_t)pending)
++        return COMMAND_END;
++      *c->pause_tail = buffered + (size_t)pending;
++    }
+   if(c->drain){flush(NULL);input_fifo_epoch++;}
+   c->out->epoch=input_fifo_epoch;
+   *retval=input_fifo_deadline(&c->deadline) ? 0 : -1;return COMMAND_END;
+@@ -70,6 +92,22 @@
+   if(!path || !deadline || !out)return -1;
+   struct input_fifo_command command={.item_id=item,.path=path,.drain=drain,.device=device,.inode=inode,.deadline=*deadline,.out=out};
+   return commands_exec_sync(cmdbase,input_fifo_command,NULL,&command);
++}
++
++int
++input_fifo_pause_tail(uint32_t item, const char *path, size_t *tail)
++{
++  struct input_fifo_identity reader = {0};
++  struct input_fifo_command c = {.item_id=item, .path=path, .pause_tail=tail, .out=&reader};
++  if (!path || !tail || clock_gettime(CLOCK_MONOTONIC, &c.deadline) < 0)
++    return -1;
++  c.deadline.tv_nsec += 100000000;
++  if (c.deadline.tv_nsec >= 1000000000)
++    {
++      c.deadline.tv_sec++;
++      c.deadline.tv_nsec -= 1000000000;
++    }
++  return commands_exec_sync(cmdbase, input_fifo_command, NULL, &c);
+ }
+ 
+ struct input_fifo_retire_command {
+--- a/src/outputs.h
++++ b/src/outputs.h
+@@ -144,6 +144,7 @@
+ outputs_transport_release_confirm(
+     uint64_t, const char *, const char *, uint64_t, bool, struct output_transport_result *);
+ int outputs_transport_pause_confirm(uint64_t,const char *,const char *,uint64_t);
++bool outputs_confirmed_pause_current(const char *);
+ bool outputs_transport_current(const struct output_transport_result *);
+ bool outputs_transport_busy(void);
+ /* 0 ready, -1 denied/unknown owner, -2 definitive pre-effect temporary custody. */
+--- a/src/outputs.c
++++ b/src/outputs.c
+@@ -518,6 +518,23 @@
+   return 0;
+ }
+ 
++/* A retained resource alone is not proof: Resume, Seek and Queue can
++ * retain it too. Check the original acknowledged command and exact owner
++ * again. An ordinary route or a MOVE is left to its existing lifecycle. */
++bool
++outputs_confirmed_pause_current(const char *token)
++{
++  struct transport_slot *slot = transport_find(token);
++  if (!slot || !slot->used || !slot->pause_confirmed || slot->result.outcome != 0
++      || !slot->result.command.bound || !transport_pause_retained
++      || !transport_remaining(&slot->expiry) || slot->result.command.native_revision != transport_pause_revision
++      || !native_owner_equal(&slot->result.command.native_owner, &transport_pause_owner)
++      || !transport_identity_equal(&slot->result.identity, &transport_pause_identity))
++    return false;
++  return outputs_transport_current(&slot->result)
++    && start_route_owned(&transport_pause_owner, &transport_pause_identity);
++}
++
+ #include "outputs_room_volume.inc.c"
+ static void base_revision_advance(struct output_device *);
+ static void vol_adjust(void);
+--- a/src/player.c
++++ b/src/player.c
+@@ -277,6 +277,10 @@
+   size_t read_deficit;
+   size_t read_deficit_max;
+ 
++  // A single exact Native pause can drain only the bytes present at its ACK.
++  char paused_token[33];
++  size_t paused_tail;
++
+   // We send metadata when we start a session, everytime we end a track and if
+   // the input gives us a new metadata event. This value tracks if we have sent
+   // the starting metadata.
+@@ -968,6 +972,7 @@
+   pb_session.pts.tv_sec = 0;
+   pb_session.pts.tv_nsec = 0;
+   pb_session.read_deficit = 0;
++  pb_session.paused_token[0] = 0;
+   pb_session.metadata_sent = 0;
+ }
+ 
+@@ -1282,6 +1287,48 @@
+   event_read(*nsamples);
+ 
+   return 0;
++}
++
++/* Capture a finite tail, never a persistent paused mode. In particular,
++ * /player/resume can write new PCM without sending a C transport command. */
++static void
++bound_pause_arm(const char *token)
++{
++  struct player_source *ps = pb_session.playing_now;
++  pb_session.paused_token[0] = 0;
++  if (player_state != PLAY_PLAYING || !ps || ps->next || ps != pb_session.source_list
++      || ps != pb_session.reading_now || !pb_session.bufsize || player_flush_pending
++      || !outputs_confirmed_pause_current(token)
++      || input_fifo_pause_tail(ps->item_id, ps->path, &pb_session.paused_tail) < 0)
++    return;
++  memcpy(pb_session.paused_token, token, sizeof(pb_session.paused_token));
++}
++
++static bool
++bound_pause_drained(int ret, int nbytes)
++{
++  struct player_source *ps = pb_session.playing_now;
++  size_t pending;
++  if (!pb_session.paused_token[0])
++    return false;
++  if (ret < 0 || nbytes < 0 || (size_t)nbytes > pb_session.paused_tail)
++    {
++      pb_session.paused_token[0] = 0;
++      return false;
++    }
++  pb_session.paused_tail -= nbytes;
++  if (nbytes || pb_session.paused_tail)
++    return false;
++
++  /* First empty read at the captured boundary. Spend the observation even
++   * if the owner has gone away, a command superseded it or PCM returned. */
++  bool ready = player_state == PLAY_PLAYING && ps && !ps->next && ps == pb_session.source_list
++    && ps == pb_session.reading_now && !player_flush_pending && !outputs_start_gate_closed()
++    && pb_session.read_deficit_max && pb_session.read_deficit <= pb_session.read_deficit_max
++    && outputs_confirmed_pause_current(pb_session.paused_token)
++    && input_fifo_pause_tail(ps->item_id, ps->path, &pending) == 0 && !pending;
++  pb_session.paused_token[0] = 0;
++  return ready;
+ }
+ 
+ static void
+@@ -1352,6 +1399,18 @@
+   for (i = 1 + overrun; i > 0; i--)
+     {
+       ret = source_read(&nbytes, &nsamples, pb_session.buffer, pb_session.bufsize);
++      if (bound_pause_drained(ret, nbytes))
++        {
++#ifdef PC_BOUND_PAUSE_DRAIN_TEST
++          pc_bound_pause_drain_count++;
++#endif
++          /* Normal suspension, including the usual delayed stop and restart
++           * on fresh FIFO data. No synthetic samples, no input reset. */
++          player_flush_pending = pb_suspend();
++          if (player_flush_pending == 0)
++            input_buffer_full_cb(player_playback_start);
++          return;
++        }
+       if (ret < 0)
+ 	{
+ 	  DPRINTF(E_LOG, L_PLAYER, "Error reading from source\n");
+@@ -3179,7 +3238,11 @@
+     *retval
+         = outputs_transport_release_confirm(c->id, c->token, c->prepare, c->revision, c->native_close_done, c->result);
+   else if (c->action == 6)
+-    *retval = outputs_transport_pause_confirm(c->id, c->token, c->prepare, c->revision);
++    {
++      *retval = outputs_transport_pause_confirm(c->id, c->token, c->prepare, c->revision);
++      if (*retval == 0)
++        bound_pause_arm(c->token);
++    }
+   else if (c->action==0) *retval=outputs_transport_prepare(c->request,c->result);
+   else if (c->action==1) *retval=outputs_transport_commit(c->request,c->result);
+   else if (c->action==2) *retval=outputs_transport_result_get(c->token,c->result);
+--- a/tests/airplay_callback_owner.c
++++ b/tests/airplay_callback_owner.c
+@@ -44,7 +44,10 @@
+ #undef free
+ #undef db_speaker_get
+ #include "../src/outputs/streaming.c"
++#define PC_BOUND_PAUSE_DRAIN_TEST
++static unsigned pc_bound_pause_drain_count;
+ #include "../src/player.c"
++#undef PC_BOUND_PAUSE_DRAIN_TEST
+ #undef db_speaker_save
+ #include "../src/httpd_internal.h"
+ extern struct httpd_module httpd_jsonapi;
+--- a/tests/start35_wire_owner.inc.c
++++ b/tests/start35_wire_owner.inc.c
+@@ -1678,6 +1678,10 @@
+       return;
+     }
+   if(getenv("PC_NATIVE_START_EXPECT_PAUSE_RETAINED")){
++    if (getenv("PC_REQUIRE_RTP_AUDIO") && (pc_bound_pause_drain_count != 1 || player_state != PLAY_PLAYING)) {
++      recovery_wire_fail(f, "Native Pause did not drain once and resume through the same FIFO");
++      return;
++    }
+     struct airplay_session *session=f->device->session;
+     if(!atomic_load(&wire->completed) || !start_active || start_active->result.phase!=OUTPUT_START_COMPLETED
+         || !session || session!=start_active->session || session->state!=AIRPLAY_STATE_STREAMING

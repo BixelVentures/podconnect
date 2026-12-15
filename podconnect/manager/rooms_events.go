@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 )
@@ -40,13 +41,15 @@ func (s *changeSignal) wait() <-chan struct{} {
 	return s.ch
 }
 
-func (s *changeSignal) signal() {
+func (s *changeSignal) signal() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.ch != nil {
 		close(s.ch)
 		s.ch = nil
+		return true
 	}
+	return false
 }
 
 var roomsChanged changeSignal
@@ -81,7 +84,7 @@ func serveRoomsWait(w http.ResponseWriter, r *http.Request, since string, timeou
 	}
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
-	for {
+	for first := true; ; first = false {
 		// Taken before the read: an event during the read wakes the next wait.
 		wake := roomsChanged.wait()
 		rows := roomRows(r, false)
@@ -97,6 +100,12 @@ func serveRoomsWait(w http.ResponseWriter, r *http.Request, since string, timeou
 			w.WriteHeader(http.StatusNoContent)
 			return
 		case <-wake:
+		}
+		// When the decoder is ready but the output isn't, the next event can
+		// confirm emission. Read it now. If it was unrelated, coalesce the
+		// rest of the burst as usual. This adds at most one read per wait.
+		if first && slices.ContainsFunc(rows, func(row roomInfo) bool { return row.State == "connecting" }) {
+			continue
 		}
 		select {
 		case <-r.Context().Done():

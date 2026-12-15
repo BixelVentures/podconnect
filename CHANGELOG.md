@@ -1,3 +1,9 @@
+## Speakers 0.26.133 / Control 0.10.62 — afbrudte forbindelser og pause
+
+- Hvis højttaleren mister forbindelsen under en pause, kan PodView tilbyde Fortsæt i op til 30 minutter. Det kræver samme konto, nummer og højttaler, en ledig Spotify-konto og et nyt tryk. Kun nummeret og positionen bevares. Musik starter aldrig af sig selv ved denne gendannelse.
+- Afspilleren skelner mellem en bekræftet pause og manglende lyddata. Rumstatus læses samlet, og afspilleren får tidligere besked ved ændringer.
+- En manglende HomePod vises som utilgængelig, når rummet ellers ville se ledigt ud.
+
 ## Speakers 0.26.132 — hurtigere bekræftelse af opkobling
 
 - Hvis OwnTone kortvarigt melder pause under opkoblingen, tjekker Speakers igen efter 250 ms. Fejlen forsvinder først, når forbindelsen er bekræftet.

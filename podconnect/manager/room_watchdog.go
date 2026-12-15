@@ -207,8 +207,11 @@ func (w *roomWatchdog) lostRoute(obs watchdogObservation, now time.Time) {
 	if !w.lastRetire.IsZero() && now.Sub(w.lastRetire) < watchdogResetEvery {
 		return
 	}
-	w.lastRetire = now
 	ok := w.act.retire(obs)
+	if !ok {
+		return
+	}
+	w.lastRetire = now
 	w.act.logf("watchdog[%s]: output %s lost its session under a paused Spotify START (route_lost); fresh Spotify engine so the next start can select it, nothing resumed, started=%t", w.roomID, obs.OutputID, ok)
 	healCount(w.roomID, func(s *healStats) {
 		s.Incidents++
@@ -503,11 +506,21 @@ func productionWatchdogActions(rt *roomRuntime) watchdogActions {
 			})
 			return true
 		},
-		retire: func(watchdogObservation) bool {
+		retire: func(obs watchdogObservation) bool {
 			// Nothing plays: the new Native process only retires the dead
 			// START. Engine events from the swap are the heal's, not the user's.
+			cancel := interruptCommands.wait()
+			p, retire := rt.captureInterruption(obs, cancel)
+			if !retire || sourceStopped(cancel) || sourceStopped(rt.stop) {
+				return false
+			}
 			end := healBegin(primary.ID)
-			rt.freshNative("watchdog: route lost", end)
+			rt.replaceNative("watchdog: route lost", func(ok bool) {
+				defer end()
+				if ok {
+					rt.rememberInterruption(p)
+				}
+			})
 			return true
 		},
 		giveUp: func(reason string) {
