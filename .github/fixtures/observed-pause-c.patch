@@ -1,0 +1,63 @@
+--- a/tests/airplay_callback_owner.c
++++ b/tests/airplay_callback_owner.c
+@@ -665,6 +665,7 @@
+   unsigned short udp_port;
+   int udp_fd,mode,phase,failed,wire,volumes,teardowns,pair_messages,start_callbacks,stop_callbacks;
+   int short_salts, padded_salts, pc70_peer_sessions;
++  unsigned retained_pause_flushes;
+   struct output_attention_result handoff;
+   struct output_room_volume_request volume_command;
+   struct output_room_volume_result volume_result;
+@@ -771,6 +772,28 @@
+   if(recovery_wire_reply(held->fixture,held->code,held->cseq,held->body,held->length)<0)
+     recovery_wire_fail(held->fixture,"held START setup reply");
+   event_free(held->timer);free(held->body);free(held);
++}
++
++/* The authenticated data fixture pauses an already streaming route.
++ * The decoder has verified the control frame. Accept exactly the FLUSH
++ * emitted by the acknowledged tail drain on that same completed START. */
++static bool retained_pause_flush(struct recovery_wire_fixture *f, struct bufferevent *peer,
++    const char *header, int bytes)
++{
++  struct airplay_session *session = f->device->session;
++  struct rtp_session *rtp;
++  char expected[80];
++  if (!f->cipher || peer != f->peer || bytes || f->retained_pause_flushes
++      || pc_bound_pause_drain_count != 1 || player_state != PLAY_PAUSED
++      || !session || !session->supports_encryption || !session->master_session
++      || !start_active || start_active->session != session || !transport_pause_retained
++      || !start_route_owned(&transport_pause_owner, &transport_pause_identity))
++    return false;
++  rtp = session->master_session->rtp_session;
++  if (!rtp)
++    return false;
++  snprintf(expected, sizeof(expected), "\r\nRTP-Info: seq=%" PRIu16 ";rtptime=%u\r\n", rtp->seqnum, rtp->pos);
++  return strstr(header, expected) != NULL;
+ }
+ 
+ static void recovery_wire_read(struct bufferevent *peer,void *arg)
+@@ -893,6 +916,11 @@
+     if(f->mode==9 && f->volumes==2)code=503;
+     if(f->mode==12)cseq++;
+     if(f->mode==13)code=503;
++  } else if(!strncmp(header,"FLUSH ",6) && f->mode == 29
++      && getenv("PC_NATIVE_START_EXPECT_PAUSE_RETAINED") && getenv("PC_REQUIRE_RTP_AUDIO")) {
++    if (!retained_pause_flush(f, peer, header, bytes))
++      {recovery_wire_fail(f,"invalid retained-pause FLUSH");goto done;}
++    f->retained_pause_flushes++;
+   } else if(!strncmp(header,"FLUSH ",6)) {
+     /* Preserve existing mode17/24 FLUSH; only the explicit mode29 Pause-loss
+      * discriminator joins it. Require the same session, body and RTP-Info. */
+--- a/tests/start35_wire_owner.inc.c
++++ b/tests/start35_wire_owner.inc.c
+@@ -1716,7 +1716,8 @@
+       return;
+     }
+   if(getenv("PC_NATIVE_START_EXPECT_PAUSE_RETAINED")){
+-    if (getenv("PC_REQUIRE_RTP_AUDIO") && (pc_bound_pause_drain_count != 1 || player_state != PLAY_PLAYING)) {
++    if (getenv("PC_REQUIRE_RTP_AUDIO") && (f->retained_pause_flushes != 1
++        || pc_bound_pause_drain_count != 1 || player_state != PLAY_PLAYING)) {
+       recovery_wire_fail(f, "Native Pause did not drain once and resume through the same FIFO");
+       return;
+     }
