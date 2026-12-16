@@ -62,3 +62,4 @@ f147a29826d7825a2cc1eeeadd37ee719f1d030bb964d2e47dea7ddf8a4cffd1  /patches/alias
 0c2743f1c8ed50cc0d16fe00683dd5d89c7d9e885723f3a08321c2573176cd12  /patches/fresh-engine-play-start-native-tests.patch
 69ad923187c872a68e427c0d05f68a2411cca77628ea35239ab5b441d0430610  /patches/context-tail-autoplay-native.patch
 f468b51250a6b8b892765295fd5ddfdc4e20f34a1c4f4758d50b79380d1fe406  /patches/context-tail-autoplay-native-tests.patch
+3fa218f3cffb6dc77a85c5590d3ca127d448ec60774f00b6e071a10a5b99485c  /patches/zeroconf-login-preserve-native.patch
