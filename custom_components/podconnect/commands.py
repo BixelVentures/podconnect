@@ -36,7 +36,7 @@ def _log_not_accepted(action, receipt, sent):
     kind = receipt.get("error_kind")
     LOGGER.warning(
         "command event=not_accepted action=%s outcome=%s kind=%s sent=%s",
-        action if action in _COMMAND_ACTIONS else "other",
+        action if action in _COMMAND_ACTIONS or action == "enqueue_track" else "other",
         receipt.get("outcome")
         if receipt.get("outcome") in ("rejected", "unknown")
         else "other",
@@ -770,15 +770,13 @@ class PlaybackCommands:
             return rejected("invalid_request_identity")
         try:
             if room_queue is not None:
-                from .room_queue import ACTION as QUEUE_ACTION
                 from .room_queue import context as queue_context
 
                 if (
                     room_transport is not None
                     or room_volume is not None
-                    or action != QUEUE_ACTION
                     or not queue_context(
-                        room_queue, target_id, request["args"], prepared=True
+                        room_queue, target_id, request["args"], action=action, prepared=True
                     )
                 ):
                     return rejected("invalid_arguments")
@@ -1291,6 +1289,7 @@ def register_command_services(hass):
                 call.data["room_id"],
                 call.data["homepod_id"],
                 autoplay_preview=call.data.get("autoplay_preview", False),
+                queue_edit=call.data.get("queue_edit", False),
             )
         except (CommandRejected, SpeakersError):
             return {
@@ -1447,7 +1446,7 @@ def register_command_services(hass):
     queue_command_schema = {
         **command_schema,
         **room_identity,
-        vol.Required("action"): vol.In(("play_queue_occurrence",)),
+        vol.Required("action"): vol.In(("play_queue_occurrence", "enqueue_track")),
         vol.Required("purpose"): vol.In(("queue_occurrence_v1",)),
         vol.Required("native"): dict,
         vol.Required("route"): dict,
@@ -1478,7 +1477,11 @@ def register_command_services(hass):
         (
             "get_room_queue_controls",
             room_queue_controls,
-            {**room_identity, vol.Optional("autoplay_preview"): bool},
+            {
+                **room_identity,
+                vol.Optional("autoplay_preview"): bool,
+                vol.Optional("queue_edit"): bool,
+            },
         ),
         (
             "get_room_queue_binding",

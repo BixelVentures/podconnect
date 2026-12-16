@@ -17,6 +17,7 @@ class RoomQueueFrameworkTests(RoomTransportFrameworkTests):
     async def asyncSetUp(self):
         self.queue_reads = []
         self.queue_headers = []
+        self.edit_headers = []
         self.autoplay_headers = []
         self.queue_posts = []
         self.queue_hold = False
@@ -79,6 +80,7 @@ class RoomQueueFrameworkTests(RoomTransportFrameworkTests):
             return web.json_response({"queue": []})
         if request.path == "/api/room-queue/state":
             self.queue_reads.append(dict(request.query))
+            self.edit_headers.append(request.headers.get("X-PodConnect-Queue-Edit"))
             self.queue_headers.append(request.headers.get("X-Podconnect-Queue-Metadata"))
             self.autoplay_headers.append(request.headers.get("X-Podconnect-Queue-Autoplay"))
             value = {
@@ -185,6 +187,119 @@ class RoomQueueFrameworkTests(RoomTransportFrameworkTests):
         body = self.queue_request()
         prepared = await self.queue_call("prepare_room_queue", body)
         return body, prepared
+
+    def enqueue_request(self):
+        request = self.queue_request()
+        request["action"] = "enqueue_track"
+        del request["args"]["occurrence_id"]
+        request["args"]["track_uri"] = "spotify:track:" + "a" * 22
+        return request
+
+    async def test_enqueue_is_opt_in_and_single_use_without_transport(self):
+        request = self.enqueue_request()
+        await self.queue_read()
+        self.assertFalse((await self.queue_call("prepare_room_queue", request))["ok"])
+        self.assertEqual(self.queue_posts, [])
+        self.queue_corrupt_state = lambda v: v["actions"].append("enqueue_track")
+        self.assertFalse((await self.queue_read())["ok"])
+        value = await self.queue_read(queue_edit=True)
+        self.assertEqual(self.edit_headers, [None, None, "1"])
+        self.assertEqual(value["actions"], ["play_queue_occurrence", "enqueue_track"])
+        staged = await self.queue_call("prepare_room_queue", request)
+        self.assertTrue(staged["ok"])
+        self.assertEqual(self.queue_posts[0][1]["queue"], request["args"])
+        sent = request | {"prepare_id": staged["prepare_id"]}
+        result = await self.queue_call("control_room_queue", sent)
+        self.assertEqual(result["outcome"], "accepted")
+        self.assertTrue(result["accepted_native"])
+        self.assertFalse(result["provider_request_accepted"])
+        self.assertFalse(result["physical_result_verified"])
+        self.assertEqual(await self.queue_call("control_room_queue", sent), result)
+        self.assertEqual(len(self.queue_posts), 2)
+        self.assertEqual(self._writes(), [])
+        self.assertEqual(self.room_posts, [])
+
+    async def test_enqueue_needs_both_room_permissions_and_rechecks_before_commit(self):
+        from homeassistant.exceptions import ServiceValidationError
+
+        from custom_components.podconnect import speaker_rules
+
+        self.queue_corrupt_state = lambda v: v["actions"].append("enqueue_track")
+        request = self.enqueue_request()
+        grants = ["play_track", "play_queue_occurrence"]
+        room = {"actions": grants, "max_volume": 30}
+        rules = {"rooms": {"room-alpha": room}, "other_account_guard": True}
+        with patch.object(speaker_rules, "rules_of", return_value=rules):
+            for action in grants:
+                room["actions"] = [action]
+                value = await self.queue_read(queue_edit=True)
+                self.assertNotIn("enqueue_track", value["actions"])
+                with self.assertRaises(ServiceValidationError):
+                    await self.queue_call("prepare_room_queue", request)
+            room["actions"] = grants
+            with patch.object(speaker_rules, "room_account_of", return_value="other"):
+                with self.assertRaises(ServiceValidationError):
+                    await self.queue_call("prepare_room_queue", request)
+            self.assertEqual(self.queue_posts, [])
+            await self.queue_read(queue_edit=True)
+            staged = await self.queue_call("prepare_room_queue", request)
+            self.assertTrue(staged["ok"])
+            room["actions"] = ["play_track"]
+            with self.assertRaises(ServiceValidationError):
+                await self.queue_call(
+                    "control_room_queue", request | {"prepare_id": staged["prepare_id"]}
+                )
+        self.assertEqual(len(self.queue_posts), 1)
+        self.assertEqual(self._writes(), [])
+
+    async def test_enqueue_empty_queue_and_unknown_never_replays(self):
+        def empty(value):
+            value["queue"].update(items=[], queue_revision=0)
+            value["actions"] = ["enqueue_track"]
+
+        self.queue_corrupt_state = empty
+        self.assertTrue((await self.queue_read(queue_edit=True))["ok"])
+        request = self.enqueue_request()
+        request["args"]["queue_revision"] = 0
+        staged = await self.queue_call("prepare_room_queue", request)
+        self.assertTrue(staged["ok"])
+        self.queue_corrupt_ack = lambda v: v.update(accepted_native=False)
+        sent = request | {"prepare_id": staged["prepare_id"]}
+        result = await self.queue_call("control_room_queue", sent)
+        self.assertEqual(result["outcome"], "unknown")
+        self.assertFalse(result["retry_allowed"])
+        self.assertEqual(await self.queue_call("control_room_queue", sent), result)
+        self.assertEqual(len(self.queue_posts), 2)
+        self.assertEqual(self._writes(), [])
+
+    async def test_enqueue_exact_track_session_and_prepare_binding(self):
+        self.queue_corrupt_state = lambda v: v["actions"].append("enqueue_track")
+        await self.queue_read(queue_edit=True)
+        request = self.enqueue_request()
+        for changed in [
+            {"track_uri": "spotify:album:" + "a" * 22},
+            {"track_uri": "spotify:track:short"},
+            {"track_uri": 5},
+            {"occurrence_id": "0" * 24},
+            {"session_id": "other"},
+            {"queue_revision": 13},
+        ]:
+            bad = request | {"args": request["args"] | changed}
+            self.assertFalse((await self.queue_call("prepare_room_queue", bad))["ok"])
+        for bad in [
+            request | {"action": "play_queue_occurrence"},
+            self.queue_request() | {"action": "enqueue_track"},
+        ]:
+            self.assertFalse((await self.queue_call("prepare_room_queue", bad))["ok"])
+        self.assertEqual(self.queue_posts, [])
+        staged = await self.queue_call("prepare_room_queue", request)
+        self.assertTrue(staged["ok"])
+        request["args"]["track_uri"] = "spotify:track:" + "b" * 22
+        sent = request | {"prepare_id": staged["prepare_id"]}
+        result = await self.queue_call("control_room_queue", sent)
+        self.assertEqual(result["outcome"], "rejected")
+        self.assertEqual(len(self.queue_posts), 1)
+        self.assertEqual(self._writes(), [])
 
     async def _queue_with_processing_delay(self):
         from custom_components.podconnect import room_queue

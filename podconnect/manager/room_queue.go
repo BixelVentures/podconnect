@@ -138,7 +138,8 @@ type roomQueueRead struct {
 	Expires  time.Time
 	Autoplay bool
 	// Tail rows select through the native autoplay preview, by row.
-	Tail map[string]queueSelection
+	Tail        map[string]queueSelection
+	AllowAppend bool
 }
 type roomQueuePrepareRequest struct {
 	Scope  roomTransportScope      `json:"scope"`
@@ -147,6 +148,7 @@ type roomQueuePrepareRequest struct {
 	Queue  queueSelection          `json:"queue"`
 }
 type roomQueuePrepared struct {
+	Append  bool
 	Read    roomQueueRead
 	Native  nativeRoomQueuePrepare
 	Output  outputRoomQueuePrepare
@@ -511,11 +513,19 @@ func roomQueueStateHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	actions := []string{}
 	if routed && display.Kind != "pending" {
-		read := roomQueueRead{n, o.Identity, claim, started.Add(time.Duration(n.Expires) * time.Millisecond), display.Kind == "preview", display.tail}
+		edit := r.Header.Values("X-PodConnect-Queue-Edit")
+		// The new occurrence must fit in the bounded native observation.
+		allowAppend := len(edit) == 1 && edit[0] == "1" && len(values) == 0 && n.Revision < (1<<53)-1 && (len(n.Items) < 20 || !n.Items[19].Queued)
+		read := roomQueueRead{n, o.Identity, claim, started.Add(time.Duration(n.Expires) * time.Millisecond), display.Kind == "preview", display.tail, allowAppend}
 		roomQueueStore.Lock()
 		roomQueueStore.Read = &read
 		roomQueueStore.Unlock()
-		actions = append(actions, "play_queue_occurrence")
+		if !allowAppend || len(n.Items) > 0 {
+			actions = append(actions, "play_queue_occurrence")
+		}
+		if allowAppend {
+			actions = append(actions, "enqueue_track")
+		}
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	queue := map[string]any{"observation_id": n.Observation, "queue_revision": n.Revision, "expires_after_ms": remaining, "items": n.Items, "truncated": n.Truncated}
@@ -582,7 +592,8 @@ func roomQueuePrepareHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request roomQueuePrepareRequest
-	if decodeRoomQueueBody(r, &request) != nil || !validTransportScope(request.Scope) || !queuePositiveDecimal(request.Scope.Homepod) || !validTransportIdentity(request.Native, request.Scope) || !queueOwnerSafe(request.Native) || !queueRouteValid(request.Route, request.Scope.Homepod) {
+	trackURI, err := decodeQueuePrepare(r, &request)
+	if err != nil || !validTransportScope(request.Scope) || !queuePositiveDecimal(request.Scope.Homepod) || !validTransportIdentity(request.Native, request.Scope) || !queueOwnerSafe(request.Native) || !queueRouteValid(request.Route, request.Scope.Homepod) {
 		roomReject(w, "room_queue_prepare", "arguments", "arguments", 400)
 		return
 	}
@@ -606,7 +617,9 @@ func roomQueuePrepareHandler(w http.ResponseWriter, r *http.Request) {
 		stale = "native_owner_changed"
 	case read.Route != request.Route:
 		stale = "route_changed"
-	case !validQueueSelection(request.Queue, read.Native):
+	case trackURI != "" && !read.permitsAppend(request.Queue):
+		stale = "append_not_in_read"
+	case trackURI == "" && !validQueueSelection(request.Queue, read.Native):
 		stale = "selection_not_in_read"
 	default:
 		roomQueueStore.Read = nil // Selected observation is one-use before staging.
@@ -630,7 +643,13 @@ func roomQueuePrepareHandler(w http.ResponseWriter, r *http.Request) {
 	if routed, ok := read.Tail[request.Queue.Occurrence]; ok {
 		selection, autoplay = routed, true
 	}
-	requestBody, _ := json.Marshal(map[string]any{"account_user_id": request.Scope.Account, "target_id": request.Scope.Target, "room_id": request.Scope.Room, "homepod_id": request.Scope.Homepod, "action": "queue", "volume_percent": 0, "queue": selection})
+	nativeBody := map[string]any{"account_user_id": request.Scope.Account, "target_id": request.Scope.Target, "room_id": request.Scope.Room, "homepod_id": request.Scope.Homepod, "action": "queue", "volume_percent": 0, "queue": selection}
+	var echoed any = request.Queue
+	if trackURI != "" {
+		nativeBody["track_uri"] = trackURI
+		echoed = queueAppendSelection{selection.Observation, selection.Session, selection.Revision, trackURI}
+	}
+	requestBody, _ := json.Marshal(nativeBody)
 	started := time.Now()
 	raw, err := roomQueueRPC(ctx, read.Claim.RT.room.Librespot, http.MethodPost, "/player/room_transport/bound-prepare", requestBody, autoplay)
 	var n nativeRoomQueuePrepare
@@ -675,12 +694,12 @@ func roomQueuePrepareHandler(w http.ResponseWriter, r *http.Request) {
 		roomReject(w, "room_queue_prepare", "expired", "expired", 409)
 		return
 	}
-	prepared := roomQueuePrepared{*read, n, o, nativeDeadline}
+	prepared := roomQueuePrepared{trackURI != "", *read, n, o, nativeDeadline}
 	roomQueueStore.Lock()
 	roomQueueStore.Prepared = &prepared
 	roomQueueStore.Unlock()
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, map[string]any{"schema": "podconnect.room_queue_prepare.v1", "ok": true, "purpose": roomQueuePurpose, "prepare_id": n.PrepareID, "native": n.Owner, "route": o.Identity, "queue": request.Queue, "writer_proof": n.Writer, "expires_after_ms": remaining, "physical_result_verified": false})
+	writeJSON(w, map[string]any{"schema": "podconnect.room_queue_prepare.v1", "ok": true, "purpose": roomQueuePurpose, "prepare_id": n.PrepareID, "native": n.Owner, "route": o.Identity, "queue": echoed, "writer_proof": n.Writer, "expires_after_ms": remaining, "physical_result_verified": false})
 }
 
 // supersedeRoomQueue drops any unconsumed queue read and preparation: the
@@ -747,7 +766,12 @@ func roomQueueCommitHandler(w http.ResponseWriter, r *http.Request) {
 		Digest      string                `json:"args_digest"`
 		Physical    bool                  `json:"physical_result_verified"`
 	}
-	accepted := err == nil && queueClosedJSON(raw, &ack) == nil && ack.Schema == "podconnect.native_room_queue_commit.v1" && ack.Accepted && ack.Purpose == roomQueuePurpose && ack.PrepareID == body.PrepareID && ack.Observation == prepared.Native.Queue.Observation && ack.Occurrence == prepared.Native.Queue.Occurrence && ack.Revision == prepared.Native.Queue.Revision && ack.Owner == prepared.Native.Owner && ack.NativeRev == prepared.Native.Revision && ack.Digest == prepared.Native.Digest && !ack.Physical
+	schema, revision := "podconnect.native_room_queue_commit.v1", prepared.Native.Queue.Revision
+	if prepared.Append {
+		schema = "podconnect.native_room_queue_append.v1"
+		revision++
+	}
+	accepted := err == nil && queueClosedJSON(raw, &ack) == nil && ack.Schema == schema && ack.Accepted && ack.Purpose == roomQueuePurpose && ack.PrepareID == body.PrepareID && ack.Observation == prepared.Native.Queue.Observation && ack.Occurrence == prepared.Native.Queue.Occurrence && ack.Revision == revision && ack.Owner == prepared.Native.Owner && ack.NativeRev == prepared.Native.Revision && ack.Digest == prepared.Native.Digest && !ack.Physical
 	outcome := "unknown"
 	if accepted {
 		outcome = "accepted"
