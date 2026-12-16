@@ -1,0 +1,475 @@
+diff --git a/ap/ap.go b/ap/ap.go
+--- a/ap/ap.go
++++ b/ap/ap.go
+@@ -204,6 +204,13 @@
+ 
+ 	return backoff.Retry(func() error {
+ 		err := ap.connect(ctx, creds)
++		var denied *AccesspointLoginError
++		if creds.GetTyp() == pb.AuthenticationType_AUTHENTICATION_STORED_SPOTIFY_CREDENTIALS && errors.As(err, &denied) {
++			switch denied.Message.GetErrorCode() {
++			case pb.ErrorCode_BadCredentials, pb.ErrorCode_CouldNotValidateCredentials, pb.ErrorCode_ExtraVerificationRequired, pb.ErrorCode_PremiumAccountRequired, pb.ErrorCode_TravelRestriction:
++				return backoff.Permanent(err)
++			}
++		}
+ 		if err != nil {
+ 			ap.log.WithError(err).Warnf("failed connecting to accesspoint, retrying")
+ 		}
+diff --git a/daemon/app.go b/daemon/app.go
+--- a/daemon/app.go
++++ b/daemon/app.go
+@@ -60,6 +60,7 @@
+ 	currentAPI       chan ApiRequest
+ 	currentDone      chan struct{}
+ 	playerTransition chan struct{}
++	pendingRestore   chan struct{}
+ 	runCancel        context.CancelFunc
+ 	closed           bool
+ 	closeOnce        sync.Once
+@@ -211,6 +212,7 @@
+ 	app.closeOnce.Do(func() {
+ 		app.ownerMu.Lock()
+ 		app.closed = true
++		app.cancelRestoreLocked()
+ 		if app.runCancel != nil {
+ 			app.runCancel()
+ 		}
+@@ -264,6 +266,10 @@
+ // Only a new Zeroconf user supplies credentials that should be persisted.
+ // Boot and explicit logout keep their own restoration policy.
+ func (app *App) transitionAppPlayer(ctx context.Context, expected *AppPlayer, incoming bool, create func(context.Context) (*AppPlayer, error)) (<-chan struct{}, error) {
++	return app.transitionOwnedPlayer(ctx, expected, incoming, nil, create)
++}
++
++func (app *App) transitionOwnedPlayer(ctx context.Context, expected *AppPlayer, incoming bool, ticket chan struct{}, create func(context.Context) (*AppPlayer, error)) (<-chan struct{}, error) {
+ 	for {
+ 		app.ownerMu.Lock()
+ 		if app.closed || ctx.Err() != nil {
+@@ -278,6 +284,10 @@
+ 			case <-ctx.Done():
+ 				return nil, ctx.Err()
+ 			}
++		}
++		if ticket != nil && (app.pendingRestore != ticket || app.currentPlayer != nil) {
++			app.ownerMu.Unlock()
++			return nil, nil
+ 		}
+ 		if expected != nil && app.currentPlayer != expected {
+ 			app.ownerMu.Unlock()
+@@ -316,6 +326,9 @@
+ 				return nil, fmt.Errorf("daemon is closing")
+ 			}
+ 		}
++		if ticket == nil {
++			app.cancelRestoreLocked()
++		}
+ 		old := app.detachCurrentPlayerLocked()
+ 		if app.zeroconf != nil {
+ 			app.zeroconf.SetCurrentUser("")
+@@ -341,7 +354,9 @@
+ 				return nil, fmt.Errorf("daemon is closing")
+ 			}
+ 		}
+-		if !incoming {
++		// A dealer logout differs from ordinary stop/transfer retirement.
++		signedOut := expected != nil && expected.explicitLogout.Load() && app.cfg.Credentials.Type == "zeroconf"
++		if !incoming && !signedOut {
+ 			next, err = create(ctx)
+ 		}
+ 		app.ownerMu.Lock()
+@@ -466,16 +481,15 @@
+ 
+ func (app *App) runZeroconf(ctx context.Context) error {
+ 	return app.withAppPlayer(ctx, func(ctx context.Context) (*AppPlayer, error) {
+-		if app.cfg.Credentials.Zeroconf.PersistCredentials && len(app.state.Credentials.Data) > 0 {
+-			app.log.WithField("username", librespot.ObfuscateUsername(app.state.Credentials.Username)).
+-				Infof("loading previously persisted zeroconf credentials")
+-			return app.newAppPlayer(ctx, session.StoredCredentials{
+-				Username: app.state.Credentials.Username,
+-				Data:     app.state.Credentials.Data,
+-			})
+-		}
+-
+-		return nil, nil
++		return app.restoreStored(ctx, func(ctx context.Context, creds session.StoredCredentials) (*AppPlayer, error) {
++			p, err := app.newAppPlayer(ctx, creds)
++			if err == nil && p.sess.Username() != creds.Username {
++				p.Close()
++				app.log.Warn("stored Spotify login identity mismatch; waiting for pairing")
++				return nil, nil
++			}
++			return p, err
++		})
+ 	})
+ }
+ 
+diff --git a/daemon/player.go b/daemon/player.go
+--- a/daemon/player.go
++++ b/daemon/player.go
+@@ -13,6 +13,7 @@
+ 	"strconv"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/devgianlu/go-librespot/mpris"
+@@ -65,8 +66,9 @@
+ 	app                              *App
+ 	sess                             *session.Session
+ 
+-	stop   chan struct{}
+-	logout chan *AppPlayer
++	stop           chan struct{}
++	logout         chan *AppPlayer
++	explicitLogout atomic.Bool
+ 
+ 	player            *player.Player
+ 	initialVolumeOnce sync.Once
+@@ -212,6 +214,7 @@
+ 		// this should happen only with zeroconf enabled
+ 		p.app.log.WithField("username", librespot.ObfuscateUsername(p.sess.Username())).
+ 			Debugf("requested logout out")
++		p.explicitLogout.Store(true)
+ 		p.logout <- p
+ 	} else if strings.HasPrefix(msg.Uri, "hm://connect-state/v1/cluster") {
+ 		var clusterUpdate connectpb.ClusterUpdate
+diff --git a/daemon/stored_recovery.go b/daemon/stored_recovery.go
+new file mode 100644
+--- /dev/null
++++ b/daemon/stored_recovery.go
+@@ -0,0 +1,117 @@
++package daemon
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"io"
++	"net"
++	"syscall"
++	"time"
++
++	"github.com/devgianlu/go-librespot/ap"
++	"github.com/devgianlu/go-librespot/login5"
++	pb "github.com/devgianlu/go-librespot/proto/spotify/login5/v3"
++	"github.com/devgianlu/go-librespot/session"
++)
++
++// Only an actual failed stored login can start recovery. An API 204, an
++// unsolicited blob, a command failure and a login refusal never start it.
++func (app *App) restoreStored(ctx context.Context, create func(context.Context, session.StoredCredentials) (*AppPlayer, error)) (*AppPlayer, error) {
++	saved := app.state.Credentials
++	if !app.cfg.Credentials.Zeroconf.PersistCredentials || saved.Username == "" || len(saved.Data) == 0 {
++		return nil, nil
++	}
++	creds := session.StoredCredentials{Username: saved.Username, Data: bytes.Clone(saved.Data)}
++	attempt := func(ctx context.Context) (*AppPlayer, error) {
++		if !app.cfg.Credentials.Zeroconf.PersistCredentials || app.state.Credentials.Username != creds.Username || !bytes.Equal(app.state.Credentials.Data, creds.Data) {
++			return nil, nil
++		}
++		loginCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
++		defer cancel()
++		return create(loginCtx, creds)
++	}
++	p, err := attempt(ctx)
++	if err == nil || ctx.Err() != nil {
++		return p, err
++	}
++	if !temporaryStoredLogin(err) {
++		var login *login5.LoginError
++		var access *ap.AccesspointLoginError
++		if errors.As(err, &login) || errors.As(err, &access) {
++			// Keep discovery alive for deliberate re-pairing. Never hammer a
++			// rejected account by restarting the daemon on a bad boot login.
++			app.log.Warn("stored Spotify login rejected; waiting for pairing")
++			return nil, nil
++		}
++		// An unclassified response (for example HTTP 429 from the client-token
++		// endpoint) is not permission to retry. Returning it at boot would
++		// restart the process and bypass this recovery budget.
++		app.log.Warn("stored Spotify login unavailable; waiting for pairing")
++		return nil, nil
++	}
++	app.ownerMu.Lock()
++	defer app.ownerMu.Unlock()
++	if app.closed || ctx.Err() != nil {
++		return nil, err
++	}
++	ticket := make(chan struct{})
++	app.pendingRestore = ticket
++	app.log.Warn("stored Spotify login temporarily unavailable; scheduling recovery")
++	go app.retryStored(ctx, ticket, attempt)
++	return nil, nil
++}
++
++func temporaryStoredLogin(err error) bool {
++	var login *login5.LoginError
++	if errors.As(err, &login) {
++		return login.Code == pb.LoginError_TIMEOUT || login.Code == pb.LoginError_TRY_AGAIN_LATER
++	}
++	var network net.Error
++	return (errors.As(err, &network) && network.Timeout()) || errors.Is(err, io.ErrUnexpectedEOF) ||
++		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
++		errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH)
++}
++
++func (app *App) cancelRestoreLocked() {
++	if app.pendingRestore != nil {
++		close(app.pendingRestore)
++		app.pendingRestore = nil
++	}
++}
++
++func (app *App) retryStored(ctx context.Context, ticket chan struct{}, attempt func(context.Context) (*AppPlayer, error)) {
++	defer func() {
++		app.ownerMu.Lock()
++		defer app.ownerMu.Unlock()
++		if app.pendingRestore == ticket {
++			app.cancelRestoreLocked()
++		}
++	}()
++	// Do not hold a player transition during backoff. The next successful
++	// pairing supersedes this exact ticket, even if its owner later retires.
++	for _, delay := range []time.Duration{2 * time.Second, 8 * time.Second, 30 * time.Second, 2 * time.Minute} {
++		select {
++		case <-ctx.Done():
++			return
++		case <-ticket:
++			return
++		case <-time.After(delay):
++		}
++		_, err := app.transitionOwnedPlayer(ctx, nil, false, ticket, func(ctx context.Context) (*AppPlayer, error) {
++			p, err := attempt(ctx)
++			if p != nil && err == nil {
++				// An automatic re-login is not a new volume or play intent.
++				p.initialVolumeOnce.Do(func() {})
++			}
++			return p, err
++		})
++		if err == nil || ctx.Err() != nil {
++			return
++		}
++		if !temporaryStoredLogin(err) {
++			break
++		}
++	}
++	app.log.Warn("stored Spotify login unavailable; waiting for pairing")
++}
+diff --git a/daemon/stored_recovery_test.go b/daemon/stored_recovery_test.go
+new file mode 100644
+--- /dev/null
++++ b/daemon/stored_recovery_test.go
+@@ -0,0 +1,124 @@
++package daemon
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"syscall"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	librespot "github.com/devgianlu/go-librespot"
++	"github.com/devgianlu/go-librespot/login5"
++	pb "github.com/devgianlu/go-librespot/proto/spotify/login5/v3"
++	"github.com/devgianlu/go-librespot/session"
++)
++
++func recoveryApp() *App {
++	app := &App{cfg: &Config{}, log: &librespot.NullLogger{}, state: &librespot.AppState{}}
++	app.cfg.Credentials.Type = "zeroconf"
++	app.cfg.Credentials.Zeroconf.PersistCredentials = true
++	app.state.Credentials.Username = "same"
++	app.state.Credentials.Data = []byte{1}
++	return app
++}
++
++func TestStoredRecovery(t *testing.T) {
++	reject := &login5.LoginError{Code: pb.LoginError_INVALID_CREDENTIALS}
++	for _, scenario := range []string{"success", "cancel during retry", "exhausted", "refused", "rate limited", "client token rejected", "refused later", "explicit logout", "new owner", "rejected pairing", "credentials changed", "shutdown", "unpaired", "no persistence"} {
++		t.Run(scenario, func(t *testing.T) {
++			synctest.Test(t, func(t *testing.T) {
++				ctx, cancel := context.WithCancel(context.Background())
++				defer cancel()
++				app := recoveryApp()
++				defer app.Close()
++				old := &AppPlayer{app: app, stop: make(chan struct{}, 1)}
++				app.currentPlayer = old
++				switch scenario {
++				case "explicit logout":
++					old.explicitLogout.Store(true)
++				case "unpaired":
++					app.state.Credentials.Data = nil
++				case "no persistence":
++					app.cfg.Credentials.Zeroconf.PersistCredentials = false
++				}
++				var candidate *AppPlayer
++				var times []time.Duration
++				start := time.Now()
++				create := func(ctx context.Context, creds session.StoredCredentials) (*AppPlayer, error) {
++					times = append(times, time.Since(start))
++					if !old.aliasRetired || app.currentPlayer != nil || creds.Username != "same" || len(creds.Data) != 1 || creds.Data[0] != 1 {
++						t.Errorf("recovery crossed owner boundary")
++					}
++					if scenario == "refused" || (scenario == "refused later" && len(times) > 1) {
++						return nil, reject
++					}
++					if scenario == "client token rejected" {
++						return nil, fmt.Errorf("failed obtaining client token: invalid status code from clienttoken: 429")
++					}
++					if scenario == "rate limited" {
++						return nil, &login5.LoginError{Code: pb.LoginError_TOO_MANY_ATTEMPTS}
++					}
++					if len(times) == 1 || scenario == "exhausted" {
++						return nil, fmt.Errorf("transient: %w", syscall.ECONNRESET)
++					}
++					if scenario == "cancel during retry" {
++						candidate = &AppPlayer{app: app, stop: make(chan struct{}, 1)}
++						cancel()
++						return candidate, nil
++					}
++					// Exercise successful end of retry loop without a live session or output.
++					return nil, nil
++				}
++				_, err := app.replaceAppPlayer(ctx, old, func(ctx context.Context) (*AppPlayer, error) { return app.restoreStored(ctx, create) })
++				if err != nil {
++					t.Fatal(err)
++				}
++				synctest.Wait()
++				expected := 2
++				switch scenario {
++				case "explicit logout", "unpaired", "no persistence":
++					expected = 0
++				case "refused", "rate limited", "client token rejected":
++					expected = 1
++				case "exhausted":
++					expected = 5
++				case "new owner":
++					_, err = app.replaceAppPlayer(ctx, nil, func(context.Context) (*AppPlayer, error) { return nil, nil })
++					if err != nil {
++						t.Fatal(err)
++					}
++					expected = 1
++				case "credentials changed":
++					app.ownerMu.Lock()
++					app.state.Credentials.Data[0] = 9
++					app.ownerMu.Unlock()
++					expected = 1
++				case "rejected pairing":
++					_, err = app.transitionAppPlayer(ctx, nil, true, func(context.Context) (*AppPlayer, error) { return nil, reject })
++					if !errors.Is(err, reject) {
++						t.Fatal(err)
++					}
++				case "shutdown":
++					_ = app.Close()
++					expected = 1
++				}
++				time.Sleep(5 * time.Minute)
++				synctest.Wait()
++				if len(times) != expected || app.currentPlayer != nil || app.currentAPI != nil || app.openedWriterOwner != nil || app.pendingRestore != nil {
++					t.Fatalf("got attempts %v want %d or leaked recovery state", times, expected)
++				}
++				if scenario == "cancel during retry" {
++					if candidate == nil || !candidate.aliasRetired {
++						t.Fatal("unpublished candidate leaked")
++					}
++					candidate.initialVolumeOnce.Do(func() { t.Error("initial volume still armed on automatic recovery") })
++				}
++				if expected == 5 && fmt.Sprint(times) != "[0s 2s 10s 40s 2m40s]" {
++					t.Errorf("unexpected backoff %v", times)
++				}
++			})
++		})
++	}
++}
+diff --git a/session/client_token.go b/session/client_token.go
+--- a/session/client_token.go
++++ b/session/client_token.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"bytes"
++	"context"
+ 	"fmt"
+ 	"io"
+ 	"net/http"
+@@ -13,7 +14,7 @@
+ 	"google.golang.org/protobuf/proto"
+ )
+ 
+-func retrieveClientToken(c *http.Client, deviceId string) (string, error) {
++func retrieveClientToken(ctx context.Context, c *http.Client, deviceId string) (string, error) {
+ 	body, err := proto.Marshal(&pbhttp.ClientTokenRequest{
+ 		RequestType: pbhttp.ClientTokenRequestType_REQUEST_CLIENT_DATA_REQUEST,
+ 		Request: &pbhttp.ClientTokenRequest_ClientData{
+@@ -38,7 +39,7 @@
+ 		return "", fmt.Errorf("invalid clienttoken url: %w", err)
+ 	}
+ 
+-	resp, err := c.Do(&http.Request{
++	resp, err := c.Do((&http.Request{
+ 		Method: "POST",
+ 		URL:    reqUrl,
+ 		Header: http.Header{
+@@ -46,7 +47,7 @@
+ 			"User-Agent": []string{librespot.UserAgent()},
+ 		},
+ 		Body: io.NopCloser(bytes.NewReader(body)),
+-	})
++	}).WithContext(ctx))
+ 	if err != nil {
+ 		return "", fmt.Errorf("failed requesting clienttoken: %w", err)
+ 	}
+diff --git a/session/session.go b/session/session.go
+--- a/session/session.go
++++ b/session/session.go
+@@ -68,12 +68,12 @@
+ 	// use provided client token or retrieve a new one
+ 	if len(opts.ClientToken) == 0 {
+ 		var err error
+-		s.clientToken, err = retrieveClientToken(s.client, s.deviceId)
++		s.clientToken, err = retrieveClientToken(ctx, s.client, s.deviceId)
+ 		if err != nil {
+ 			return nil, fmt.Errorf("failed obtaining client token: %w", err)
+ 		}
+ 
+-		opts.Log.Debugf("obtained new client token: %s", s.clientToken)
++		opts.Log.Debugf("obtained new client token")
+ 	} else {
+ 		s.clientToken = opts.ClientToken
+ 	}
+@@ -94,6 +94,14 @@
+ 		return nil, fmt.Errorf("failed getting accesspoint from resolver: %w", err)
+ 	}
+ 	s.ap = ap.NewAccesspoint(opts.Log, apAddr, s.deviceId)
++	// A failed stored login must not leave an AP connection behind on
++	// any retry path, including failures after login5 has succeeded.
++	owned := false
++	defer func() {
++		if !owned {
++			s.ap.Close()
++		}
++	}()
+ 
+ 	// authenticate with the accesspoint using the proper credentials
+ 	switch creds := opts.Credentials.(type) {
+@@ -177,8 +185,6 @@
+ 		Username: s.ap.Username(),
+ 		Data:     s.ap.StoredCredentials(),
+ 	}); err != nil {
+-		// The AP connection succeeded, but no Session will be returned to its owner.
+-		s.ap.Close()
+ 		return nil, fmt.Errorf("failed authenticating with login5: %w", err)
+ 	}
+ 
+@@ -208,6 +214,7 @@
+ 		return nil, fmt.Errorf("failed initializing event sender: %w", err)
+ 	}
+ 
++	owned = true
+ 	return &s, nil
+ }
+ 
