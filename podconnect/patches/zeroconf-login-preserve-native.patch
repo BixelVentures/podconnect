@@ -1,0 +1,387 @@
+diff --git a/daemon/app.go b/daemon/app.go
+--- a/daemon/app.go
++++ b/daemon/app.go
+@@ -258,6 +258,12 @@
+ // mutex over authentication, writer join or C retirement. Close seals publication
+ // and joins this same transition, including a prepared but unpublished player.
+ func (app *App) replaceAppPlayer(ctx context.Context, expected *AppPlayer, create func(context.Context) (*AppPlayer, error)) (<-chan struct{}, error) {
++	return app.transitionAppPlayer(ctx, expected, false, create)
++}
++
++// Only a new Zeroconf user supplies credentials that should be persisted.
++// Boot and explicit logout keep their own restoration policy.
++func (app *App) transitionAppPlayer(ctx context.Context, expected *AppPlayer, incoming bool, create func(context.Context) (*AppPlayer, error)) (<-chan struct{}, error) {
+ 	for {
+ 		app.ownerMu.Lock()
+ 		if app.closed || ctx.Err() != nil {
+@@ -279,17 +285,42 @@
+ 		}
+ 		done := make(chan struct{})
+ 		app.playerTransition = done
+-		old := app.detachCurrentPlayerLocked()
+-		if app.zeroconf != nil {
+-			app.zeroconf.SetCurrentUser("")
+-		}
+-		app.ownerMu.Unlock()
+ 		defer func() {
+ 			app.ownerMu.Lock()
+ 			app.playerTransition = nil
+ 			close(done)
+ 			app.ownerMu.Unlock()
+ 		}()
++		var next *AppPlayer
++		var err error
++		published := false
++		defer func() {
++			if next != nil && !published {
++				next.Close()
++			}
++		}()
++		if incoming {
++			// Prepare without starting the dealer or opening an output. Until
++			// authentication succeeds, only the incumbent owns API and audio.
++			app.ownerMu.Unlock()
++			next, err = create(ctx)
++			if err != nil {
++				return nil, err
++			}
++			if next == nil {
++				return nil, ErrNoSession
++			}
++			app.ownerMu.Lock()
++			if app.closed || ctx.Err() != nil {
++				app.ownerMu.Unlock()
++				return nil, fmt.Errorf("daemon is closing")
++			}
++		}
++		old := app.detachCurrentPlayerLocked()
++		if app.zeroconf != nil {
++			app.zeroconf.SetCurrentUser("")
++		}
++		app.ownerMu.Unlock()
+ 		if old != nil {
+ 			old.Close()
+ 		}
+@@ -310,13 +341,12 @@
+ 				return nil, fmt.Errorf("daemon is closing")
+ 			}
+ 		}
+-		next, err := create(ctx)
++		if !incoming {
++			next, err = create(ctx)
++		}
+ 		app.ownerMu.Lock()
+ 		if app.closed || ctx.Err() != nil || err != nil {
+ 			app.ownerMu.Unlock()
+-			if next != nil {
+-				next.Close()
+-			}
+ 			if err != nil {
+ 				return nil, err
+ 			}
+@@ -324,7 +354,16 @@
+ 		}
+ 		var runDone chan struct{}
+ 		if next != nil {
++			published = true
+ 			app.currentPlayer = next
++			if incoming && app.cfg.Credentials.Zeroconf.PersistCredentials {
++				// Only the authenticated session supplies the identity, never the request.
++				app.state.Credentials.Username = next.sess.Username()
++				app.state.Credentials.Data = next.sess.StoredCredentials()
++				if err := app.persistState(); err != nil {
++					app.log.WithError(err).Errorf("failed persisting zeroconf credentials")
++				}
++			}
+ 			app.currentAPI = make(chan ApiRequest)
+ 			app.currentDone = make(chan struct{})
+ 			apiCh := app.currentAPI
+@@ -527,19 +566,8 @@
+ 	}()
+ 
+ 	return z.Serve(func(req zeroconf.NewUserRequest) bool {
+-		_, err := app.replaceAppPlayer(ctx, nil, func(ctx context.Context) (*AppPlayer, error) {
+-			next, err := app.newAppPlayer(ctx, session.BlobCredentials{Username: req.Username, Blob: req.AuthBlob})
+-			if err != nil {
+-				return nil, err
+-			}
+-			if app.cfg.Credentials.Zeroconf.PersistCredentials {
+-				app.state.Credentials.Username = next.sess.Username()
+-				app.state.Credentials.Data = next.sess.StoredCredentials()
+-				if err := app.persistState(); err != nil {
+-					app.log.WithError(err).Errorf("failed persisting zeroconf credentials")
+-				}
+-			}
+-			return next, nil
++		_, err := app.transitionAppPlayer(ctx, nil, true, func(ctx context.Context) (*AppPlayer, error) {
++			return app.newAppPlayer(ctx, session.BlobCredentials{Username: req.Username, Blob: req.AuthBlob})
+ 		})
+ 		if err != nil {
+ 			app.log.WithError(err).WithField("username", librespot.ObfuscateUsername(req.Username)).Errorf("failed creating new session from %s", req.DeviceName)
+diff --git a/session/session.go b/session/session.go
+--- a/session/session.go
++++ b/session/session.go
+@@ -177,6 +177,8 @@
+ 		Username: s.ap.Username(),
+ 		Data:     s.ap.StoredCredentials(),
+ 	}); err != nil {
++		// The AP connection succeeded, but no Session will be returned to its owner.
++		s.ap.Close()
+ 		return nil, fmt.Errorf("failed authenticating with login5: %w", err)
+ 	}
+ 
+diff --git a/zeroconf/zeroconf.go b/zeroconf/zeroconf.go
+--- a/zeroconf/zeroconf.go
++++ b/zeroconf/zeroconf.go
+@@ -223,11 +223,14 @@
+ 
+ 	decrypted := make([]byte, len(encrypted))
+ 	cipher.NewCTR(bc, iv).XORKeyStream(decrypted, encrypted)
+-
++	return z.dispatchAddUser(writer, username, deviceName, decrypted)
++}
++
++func (z *Zeroconf) dispatchAddUser(writer http.ResponseWriter, username, deviceName string, decrypted []byte) error {
+ 	z.userLock.Lock()
+ 
+ 	// check if we are authenticating the same user that is holding the session
+-	if z.currentUser == username || z.authenticatingUser == username {
++	if z.currentUser == username {
+ 		z.userLock.Unlock()
+ 
+ 		writer.WriteHeader(http.StatusOK)
+@@ -241,7 +244,7 @@
+ 	if z.authenticatingUser != "" {
+ 		z.userLock.Unlock()
+ 
+-		z.log.Debug("zeroconf is authenticating another user")
++		z.log.Debug("zeroconf authentication already in progress")
+ 		writer.WriteHeader(http.StatusForbidden)
+ 		return nil
+ 	}
+@@ -262,7 +265,7 @@
+ 	res := <-resChan
+ 
+ 	z.userLock.Lock()
+-	if !res {
++	if !res || z.currentUser == "" {
+ 		z.authenticatingUser = ""
+ 		z.userLock.Unlock()
+ 
+@@ -272,9 +275,9 @@
+ 		return nil
+ 	}
+ 
+-	// update user holding the session
++	// The daemon has already published the authenticated canonical user.
++	// A request name must not overwrite it or resurrect a concurrent logout.
+ 	z.authenticatingUser = ""
+-	z.currentUser = username
+ 	z.userLock.Unlock()
+ 
+ 	z.log.WithField("username", librespot.ObfuscateUsername(username)).
+diff --git a/daemon/login_failure_regression_test.go b/daemon/login_failure_regression_test.go
+new file mode 100644
+--- /dev/null
++++ b/daemon/login_failure_regression_test.go
+@@ -0,0 +1,150 @@
++package daemon
++
++import (
++	"context"
++	"errors"
++	"net/http/httptest"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	librespot "github.com/devgianlu/go-librespot"
++	"github.com/devgianlu/go-librespot/login5"
++	"github.com/devgianlu/go-librespot/output"
++	"github.com/devgianlu/go-librespot/player"
++	pb "github.com/devgianlu/go-librespot/proto/spotify/login5/v3"
++)
++
++// A real in-memory /status request. No listener and no provider.
++type inertLoginServer struct{ *ConcreteApiServer }
++
++func (s inertLoginServer) Close() error { return nil }
++
++func TestRejectedZeroconfKeepsPriorSession(t *testing.T) {
++	server := inertLoginServer{&ConcreteApiServer{requests: make(chan ApiRequest)}}
++	app := &App{cfg: &Config{}, server: server, state: &librespot.AppState{}}
++	app.cfg.Credentials.Zeroconf.PersistCredentials = true
++	app.state.Credentials.Username = "incumbent"
++	old := &AppPlayer{app: app, stop: make(chan struct{}, 1)}
++	api, done := make(chan ApiRequest), make(chan struct{})
++	app.currentPlayer, app.currentAPI, app.currentDone = old, api, done
++	app.openedWriterOwner = old
++	t.Cleanup(func() { _ = app.Close() })
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	go app.forwardAPI(ctx)
++	go func() {
++		for {
++			select {
++			case req := <-api:
++				req.Reply(&ApiResponseStatus{}, nil)
++			case <-ctx.Done():
++				return
++			}
++		}
++	}()
++	status := func() int {
++		out := httptest.NewRecorder()
++		server.handleStatus(out, httptest.NewRequest("GET", "/status", nil))
++		return out.Code
++	}
++	if got := status(); got != 200 {
++		t.Fatalf("before pairing /status=%d", got)
++	}
++	reject := &login5.LoginError{Code: pb.LoginError_INVALID_CREDENTIALS}
++	_, err := app.transitionAppPlayer(context.Background(), nil, true, func(context.Context) (*AppPlayer, error) {
++		if status() != 200 || app.currentPlayer != old || app.currentAPI != api || old.aliasRetired {
++			t.Fatal("incoming login compromised the incumbent before authentication")
++		}
++		return nil, reject
++	})
++	if !errors.Is(err, reject) {
++		t.Fatalf("wrong candidate rejection: %v", err)
++	}
++	if got := status(); got != 200 {
++		t.Errorf("incumbent /status changed from 200 to %d", got)
++	}
++	if app.state.Credentials.Username != "incumbent" {
++		t.Fatal("rejected candidate changed credentials")
++	}
++	doneClosed := false
++	select {
++	case <-done:
++		doneClosed = true
++	default:
++	}
++	if app.currentPlayer != old || app.currentAPI != api || doneClosed || old.aliasRetired || app.openedWriterOwner != old {
++		t.Fatalf("%v: incumbent=%t api=%t priorDoneClosed=%t priorRetired=%t", err, app.currentPlayer == old, app.currentAPI == api, doneClosed, old.aliasRetired)
++	}
++}
++
++func TestZeroconfShutdownDuringCandidateCreation(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	app := &App{cfg: &Config{}, state: &librespot.AppState{}, runCancel: cancel}
++	app.cfg.Credentials.Zeroconf.PersistCredentials = true
++	app.state.Credentials.Username = "prior"
++	var opened atomic.Int32
++	idle := func() *AppPlayer {
++		worker, err := player.NewPlayer(&player.Options{Log: &librespot.NullLogger{}, AudioBackend: "pipe", AudioOutputPipeFormat: "s16le",
++			WithNewOutput: func(func() (output.Output, error)) (output.Output, error) {
++				opened.Add(1)
++				return nil, errors.New("no output")
++			}})
++		if err != nil {
++			t.Fatal(err)
++		}
++		p := &AppPlayer{app: app, player: worker, stop: make(chan struct{}, 1)}
++		t.Cleanup(p.Close)
++		return p
++	}
++	old, prepared := idle(), idle()
++	app.currentPlayer, app.currentAPI, app.currentDone = old, make(chan ApiRequest), make(chan struct{})
++	entered := make(chan struct{})
++	login := make(chan error, 1)
++	go func() {
++		_, err := app.transitionAppPlayer(ctx, nil, true, func(ctx context.Context) (*AppPlayer, error) {
++			close(entered)
++			<-ctx.Done()
++			return prepared, nil
++		})
++		login <- err
++	}()
++	<-entered
++	if old.player.Closed() || old.aliasRetired || app.currentPlayer != old ||
++		app.openedWriterOwner != nil || opened.Load() != 0 {
++		t.Fatal("preparation retired or took over audio from the current user")
++	}
++	if err := app.Close(); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case err := <-login:
++		if err == nil {
++			t.Fatal("closed app accepted new user")
++		}
++	case <-time.After(time.Second):
++		t.Fatal("pending login escaped shutdown")
++	}
++	if app.currentPlayer != nil || app.currentAPI != nil || !old.player.Closed() || !prepared.player.Closed() ||
++		app.state.Credentials.Username != "prior" || opened.Load() != 0 || app.openedWriterOwner != nil {
++		t.Fatal("shutdown published the candidate, stored credentials, opened output or leaked a worker")
++	}
++}
++
++func TestExplicitLogoutDoesNotRevivePriorUserWhenRestoreFails(t *testing.T) {
++	app := &App{}
++	old := &AppPlayer{app: app, stop: make(chan struct{}, 1)}
++	app.currentPlayer, app.currentAPI, app.currentDone = old, make(chan ApiRequest), make(chan struct{})
++	defer app.Close()
++	fail := errors.New("restore unavailable")
++	_, err := app.replaceAppPlayer(context.Background(), old, func(context.Context) (*AppPlayer, error) {
++		if !old.aliasRetired || app.currentPlayer != nil || app.currentAPI != nil {
++			t.Fatal("logged out owner still published")
++		}
++		return nil, fail
++	})
++	if !errors.Is(err, fail) || app.currentPlayer != nil || app.currentAPI != nil {
++		t.Fatal("logout returned prior user")
++	}
++}
+diff --git a/zeroconf/add_user_session_test.go b/zeroconf/add_user_session_test.go
+new file mode 100644
+--- /dev/null
++++ b/zeroconf/add_user_session_test.go
+@@ -0,0 +1,45 @@
++package zeroconf
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	librespot "github.com/devgianlu/go-librespot"
++)
++
++func TestZeroconfPairingOnlyAcknowledgesPublishedUsers(t *testing.T) {
++	z := &Zeroconf{log: &librespot.NullLogger{}, reqsChan: make(chan NewUserRequest)}
++	z.SetCurrentUser("prior")
++	pair := func() int {
++		w := httptest.NewRecorder()
++		if err := z.dispatchAddUser(w, "request-alias", "test", nil); err != nil {
++			t.Error(err)
++		}
++		return w.Code
++	}
++	result := make(chan int, 1)
++	go func() { result <- pair() }()
++	pending := <-z.reqsChan
++	if got := pair(); got != http.StatusForbidden {
++		t.Errorf("pending request acknowledged before authentication: %d", got)
++	}
++	pending.result <- false
++	if got := <-result; got != http.StatusForbidden || z.currentUser != "prior" {
++		t.Fatal("rejected request changed owner")
++	}
++	go func() { result <- pair() }()
++	pending = <-z.reqsChan
++	z.SetCurrentUser("authenticated-id")
++	pending.result <- true
++	if got := <-result; got != http.StatusOK || z.currentUser != "authenticated-id" {
++		t.Fatal("request alias overwrote authenticated owner")
++	}
++	go func() { result <- pair() }()
++	pending = <-z.reqsChan
++	z.SetCurrentUser("")
++	pending.result <- true
++	if got := <-result; got != http.StatusForbidden || z.currentUser != "" {
++		t.Fatal("late result acknowledged a logged out user")
++	}
++}

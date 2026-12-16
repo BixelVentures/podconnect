@@ -151,6 +151,8 @@ RUN git clone --depth 1 --branch "${GO_LIBRESPOT_VERSION}" https://github.com/de
   && git apply /patches/context-tail-autoplay-native.patch \
   && git apply --check /patches/context-tail-autoplay-native-tests.patch \
   && git apply /patches/context-tail-autoplay-native-tests.patch \
+  && git apply --check /patches/zeroconf-login-preserve-native.patch \
+  && git apply /patches/zeroconf-login-preserve-native.patch \
   && go test ./ap ./daemon ./player ./output ./tracks ./audio ./session ./zeroconf ./spclient ./vorbis \
   && go build -trimpath -ldflags="-s -w" -o /go-librespot ./cmd/daemon
 

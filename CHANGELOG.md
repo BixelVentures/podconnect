@@ -1,3 +1,8 @@
+## Speakers 0.26.134 — Et afvist login afbryder ikke Spotify
+
+- Hvis Spotify afviser et nyt login fra en telefon, beholder højttaleren sin nuværende forbindelse. Et kontoskift træder først i kraft efter godkendelse.
+- Et mislykket forsøg gemmer ingen nye loginoplysninger og starter ingen musik. En allerede mistet forbindelse kræver stadig en ny, godkendt tilslutning.
+
 ## Speakers 0.26.133 / Control 0.10.62 — afbrudte forbindelser og pause
 
 - Hvis højttaleren mister forbindelsen under en pause, kan PodView tilbyde Fortsæt i op til 30 minutter. Det kræver samme konto, nummer og højttaler, en ledig Spotify-konto og et nyt tryk. Kun nummeret og positionen bevares. Musik starter aldrig af sig selv ved denne gendannelse.
