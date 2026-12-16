@@ -209,6 +209,13 @@ def decide(
     """None when allowed, else the refusal reason (a translation key)."""
     if rules is None:
         return None
+    if action == "enqueue_track":
+        # Adding a specific track to this room's queue needs both grants.
+        if rules["other_account_guard"] and account == "other":
+            return OTHER_ACCOUNT
+        return decide(rules, room_id, "play_track") or decide(
+            rules, room_id, "play_queue_occurrence"
+        )
     wanted = rule_action(action)
     if wanted is None:
         return None

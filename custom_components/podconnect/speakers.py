@@ -78,6 +78,7 @@ class SpeakersClient:
         room_read_reason: bool = False,
         queue_metadata: bool = False,
         queue_autoplay: bool = False,
+        queue_edit: bool = False,
         playback_cursor: str | None = None,
     ):
         headers = {"Accept": "application/json"}
@@ -86,6 +87,8 @@ class SpeakersClient:
             headers["Cache-Control"] = "no-store"
         if queue_metadata:
             headers["X-Podconnect-Queue-Metadata"] = "1"
+        if queue_edit:
+            headers["X-PodConnect-Queue-Edit"] = "1"
         if queue_autoplay:
             headers["X-Podconnect-Queue-Autoplay"] = "1"
         try:
@@ -744,12 +747,13 @@ class SpeakersClient:
             budget=7,
         )
 
-    async def room_queue_state(self, scope, *, autoplay_preview=False):
+    async def room_queue_state(self, scope, *, autoplay_preview=False, queue_edit=False):
         return await self._request(
             "GET",
             "/api/room-queue/state?" + urlencode(scope),
             queue_metadata=True,
             queue_autoplay=autoplay_preview,
+            queue_edit=queue_edit,
         )
 
     async def prepare_room_queue(self, scope, native, route, queue):

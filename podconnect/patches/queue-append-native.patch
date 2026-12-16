@@ -1,0 +1,570 @@
+diff --git a/daemon/autoplay_preview.go b/daemon/autoplay_preview.go
+--- a/daemon/autoplay_preview.go
++++ b/daemon/autoplay_preview.go
+@@ -268,7 +268,7 @@
+ func (p *AppPlayer) prepareAutoplaySelection(parent context.Context, request roomTransportPrepareRequest) (any, error) {
+ 	ctx, cancel := queueOperationContext(parent, request.Context)
+ 	defer cancel()
+-	if request.Action != "queue" || request.VolumePercent != 0 || request.PositionMS != nil ||
++	if request.TrackURI != "" || request.Action != "queue" || request.VolumePercent != 0 || request.PositionMS != nil ||
+ 		request.OptionsRoute != nil || request.ExpectedReleaseOwner != nil ||
+ 		!validOptionArguments(request.Action, request.ShuffleEnabled, request.RepeatMode) || !validQueueSelection(request.Queue) {
+ 		return nil, ErrBadRequest
+@@ -289,7 +289,7 @@
+ 	preview.choice = nil
+ 	for _, item := range observed.Snapshot.Items {
+ 		if item.ID == selection.OccurrenceID {
+-			return p.prepareBoundQueueOffer(parent, ctx, owner, selection, observed, item.Position, preview)
++			return p.prepareBoundQueueOffer(parent, ctx, owner, selection, observed, item.Position, preview, "")
+ 		}
+ 	}
+ 	return nil, ErrAliasConflict
+diff --git a/daemon/queue_append.go b/daemon/queue_append.go
+new file mode 100644
+--- /dev/null
++++ b/daemon/queue_append.go
+@@ -0,0 +1,85 @@
++package daemon
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/hex"
++	"github.com/devgianlu/go-librespot/output"
++	connectpb "github.com/devgianlu/go-librespot/proto/spotify/connectstate"
++	"github.com/devgianlu/go-librespot/tracks"
++)
++
++// The prospective occurrence and URI are both bound in the native digest.
++// A jump may only name an existing row, an append may never name one.
++func appendPosition(q queueSelection, uri string, items []nativeQueueItem) (int, error) {
++	sum := sha256.Sum256([]byte("enqueue_track\x00" + q.ObservationID + "\x00" + uri))
++	if !contentTrackURI.MatchString(uri) || q.OccurrenceID != hex.EncodeToString(sum[:12]) || q.QueueRevision >= (1<<53)-1 {
++		return 0, ErrBadRequest
++	}
++	position := 0
++	for i, row := range items {
++		if row.ID == q.OccurrenceID {
++			return 0, ErrAliasConflict
++		}
++		if row.Queued {
++			if i != position {
++				return 0, ErrAliasConflict
++			}
++			position++
++		}
++	}
++	if position >= tracks.MaxQueueOccurrences {
++		return 0, ErrAliasConflict
++	}
++	return position, nil
++}
++
++func (q *queueTransportProof) appended(state *connectpb.PlayerState, list *tracks.List) bool {
++	if q == nil || q.AppendURI == "" || q.Preview != nil || state == nil || state.IsPaused || !state.IsPlaying || state.SessionId != q.Selection.SessionID || list == nil || list.TransportRevision() != q.Selection.QueueRevision+1 || q.Position < 0 || q.Position >= len(state.NextTracks) {
++		return false
++	}
++	item := state.NextTracks[q.Position]
++	return item.GetUri() == q.AppendURI && item.GetUid() == q.Selection.OccurrenceID && item.GetMetadata()["is_queued"] == "true"
++}
++
++func (p *AppPlayer) effectQueueAppend(ctx context.Context, offer *nativeTransportOffer) (any, error) {
++	q := offer.Queue
++	if offer.Primary == nil || offer.Primary.Source == nil || offer.Writer == nil || offer.PreparedStream != nil || !q.appended(offer.PreparedState, offer.PreparedTracks) {
++		return nil, ErrAliasConflict
++	}
++	writer := output.MovePipeIdentity{PipeIdentity: offer.Writer.Wire.Pipe, FD: offer.Writer.Wire.FD}
++	q.EffectEnqueued = true
++	err := p.player.GuardedQueueAppend(ctx, offer.Primary.Source, writer, offer.Writer.Wire.Epoch, q.Position == 0, func(mutate func()) error {
++		p.aliasMu.Lock()
++		defer p.aliasMu.Unlock()
++		if ctx.Err() != nil || !p.transportOfferCurrentLocked(offer, ctx, ctx) || p.state.player.IsPaused || mutate == nil {
++			return ErrAliasConflict
++		}
++		mutate()
++		p.state.tracks = offer.PreparedTracks
++		p.state.player.NextTracks = offer.PreparedState.NextTracks
++		if q.Position == 0 {
++			p.secondaryStream = nil
++		}
++		offer.Published = true
++		return nil
++	})
++	q.EffectJoined = true
++	if err != nil {
++		return nil, err
++	}
++	if !offer.Published || !q.appended(p.state.player, p.state.tracks) {
++		return nil, ErrAliasConflict
++	}
++	p.queueOccurrenceOffer = nil
++	p.queuePresentationContinuation = nil
++	p.clearAutoplayPreview()
++	if q.Position == 0 {
++		p.schedulePrefetchNext()
++	}
++	p.updateState(ctx)
++	ack := queueAccepted(offer)
++	ack.Schema = "podconnect.native_room_queue_append.v1"
++	ack.QueueRevision = p.state.tracks.TransportRevision()
++	return ack, nil
++}
+diff --git a/daemon/queue_append_test.go b/daemon/queue_append_test.go
+new file mode 100644
+--- /dev/null
++++ b/daemon/queue_append_test.go
+@@ -0,0 +1,76 @@
++package daemon
++
++import (
++	"context"
++	"strings"
++	"testing"
++)
++
++func TestQueueAppendBindsSingleTrackAndPosition(t *testing.T) {
++	const uri = "spotify:track:BBBBBBBBBBBBBBBBBBBBBB"
++	q := queueSelection{strings.Repeat("a", 32), "session", 7, "af1b4851a2db986692988c55"}
++	rows := []nativeQueueItem{{ID: "old", Queued: true}, {ID: "next"}}
++	if pos, err := appendPosition(q, uri, rows); err != nil || pos != 1 {
++		t.Fatal(pos, err)
++	}
++	if pos, err := appendPosition(q, uri, nil); err != nil || pos != 0 {
++		t.Fatal(pos, err)
++	}
++	for _, wrong := range []string{"", uri + "X", "spotify:album:BBBBBBBBBBBBBBBBBBBBBB", "spotify:track:AAAAAAAAAAAAAAAAAAAAAA"} {
++		if _, err := appendPosition(q, wrong, rows); err == nil {
++			t.Fatal("changed URI admitted")
++		}
++	}
++	rows[1].ID = q.OccurrenceID
++	if _, err := appendPosition(q, uri, rows); err == nil {
++		t.Fatal("queue jump collision")
++	}
++	full := make([]nativeQueueItem, 20)
++	for i := range full {
++		full[i].Queued = true
++	}
++	if _, err := appendPosition(q, uri, full); err == nil {
++		t.Fatal("hidden append admitted")
++	}
++	request := roomTransportPrepareRequest{Action: "queue", Queue: &q, TrackURI: uri}
++	p := &AppPlayer{}
++	if _, err := p.prepareRoomTransportVersion(context.Background(), request, false); err != ErrBadRequest {
++		t.Fatal("legacy request")
++	}
++	if _, err := p.prepareAutoplaySelection(context.Background(), request); err != ErrBadRequest {
++		t.Fatal("autoplay request")
++	}
++	request.Action = "resume"
++	request.Queue = nil
++	if _, err := p.prepareRoomTransportVersion(context.Background(), request, true); err != ErrBadRequest {
++		t.Fatal("resume request")
++	}
++}
++
++func TestQueueAppendEvidenceRequiresExactNativeRowAndSession(t *testing.T) {
++	ctx := context.Background()
++	p, offer, fresh := queueSurvivorFixture(t, "context")
++	q := offer.Queue
++	q.AppendURI = "spotify:track:BBBBBBBBBBBBBBBBBBBBBB"
++	q.Position = 0
++	q.Selection.QueueRevision = fresh.Snapshot.QueueRevision
++	staged, err := p.state.tracks.PrepareQueueAppend(ctx, q.Selection.QueueRevision, q.AppendURI, q.Selection.OccurrenceID, q.Position)
++	if err != nil {
++		t.Fatal(err)
++	}
++	state := p.state.player
++	state.IsPlaying = true
++	state.NextTracks = staged.NextTracks(ctx, nil)
++	if !q.appended(state, staged) || q.appended(state, p.state.tracks) {
++		t.Fatal("missing native revision fence or append proof")
++	}
++	state.SessionId = "other"
++	if q.appended(state, staged) {
++		t.Fatal("session changed")
++	}
++	state.SessionId = q.Selection.SessionID
++	state.NextTracks[0].Uid = "other"
++	if q.appended(state, staged) {
++		t.Fatal("same uri, wrong occurrence")
++	}
++}
+diff --git a/daemon/room_queue.go b/daemon/room_queue.go
+--- a/daemon/room_queue.go
++++ b/daemon/room_queue.go
+@@ -50,6 +50,7 @@
+ 	Completed *completedWriter
+ }
+ type queueTransportProof struct {
++	AppendURI      string
+ 	Selection      queueSelection
+ 	Position       int
+ 	Observation    *nativeQueueOffer
+@@ -70,8 +71,8 @@
+ 	Artwork string `json:"artwork,omitempty"`
+ }
+ type queueStateResponse struct {
+-	Autoplay any `json:"autoplay,omitempty"`
+-	autoplayDone <-chan struct{}
++	Autoplay      any `json:"autoplay,omitempty"`
++	autoplayDone  <-chan struct{}
+ 	Metadata      map[string]queueMetadata `json:"metadata,omitempty"`
+ 	Schema        string                   `json:"schema"`
+ 	Ready         bool                     `json:"ready"`
+@@ -387,6 +388,13 @@
+ 	if err != nil || !p.strongQueueCurrent(observed, identity) || observed.Writer == nil || request.Queue.SessionID != identity.SessionID || request.Queue.QueueRevision != observed.Snapshot.QueueRevision {
+ 		return nil, ErrAliasConflict
+ 	}
++	if request.TrackURI != "" {
++		position, err := appendPosition(*request.Queue, request.TrackURI, observed.Snapshot.Items)
++		if err != nil || p.state.player.IsPaused {
++			return nil, ErrAliasConflict
++		}
++		return p.prepareBoundQueueOffer(parent, ctx, identity, *request.Queue, observed, position, nil, request.TrackURI)
++	}
+ 	position := -1
+ 	for _, item := range observed.Snapshot.Items {
+ 		if item.ID == request.Queue.OccurrenceID {
+@@ -397,11 +405,11 @@
+ 	if position < 0 {
+ 		return nil, ErrBadRequest
+ 	}
+-	return p.prepareBoundQueueOffer(parent, ctx, identity, *request.Queue, observed, position, nil)
+-}
+-
+-func (p *AppPlayer) prepareBoundQueueOffer(parent, ctx context.Context, identity roomTransportIdentity, selection queueSelection, observed *nativeQueueOffer, position int, preview *autoplayPreview) (any, error) {
+-	offer := &nativeTransportOffer{Bound: true, Generation: p.roomTransportGeneration, OriginalPlayerState: p.state.player, QueueRevision: observed.Snapshot.QueueRevision, State: p.state, Session: p.sess, Player: p.player, Primary: p.primaryStream, Tracks: p.state.tracks, OwnToneURL: p.app.cfg.RoomTransportOwnToneURL, InputPath: p.app.cfg.AudioOutputPipe, Queue: &queueTransportProof{Selection: selection, Position: position, Observation: observed, Preview: preview, Owner: p}}
++	return p.prepareBoundQueueOffer(parent, ctx, identity, *request.Queue, observed, position, nil, "")
++}
++
++func (p *AppPlayer) prepareBoundQueueOffer(parent, ctx context.Context, identity roomTransportIdentity, selection queueSelection, observed *nativeQueueOffer, position int, preview *autoplayPreview, appendURI string) (any, error) {
++	offer := &nativeTransportOffer{Bound: true, Generation: p.roomTransportGeneration, OriginalPlayerState: p.state.player, QueueRevision: observed.Snapshot.QueueRevision, State: p.state, Session: p.sess, Player: p.player, Primary: p.primaryStream, Tracks: p.state.tracks, OwnToneURL: p.app.cfg.RoomTransportOwnToneURL, InputPath: p.app.cfg.AudioOutputPipe, Queue: &queueTransportProof{AppendURI: appendURI, Selection: selection, Position: position, Observation: observed, Preview: preview, Owner: p}}
+ 	owned := true
+ 	defer func() {
+ 		if owned {
+@@ -415,7 +423,9 @@
+ 	state := proto.Clone(p.state.player).(*connectpb.PlayerState)
+ 	var staged *tracks.List
+ 	var err error
+-	if preview == nil {
++	if appendURI != "" {
++		staged, err = p.state.tracks.PrepareQueueAppend(ctx, selection.QueueRevision, appendURI, selection.OccurrenceID, position)
++	} else if preview == nil {
+ 		staged, err = p.state.tracks.PrepareQueueOccurrence(ctx, selection.QueueRevision, position)
+ 	} else {
+ 		station := preview.station
+@@ -435,22 +445,28 @@
+ 	if !current() {
+ 		return nil, ErrAliasConflict
+ 	}
+-	state.Track = staged.CurrentTrack()
+-	state.PrevTracks = staged.PrevTracks()
+ 	state.NextTracks = staged.NextTracks(ctx, nil)
+-	state.Index = staged.Index()
+-	state.IsPaused = false
+ 	if !current() {
+ 		return nil, ErrAliasConflict
+ 	}
+-	// Stream identity is resolved from the exact staged native occurrence, never an input URI.
+-	stream, err := p.queuePreparedStream(ctx, state.Track.Uri)
+-	if err != nil {
+-		return nil, err
++	if appendURI != "" {
++		if !offer.Queue.appended(state, staged) {
++			return nil, ErrAliasConflict
++		}
++	} else {
++		state.Track = staged.CurrentTrack()
++		state.PrevTracks = staged.PrevTracks()
++		state.Index = staged.Index()
++		state.IsPaused = false
++		// Only a jump opens a replacement decoder.
++		stream, err := p.queuePreparedStream(ctx, state.Track.Uri)
++		if err != nil {
++			return nil, err
++		}
++		offer.PreparedStream = stream
+ 	}
+ 	offer.PreparedTracks = staged
+ 	offer.PreparedState = state
+-	offer.PreparedStream = stream
+ 	if !current() {
+ 		return nil, ErrAliasConflict
+ 	}
+@@ -478,7 +494,8 @@
+ 		Queue    queueSelection        `json:"queue"`
+ 		Writer   queueWriterWire       `json:"writer_proof"`
+ 		Revision string                `json:"native_revision"`
+-	}{identity, "queue", selection, writer.Wire, revision})
++		TrackURI string                `json:"track_uri,omitempty"`
++	}{identity, "queue", selection, writer.Wire, revision, appendURI})
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/daemon/room_transport.go b/daemon/room_transport.go
+--- a/daemon/room_transport.go
++++ b/daemon/room_transport.go
+@@ -120,6 +120,7 @@
+ 	Action               string                  `json:"action"`
+ 	VolumePercent        int                     `json:"volume_percent"`
+ 	PositionMS           *int64                  `json:"position_ms,omitempty"`
++	TrackURI             string                  `json:"track_uri,omitempty"`
+ 	Queue                *queueSelection         `json:"queue,omitempty"`
+ 	ExpectedReleaseOwner *releaseOwnerDescriptor `json:"expected_release_owner,omitempty"`
+ 	Context              context.Context         `json:"-"`
+@@ -349,6 +350,9 @@
+ 	if !validOptionArguments(request.Action, request.ShuffleEnabled, request.RepeatMode) || (!optionAction(request.Action) && request.OptionsRoute != nil) || (optionAction(request.Action) && (!bound || request.OptionsRoute == nil)) || (request.Action == "seek") != (request.PositionMS != nil) || (request.PositionMS != nil && (*request.PositionMS < 0 || *request.PositionMS >= 1<<53)) {
+ 		return nil, ErrBadRequest
+ 	}
++	if request.TrackURI != "" && (!bound || request.Action != "queue") {
++		return nil, ErrBadRequest
++	}
+ 	if request.Action == "seek" && !bound {
+ 		return nil, ErrBadRequest
+ 	}
+@@ -587,6 +591,9 @@
+ 	defer cancelEffect()
+ 	stop := context.AfterFunc(parent, cancelEffect)
+ 	defer stop()
++	if offer.Queue != nil && offer.Queue.AppendURI != "" {
++		return p.effectQueueAppend(effectContext, offer)
++	}
+ 	guard := func(mutate func()) error {
+ 		p.aliasMu.Lock()
+ 		defer p.aliasMu.Unlock()
+diff --git a/daemon/room_transport_http.go b/daemon/room_transport_http.go
+--- a/daemon/room_transport_http.go
++++ b/daemon/room_transport_http.go
+@@ -167,6 +167,10 @@
+ 			return false
+ 		}
+ 		request := out.(*roomTransportPrepareRequest)
++		if _, present := fields["track_uri"]; present && (!roomBoundRequest(r) || request.Action != "queue" || !contentTrackURI.MatchString(request.TrackURI)) {
++			w.WriteHeader(400)
++			return false
++		}
+ 		for key, action := range map[string]string{"shuffle_enabled": "shuffle", "repeat_mode": "repeat"} {
+ 			if _, present := fields[key]; present && request.Action != action {
+ 				w.WriteHeader(400)
+diff --git a/player/queue_append_test.go b/player/queue_append_test.go
+new file mode 100644
+--- /dev/null
++++ b/player/queue_append_test.go
+@@ -0,0 +1,52 @@
++package player
++
++import (
++	"context"
++	"github.com/devgianlu/go-librespot/output"
++	"testing"
++)
++
++type appendBackend struct {
++	moveBackend
++	assignments int
++}
++
++func (b *appendBackend) WithStartLock(ctx context.Context, f func(output.PipeIdentity, func(bool)) error) error {
++	return b.moveBackend.WithStartLock(ctx, func(id output.PipeIdentity, _ func(bool)) error { return f(id, func(bool) { b.assignments++ }) })
++}
++func TestQueueAppendPreservesPrimaryAndNeverStartsOutput(t *testing.T) {
++	for _, name := range []string{"first", "later", "paused", "stale", "refused", "changed_source"} {
++		t.Run(name, func(t *testing.T) {
++			backend := &appendBackend{}
++			backend.fd = "4"
++			var out output.Output = backend
++			source := NewSwitchingAudioSource()
++			old, next := &transportSource{id: 1}, &transportSource{id: 2}
++			source.SetPrimary(old)
++			source.SetSecondary(next)
++			writer := backend.OpenedWriterIdentity()
++			applied := false
++			cmd := &guardedTransportCommand{context: context.Background(), expectedSource: old, writer: &writer, epoch: "0", appendOnly: true, replaceNext: name != "later", guard: func(mutate func()) error {
++				if name == "refused" {
++					return context.Canceled
++				}
++				mutate()
++				applied = true
++				return nil
++			}}
++			switch name {
++			case "paused":
++				backend.paused = true
++			case "stale":
++				writer.FD = "5"
++			case "changed_source":
++				cmd.expectedSource = next
++			}
++			err := (&Player{}).applyGuardedTransport(cmd, &out, source, 0)
++			allowed := name == "first" || name == "later"
++			if applied != allowed || (err == nil) != allowed || source.source[source.which] != old || backend.assignments != 0 || backend.paused != (name == "paused") || (source.source[!source.which] == nil) != (name == "first") {
++				t.Fatal("invalid queue append publication", err, applied, backend.assignments)
++			}
++		})
++	}
++}
+diff --git a/player/room_transport.go b/player/room_transport.go
+--- a/player/room_transport.go
++++ b/player/room_transport.go
+@@ -9,14 +9,15 @@
+ )
+ 
+ type guardedTransportCommand struct {
+-	context        context.Context
+-	paused         bool
+-	source         librespot.AudioSource
+-	expectedSource librespot.AudioSource
+-	guard          output.TransportGuard
+-	writer         *output.MovePipeIdentity
+-	epoch          string
+-	positionMS     *int64
++	appendOnly, replaceNext bool
++	context                 context.Context
++	paused                  bool
++	source                  librespot.AudioSource
++	expectedSource          librespot.AudioSource
++	guard                   output.TransportGuard
++	writer                  *output.MovePipeIdentity
++	epoch                   string
++	positionMS              *int64
+ }
+ 
+ // GuardedTransport is additive; legacy player operations keep their behavior.
+@@ -30,6 +31,12 @@
+ // actual writer fstat/epoch check for the distinct queue-purpose admission.
+ func (p *Player) GuardedQueueTransport(ctx context.Context, source, expectedSource librespot.AudioSource, writer output.MovePipeIdentity, epoch string, guard output.TransportGuard) error {
+ 	return p.guardedTransport(&guardedTransportCommand{context: ctx, source: source, expectedSource: expectedSource, writer: &writer, epoch: epoch, guard: guard})
++}
++
++// GuardedQueueAppend joins the current writer without changing its playback
++// state. Only the first manual insert can displace a prefetched successor.
++func (p *Player) GuardedQueueAppend(ctx context.Context, expectedSource librespot.AudioSource, writer output.MovePipeIdentity, epoch string, replaceNext bool, guard output.TransportGuard) error {
++	return p.guardedTransport(&guardedTransportCommand{context: ctx, expectedSource: expectedSource, writer: &writer, epoch: epoch, appendOnly: true, replaceNext: replaceNext, guard: guard})
+ }
+ 
+ // GuardedSeek joins the same worker and captured pipe/source, preserving Pause.
+@@ -138,6 +145,15 @@
+ 		// Both possibly blocking locks precede the deadline/owner test. The guarded
+ 		// callback is only local assignment; it never seeks, reads, writes or awaits.
+ 		return command.guard(func() {
++			if command.appendOnly {
++				if command.replaceNext {
++					if next := source.source[!source.which]; next != nil && next != command.expectedSource {
++						displaced = append(displaced, next)
++					}
++					delete(source.source, !source.which)
++				}
++				return
++			}
+ 			if command.source != nil {
+ 				if discard != nil {
+ 					discard()
+@@ -174,7 +190,7 @@
+ 		}
+ 		err = writer.WithStartLock(command.context, func(identity output.PipeIdentity, setPaused func(bool)) error {
+ 			actual := output.MovePipeIdentity{PipeIdentity: identity, FD: writer.WriterFDUnderStartLock()}
+-			if actual != *command.writer || command.epoch == "" || command.epoch != fmt.Sprint(p.startEpoch) || p.movePhase != "" || writer.FencedUnderStartLock() {
++			if actual != *command.writer || command.epoch == "" || command.epoch != fmt.Sprint(p.startEpoch) || p.movePhase != "" || writer.FencedUnderStartLock() || (command.appendOnly && (writer.PausedUnderStartLock() || command.expectedSource == nil)) {
+ 				return fmt.Errorf("queue writer or source epoch changed")
+ 			}
+ 			return apply(setPaused)
+diff --git a/tracks/queue_append.go b/tracks/queue_append.go
+new file mode 100644
+--- /dev/null
++++ b/tracks/queue_append.go
+@@ -0,0 +1,47 @@
++package tracks
++
++import (
++	"context"
++	"fmt"
++	connectpb "github.com/devgianlu/go-librespot/proto/spotify/connectstate"
++)
++
++// PrepareQueueAppend leaves both the playing cursor and retained manual queue
++// untouched. Only a new, visible occurrence can be published by the actor.
++func (tl *List) PrepareQueueAppend(ctx context.Context, revision uint64, uri, uid string, position int) (*List, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	if tl == nil || tl.TransportRevision() != revision || revision >= (1<<53)-1 || position < 0 || position >= MaxQueueOccurrences || uri == "" || uid == "" {
++		return nil, fmt.Errorf("invalid queue append")
++	}
++	pending := len(tl.queue)
++	if tl.playingQueue {
++		pending--
++	}
++	if position != pending {
++		return nil, fmt.Errorf("manual queue changed")
++	}
++	clone, err := tl.cloneForPreparation()
++	if err != nil {
++		return nil, err
++	}
++	for _, item := range clone.queue {
++		if item.Uid == uid {
++			return nil, fmt.Errorf("duplicate occurrence")
++		}
++	}
++	clone.AddToQueue(&connectpb.ContextTrack{Uri: uri, Uid: uid})
++	observation, err := clone.ObserveUpcoming(ctx)
++	if err != nil {
++		return nil, err
++	}
++	if ctx.Err() != nil || tl.TransportRevision() != revision || observation.Revision != revision+1 || position >= len(observation.Items) {
++		return nil, fmt.Errorf("queue append not observable")
++	}
++	item := observation.Items[position]
++	if item.URI != uri || item.UID != uid || !item.Queued {
++		return nil, fmt.Errorf("queue append mismatch")
++	}
++	return clone, nil
++}
+diff --git a/tracks/queue_append_test.go b/tracks/queue_append_test.go
+new file mode 100644
+--- /dev/null
++++ b/tracks/queue_append_test.go
+@@ -0,0 +1,42 @@
++package tracks
++
++import (
++	"context"
++	connectpb "github.com/devgianlu/go-librespot/proto/spotify/connectstate"
++	"testing"
++)
++
++func TestPrepareQueueAppend(t *testing.T) {
++	ctx := context.Background()
++	const uri = "spotify:track:1111111111111111111111"
++	tl := occurrenceFixture(t)
++	for i := 0; i < 2; i++ {
++		old := tl.TransportRevision()
++		current := tl.CurrentTrack().Uid
++		if _, err := tl.PrepareQueueAppend(ctx, old+1, uri, "new", i); err == nil {
++			t.Fatal("stale revision")
++		}
++		staged, err := tl.PrepareQueueAppend(ctx, old, uri, "new", i)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if len(tl.queue) != i || tl.TransportRevision() != old || staged.TransportRevision() != old+1 || staged.CurrentTrack().Uid != current {
++			t.Fatal("cursor moved or retained queue mutated")
++		}
++		obs, err := staged.ObserveUpcoming(ctx)
++		if err != nil || obs.Items[i].UID != "new" || obs.Items[i].URI != uri || !obs.Items[i].Queued || obs.Items[i+1].Queued || i > 0 && obs.Items[0].UID != "old" {
++			t.Fatal(obs, err)
++		}
++		tl.AddToQueue(&connectpb.ContextTrack{Uri: uri, Uid: "old"})
++	}
++	if !tl.GoNext(ctx) {
++		t.Fatal("fixture")
++	}
++	staged, err := tl.PrepareQueueAppend(ctx, tl.TransportRevision(), uri, "new", 1)
++	if err != nil || !staged.playingQueue || staged.CurrentTrack().Uid != "old" || staged.NextTracks(ctx, nil)[1].Uid != "new" {
++		t.Fatal("manual current", err)
++	}
++	if _, err := tl.PrepareQueueAppend(ctx, tl.TransportRevision(), uri, "new", 0); err == nil {
++		t.Fatal("wrong manual queue length admitted")
++	}
++}

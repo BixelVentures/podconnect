@@ -1,3 +1,8 @@
+## Speakers 0.26.136 / Control 0.10.63 — Sæt et nummer i kø
+
+- Du kan føje ét Spotify-nummer til den aktive højttalers kø. Det placeres efter de øvrige valgte numre og før resten af afspilningslisten. Musikken fortsætter uden skift af nummer, rum eller lydstyrke.
+- Et rumskift, pause eller ændringer i køen kan afvise handlingen. Bekræftelsen kræver, at det nye nummer kan ses i køen. Ved et usikkert svar prøver systemet ikke igen af sig selv.
+
 ## Speakers 0.26.135 — Automatisk genopkobling ved midlertidige loginfejl
 
 - Hvis forbindelsen svigter under login med en gemt Spotify-konto, kan Speakers prøve igen op til fire gange. Forsøgene starter ingen musik og ændrer ikke lydstyrken.

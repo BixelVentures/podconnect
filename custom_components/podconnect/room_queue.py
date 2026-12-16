@@ -21,6 +21,7 @@ from .speakers import SpeakersError
 
 PURPOSE = "queue_occurrence_v1"
 ACTION = "play_queue_occurrence"
+ENQUEUE = "enqueue_track"
 _H32 = re.compile(r"[a-f0-9]{32}")
 _H24 = re.compile(r"[a-f0-9]{24}")
 _DISPLAY_ID = re.compile(r"display-[a-f0-9]{24}")
@@ -79,13 +80,16 @@ def _decimal(value, minimum=0, maximum=2**64 - 1):
     )
 
 
-def selection(value):
+def selection(value, action):
+    if action not in (ACTION, ENQUEUE):
+        return False
+    field, pattern = ("track_uri", _TRACK) if action == ENQUEUE else ("occurrence_id", _H24)
     return (
         isinstance(value, dict)
         and set(value)
-        == {"observation_id", "session_id", "queue_revision", "occurrence_id"}
+        == {"observation_id", "session_id", "queue_revision", field}
         and _hex(value["observation_id"], _H32)
-        and _hex(value["occurrence_id"], _H24)
+        and _hex(value[field], pattern)
         and isinstance(value["session_id"], str)
         and 1 <= len(value["session_id"]) <= 255
         and _int(value["queue_revision"], 0, 2**53 - 1)
@@ -181,7 +185,7 @@ def writer(value, route):
     )
 
 
-def context(value, target, args, *, prepared=False):
+def context(value, target, args, *, action, prepared=False):
     keys = {"room_id", "homepod_id", "native", "route", "purpose"} | (
         {"prepare_id"} if prepared else set()
     )
@@ -189,7 +193,7 @@ def context(value, target, args, *, prepared=False):
         not isinstance(value, dict)
         or set(value) != keys
         or value["purpose"] != PURPOSE
-        or not selection(args)
+        or not selection(args, action)
     ):
         return False
     native = value["native"]
@@ -423,7 +427,9 @@ class RoomQueue:
             raise CommandRejected("stale_observation")
         return observed
 
-    async def read(self, hass, entry, target, room, homepod, *, autoplay_preview=False):
+    async def read(
+        self, hass, entry, target, room, homepod, *, autoplay_preview=False, queue_edit=False
+    ):
         from .commands import CommandRejected
 
         observed = None
@@ -441,8 +447,10 @@ class RoomQueue:
                 del self.observations[key]
             started = time.monotonic()
             reason = "speakers_unavailable"
+            # Autoplay previews and old readers keep their read/jump-only contract.
+            edit = queue_edit and not autoplay_preview
             value = await self.commands.data.speakers.room_queue_state(
-                scope, autoplay_preview=autoplay_preview
+                scope, autoplay_preview=autoplay_preview, queue_edit=edit
             )
             reason = "playback_after_unavailable"
             latest = self.observe(hass, entry, target)
@@ -478,7 +486,10 @@ class RoomQueue:
             or value["ok"] is not True
             or value["purpose"] != PURPOSE
             or value["physical_result_verified"] is not False
-            or value["actions"] not in ([], [ACTION])
+            or (
+                value["actions"] not in ([], [ACTION])
+                and not (edit and value["actions"] in ([ACTION, ENQUEUE], [ENQUEUE]))
+            )
         ):
             self._trace_read_failure("native_response_invalid", latest)
             raise CommandRejected("room_queue_unavailable")
@@ -555,6 +566,12 @@ class RoomQueue:
         if remaining <= 0:
             self._trace_read_failure("queue_expired", latest)
             raise CommandRejected("room_queue_expired")
+        if ENQUEUE in value["actions"]:
+            from .speaker_rules import decide, room_account_of, rules_of
+
+            config = hass.config_entries.async_get_entry(entry)
+            if decide(rules_of(config), room, ENQUEUE, account=room_account_of(config, room)):
+                value = {**value, "actions": [a for a in value["actions"] if a != ENQUEUE]}
         if autoplay != {"kind": "pending"}:
             self.observations[queue["observation_id"]] = {
                 "value": copy.deepcopy(value),
@@ -698,9 +715,8 @@ class RoomQueue:
                 k: request[k]
                 for k in ("room_id", "homepod_id", "native", "route", "purpose")
             }
-            if request["action"] != ACTION or not context(
-                ctx, request["target_id"], request["args"]
-            ):
+            action = request["action"]
+            if not context(ctx, request["target_id"], request["args"], action=action):
                 return reject("request_invalid")
             sequence = request["command_sequence"]
             reason = _first(
@@ -730,14 +746,14 @@ class RoomQueue:
                 (record["poll"] != request["expected_poll_sequence"], "poll_mismatch"),
                 (value["native"] != ctx["native"], "native_mismatch"),
                 (value["route"] != ctx["route"], "route_mismatch"),
-                (ACTION not in value["actions"], "action_unavailable"),
+                (action not in value["actions"], "action_unavailable"),
                 (
                     request["args"]["queue_revision"]
                     != value["queue"]["queue_revision"],
                     "revision_mismatch",
                 ),
                 (
-                    not any(
+                    action == ACTION and not any(
                         row["id"] == request["args"]["occurrence_id"]
                         for row in value["queue"]["items"]
                     ),

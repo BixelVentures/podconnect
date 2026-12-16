@@ -14,6 +14,8 @@ import (
 )
 
 type roomQueueFixture struct {
+	AppendURI          string
+	AppendFault        string
 	Autoplay           json.RawMessage
 	EmptyOrdinary      bool
 	PrepareOccurrence  string
@@ -84,6 +86,9 @@ func newRoomQueueFixture(t *testing.T) *roomQueueFixture {
 		case strings.HasPrefix(path, "/player/room_transport/bound-queue?"):
 			f.AutoplayReads = append(f.AutoplayReads, autoplay)
 			state := nativeRoomQueueState{"podconnect.native_room_queue_state.v1", true, roomQueuePurpose, f.Owner, strings.Repeat("a", 32), 7, 10000, []queueNativeItem{{strings.Repeat("1", 24), 0, "spotify:track:AAAAAAAAAAAAAAAAAAAAAA", true}, {strings.Repeat("2", 24), 1, "spotify:track:AAAAAAAAAAAAAAAAAAAAAA", false}}, f.Metadata, false, f.Writer, false, nil}
+			if f.AppendFault == "empty" {
+				state.Items = []queueNativeItem{}
+			}
 			if autoplay {
 				if f.Autoplay != nil {
 					state.Autoplay = &f.Autoplay
@@ -110,15 +115,16 @@ func newRoomQueueFixture(t *testing.T) *roomQueueFixture {
 			return json.Marshal(outputRoomQueueState{"podconnect.output_queue_state.v1", true, roomQueuePurpose, f.Route, false, []string{"queue"}, f.Owner, f.Writer, false})
 		case path == "/player/room_transport/bound-prepare":
 			var request struct {
-				Account string         `json:"account_user_id"`
-				Target  string         `json:"target_id"`
-				Room    string         `json:"room_id"`
-				Homepod string         `json:"homepod_id"`
-				Action  string         `json:"action"`
-				Percent int            `json:"volume_percent"`
-				Queue   queueSelection `json:"queue"`
+				Account  string         `json:"account_user_id"`
+				Target   string         `json:"target_id"`
+				Room     string         `json:"room_id"`
+				Homepod  string         `json:"homepod_id"`
+				Action   string         `json:"action"`
+				Percent  int            `json:"volume_percent"`
+				Queue    queueSelection `json:"queue"`
+				TrackURI string         `json:"track_uri,omitempty"`
 			}
-			if queueClosedJSON(body, &request) != nil || request.Action != "queue" || request.Percent != 0 || request.Queue.Occurrence != f.prepareOccurrence() || request.Room != "r0" || request.Homepod != "42" {
+			if queueClosedJSON(body, &request) != nil || request.Action != "queue" || request.Percent != 0 || request.TrackURI != f.AppendURI || request.Queue.Occurrence != f.prepareOccurrence() || request.Room != "r0" || request.Homepod != "42" {
 				t.Fatalf("native selected exact occurrence incorrectly: %s", body)
 			}
 			f.AutoplayPrepares = append(f.AutoplayPrepares, autoplay)
@@ -162,7 +168,14 @@ func newRoomQueueFixture(t *testing.T) *roomQueueFixture {
 			if f.BadCommit {
 				return []byte(`{"schema":"wrong"}`), nil
 			}
-			return json.Marshal(map[string]any{"schema": "podconnect.native_room_queue_commit.v1", "accepted_native": true, "purpose": roomQueuePurpose, "prepare_id": request.PrepareID, "observation_id": f.LastSelection.Observation, "occurrence_id": f.LastSelection.Occurrence, "queue_revision": f.LastSelection.Revision, "native_owner": f.Owner, "native_revision": "1", "args_digest": strings.Repeat("c", 64), "physical_result_verified": false})
+			schema, revision := "podconnect.native_room_queue_commit.v1", f.LastSelection.Revision
+			if f.AppendURI != "" && f.AppendFault != "missing_proof" {
+				schema = "podconnect.native_room_queue_append.v1"
+				if f.AppendFault != "old_revision" {
+					revision++
+				}
+			}
+			return json.Marshal(map[string]any{"schema": schema, "accepted_native": true, "purpose": roomQueuePurpose, "prepare_id": request.PrepareID, "observation_id": f.LastSelection.Observation, "occurrence_id": f.LastSelection.Occurrence, "queue_revision": revision, "native_owner": f.Owner, "native_revision": "1", "args_digest": strings.Repeat("c", 64), "physical_result_verified": false})
 		default:
 			t.Fatalf("unexpected queue RPC %s %s", method, path)
 			return nil, fmt.Errorf("unexpected queue RPC")

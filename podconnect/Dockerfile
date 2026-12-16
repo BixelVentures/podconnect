@@ -155,6 +155,8 @@ RUN git clone --depth 1 --branch "${GO_LIBRESPOT_VERSION}" https://github.com/de
   && git apply /patches/zeroconf-login-preserve-native.patch \
   && git apply --check /patches/stored-session-recovery-native.patch \
   && git apply /patches/stored-session-recovery-native.patch \
+  && git apply --check /patches/queue-append-native.patch \
+  && git apply /patches/queue-append-native.patch \
   && go test ./ap ./daemon ./player ./output ./tracks ./audio ./session ./zeroconf ./spclient ./vorbis \
   && go build -trimpath -ldflags="-s -w" -o /go-librespot ./cmd/daemon
 
