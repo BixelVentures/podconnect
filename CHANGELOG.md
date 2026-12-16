@@ -1,3 +1,8 @@
+## Speakers 0.26.135 — Automatisk genopkobling ved midlertidige loginfejl
+
+- Hvis forbindelsen svigter under login med en gemt Spotify-konto, kan Speakers prøve igen op til fire gange. Forsøgene starter ingen musik og ændrer ikke lydstyrken.
+- Ved afvist login eller for mange forsøg venter højttaleren på en ny tilslutning fra Spotify. Et logudsignal fra Spotify udløser ingen ny loginrunde.
+
 ## Speakers 0.26.134 — Et afvist login afbryder ikke Spotify
 
 - Hvis Spotify afviser et nyt login fra en telefon, beholder højttaleren sin nuværende forbindelse. Et kontoskift træder først i kraft efter godkendelse.
