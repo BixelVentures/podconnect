@@ -530,3 +530,156 @@ class LibraryShelvesFrameworkTests(unittest.IsolatedAsyncioTestCase):
             ],
             ["10", "10"],
         )
+
+    async def test_collection_exact_account_filtered_page_cursor_and_duplicates(self):
+        path = "/spotify/playlists/" + sid("P", 1) + "/items"
+        uri = playlist(1)["uri"]
+        track = {
+            "id": sid("T", 1),
+            "uri": "spotify:track:" + sid("T", 1),
+            "type": "track",
+            "name": "Song",
+            "artists": [{"name": "Singer"}],
+            "album": album(1),
+            "href": "PRIVATE",
+        }
+        rows = [
+            {"item": track, "added_by": "PRIVATE"},
+            {"item": None, "track": track},
+            {"item": {"type": "episode"}},
+            {"item": track, "is_local": True},
+            {"item": {**track, "is_playable": False}},
+            {"item": {**track, "restrictions": {"reason": "market"}}},
+            {"track": track},
+            None,
+        ]
+        self.calls.clear()
+        self.overrides = {
+            path: {
+                **page(rows, next_page="https://unused.invalid/PRIVATE"),
+                "offset": 20,
+                "total": 40,
+            }
+        }
+        data = {
+            "config_entry_id": "account-beta",
+            "uri": uri,
+            "offset": 20,
+            "limit": 20,
+        }
+        status, body = await self._service("get_collection_tracks", data)
+        self.assertEqual(status, 200)
+        item = {
+            "uri": track["uri"],
+            "name": "Song",
+            "artist": "Singer",
+            "artwork": {"url": IMAGE},
+        }
+        self.assertEqual(
+            body["service_response"],
+            {
+                **data,
+                "ok": True,
+                "schema": "podconnect.collection_tracks.v1",
+                "source": "spotify_web_api",
+                "owner_epoch": self.entries[1].runtime_data.coordinator.owner_epoch,
+                "tracks": [item, item],
+                "next_offset": 28,
+                "total": 40,
+            },
+        )
+        self.assertEqual(self.reads(), [(path, {"offset": "20", "limit": "20"})])
+        self.assertEqual(self._writes(), [])
+
+    async def test_album_tracks_last_empty_and_fully_filtered_pages(self):
+        path = "/spotify/albums/" + sid("A", 1) + "/tracks"
+        uri = album(1)["uri"]
+        track = {
+            "id": sid("T", 1),
+            "uri": "spotify:track:" + sid("T", 1),
+            "type": "track",
+            "name": "Song",
+            "artists": album(1)["artists"],
+        }
+        self.calls.clear()
+        self.overrides = {path: page([track])}
+        data = await self.call("get_collection_tracks", uri=uri)
+        self.assertEqual(
+            data["tracks"],
+            [{"uri": track["uri"], "name": "Song", "artist": "First, Second"}],
+        )
+        self.assertIsNone(data["next_offset"])
+        self.assertEqual(self.reads(), [(path, {"offset": "0", "limit": "20"})])
+        self.overrides = {path: page([])}
+        empty = await self.call("get_collection_tracks", uri=uri)
+        self.assertEqual(empty["total"], 0)
+        self.assertIsNone(empty["next_offset"])
+        self.overrides = {
+            path: {**page([None], limit=1, next_page="unused"), "total": 2}
+        }
+        filtered = await self.call("get_collection_tracks", uri=uri, limit=1)
+        self.assertEqual(filtered["tracks"], [])
+        self.assertEqual(filtered["next_offset"], 1)
+        self.assertEqual(self._writes(), [])
+
+    async def test_collection_closed_request_and_provider_failures(self):
+        service = "get_collection_tracks"
+        uri = playlist(1)["uri"]
+        path = "/spotify/playlists/" + sid("P", 1) + "/items"
+        self.assertIs(
+            self.hass.services.supports_response("podconnect", service),
+            SupportsResponse.ONLY,
+        )
+        self.calls.clear()
+        for bad in (
+            {"uri": artist(2)["uri"]},
+            {"uri": uri + "/tracks"},
+            {"offset": True},
+            {"offset": -1},
+            {"offset": 10000},
+            {"limit": 21},
+            {"fields": "private"},
+        ):
+            result = await self._service(
+                service,
+                {
+                    "config_entry_id": "account-alpha",
+                    "uri": uri,
+                    **bad,
+                },
+            )
+            self.assertEqual(result[0], 400)
+        self.assertEqual(self.reads(), [])
+        for bad in (
+            {"limit": 15},
+            {"offset": True},
+            {"total": 10001},
+            {"total": 0},
+            {"items": [{"item": {"type": "track", "uri": "bad"}}]},
+            {"next": "unused"},
+            {"items": [], "total": 1, "next": "unused"},
+        ):
+            self.overrides = {path: {**page([None]), **bad}}
+            with self.assertRaises(HomeAssistantError):
+                await self.call(service, uri=uri)
+        for status in (403, 404, 429):
+            self.calls.clear()
+            self.statuses = {path: status}
+            message = "rate limited" if status == 429 else "unavailable"
+            with self.assertRaisesRegex(HomeAssistantError, message) as err:
+                await self.call(service, uri=uri)
+            self.assertNotIn("PRIVATE", str(err.exception))
+            self.assertEqual(len(self.reads()), 1)
+        self.assertEqual(self._writes(), [])
+
+    async def test_collection_replaced_owner_cannot_publish(self):
+        owner = self.entries[0].runtime_data
+        self.hold_path = "/spotify/albums/" + sid("A", 1) + "/tracks"
+        self.overrides = {self.hold_path: page([])}
+        pending = self._task(self.call("get_collection_tracks", uri=album(1)["uri"]))
+        await asyncio.wait_for(self.entered.wait(), 3)
+        owner.coordinator.owner_epoch = "replaced-owner"
+        self.release.set()
+        with self.assertRaisesRegex(HomeAssistantError, "owner replaced"):
+            await pending
+        self.assertEqual(self._writes(), [])

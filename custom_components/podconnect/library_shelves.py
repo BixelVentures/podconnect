@@ -20,6 +20,8 @@ from .const import DOMAIN
 from .observations import current
 
 SHELF_MAX_LIMIT = 20
+COLLECTION_MAX_TOTAL = 10000
+_COLLECTION_URI = re.compile(r"spotify:(album|playlist):[A-Za-z0-9]{22}")
 RECENT_CONTEXT_MAX_LIMIT = 12
 RECENT_PLAYS_READ = 50
 READ_TIMEOUT_S = 8
@@ -159,6 +161,90 @@ def project_saved_albums(raw, account, epoch, limit):
         "albums",
         _unique(albums, "saved albums"),
         more,
+    )
+
+
+def _collection_offset(value):
+    if type(value) is not int or not 0 <= value < COLLECTION_MAX_TOTAL:
+        raise vol.Invalid("offset must be an integer from 0 to 9999")
+    return value
+
+
+def _collection_uri(value):
+    if not isinstance(value, str) or not _COLLECTION_URI.fullmatch(value):
+        raise vol.Invalid("Expected a Spotify album or playlist URI")
+    return value
+
+
+def project_collection_tracks(raw, account, epoch, uri, offset, limit):
+    """Preserve provider order and duplicates. Only raw positions advance the cursor."""
+    if not isinstance(raw, dict):
+        raise _malformed("collection")
+    rows, total, next_page = raw.get("items"), raw.get("total"), raw.get("next")
+    if (
+        not isinstance(rows, list)
+        or len(rows) > limit
+        or type(raw.get("offset")) is not int
+        or raw["offset"] != offset
+        or type(raw.get("limit")) is not int
+        or raw["limit"] != limit
+        or type(total) is not int
+        or not offset + len(rows) <= total <= COLLECTION_MAX_TOTAL
+        or "next" not in raw
+        or (next_page is not None and not _name(next_page, 2048))
+    ):
+        raise _malformed("collection")
+    end = offset + len(rows)
+    if (next_page is not None) != (end < total) or (not rows and end < total):
+        raise _malformed("collection")
+    tracks = []
+    for row in rows:
+        if row is None:
+            continue
+        if not isinstance(row, dict):
+            raise _malformed("collection")
+        if row.get("is_local"):
+            continue
+        if uri.startswith("spotify:playlist:"):
+            # Current Spotify wraps every entry in item. Older responses use
+            # track. An explicit null item is unavailable, never a fallback.
+            if "item" not in row and "track" not in row:
+                raise _malformed("playlist item")
+            row = row.get("item", row.get("track"))
+            if row is None:
+                continue
+            if not isinstance(row, dict):
+                raise _malformed("playlist item")
+        if (
+            row.get("type") == "episode"
+            or row.get("is_local")
+            or row.get("is_playable", True) is not True
+            or row.get("restrictions")
+        ):
+            continue
+        item = _object(row, "track")
+        artist = _artist_text(row.get("artists"))
+        if not item or not artist or not artist.strip() or not item["name"].strip():
+            raise _malformed("collection track")
+        track = {"uri": item["uri"], "name": item["name"], "artist": artist}
+        artwork = spotify_image_artwork(row.get("album"), "album_cover")
+        if artwork:
+            track["artwork"] = {"url": artwork["url"]}
+        tracks.append(track)
+    return _bounded(
+        {
+            "ok": True,
+            "schema": "podconnect.collection_tracks.v1",
+            "config_entry_id": account,
+            "owner_epoch": epoch,
+            "source": "spotify_web_api",
+            "uri": uri,
+            "offset": offset,
+            "limit": limit,
+            "tracks": tracks,
+            "next_offset": end if end < total else None,
+            "total": total,
+        }
     )
 
 
@@ -376,7 +462,7 @@ async def _resolve(owner, check_owner, before_send, candidate):
 
 
 def register_library_shelves(hass, library_owner):
-    """Register the four response-only Find musik reads once."""
+    """Register the response-only Find musik reads once."""
     account_field = vol.All(str, vol.Length(min=1, max=1024))
 
     async def top_artists(call):
@@ -412,6 +498,31 @@ def register_library_shelves(hass, library_owner):
             524288,
         )
         return project_saved_albums(raw, account, epoch, limit)
+
+    async def collection_tracks(call):
+        account, uri, offset, limit = (
+            call.data[k] for k in ("config_entry_id", "uri", "offset", "limit")
+        )
+        owner, epoch, check, send = _owner_scope(
+            hass, library_owner, account, "Collection tracks"
+        )
+        _, kind, identifier = uri.split(":")
+        # No fallback to a different account or endpoint on a restricted playlist.
+        path = (
+            f"/albums/{identifier}/tracks"
+            if kind == "album"
+            else f"/playlists/{identifier}/items"
+        )
+        raw = await _read(
+            owner,
+            check,
+            send,
+            "collection tracks",
+            path,
+            {"offset": offset, "limit": limit},
+            524288,
+        )
+        return project_collection_tracks(raw, account, epoch, uri, offset, limit)
 
     async def saved_shows(call):
         account, limit = (call.data[k] for k in ("config_entry_id", "limit"))
@@ -472,6 +583,15 @@ def register_library_shelves(hass, library_owner):
             saved_albums,
             {
                 vol.Required("config_entry_id"): account_field,
+                shelf_limit: _limit(SHELF_MAX_LIMIT),
+            },
+        ),
+        "get_collection_tracks": (
+            collection_tracks,
+            {
+                vol.Required("config_entry_id"): account_field,
+                vol.Required("uri"): _collection_uri,
+                vol.Optional("offset", default=0): _collection_offset,
                 shelf_limit: _limit(SHELF_MAX_LIMIT),
             },
         ),

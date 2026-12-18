@@ -1007,6 +1007,36 @@ saved_albums:
           max: 20
           mode: box
 
+get_collection_tracks:
+  name: Read tracks from a Spotify album or playlist
+  description: Response-only page for the selected account. Uses Spotify's original order and positions, skipping unavailable items. Use next_offset for the following page. Some playlists do not permit reads. No playback.
+  fields:
+    config_entry_id:
+      required: true
+      selector:
+        config_entry:
+          integration: podconnect
+    uri:
+      required: true
+      selector:
+        text:
+    offset:
+      required: false
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 9999
+          mode: box
+    limit:
+      required: false
+      default: 20
+      selector:
+        number:
+          min: 1
+          max: 20
+          mode: box
+
 saved_shows:
   name: Read this account's saved Spotify podcasts
   description: Response-only first page (at most 20) of saved shows with id, uri, name, publisher (null when Spotify does not send it) and optional cover. Carries config_entry_id and owner_epoch. No playback.
