@@ -1,3 +1,7 @@
+## Speakers 0.26.137 — Nyt musikvalg efter skift af Spotify-session
+
+- Når Spotify skifter session på den samme højttaler, kan Chad og PodView vælge ny musik på den eksisterende forbindelse. Speakers kontrollerer først, at den stadig tilhører det samme rum, den samme konto og den samme afspiller. Hvis det ikke kan bekræftes, bliver handlingen afvist og årsagen registreret.
+
 ## Control 0.10.64 — Se numrene på et album eller en playliste
 
 - PodView kan hente op til 20 numre ad gangen i Spotifys rækkefølge uden at starte eller ændre afspilningen. Lokale filer, podcastepisoder og utilgængelige numre springes over.
