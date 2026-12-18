@@ -10,6 +10,7 @@ import asyncio
 import copy
 import json as json_module
 import random
+import re
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -32,7 +33,11 @@ _LIBRARY_READ_PATHS = (
     "/me/shows",
     "/me/player/recently-played",
 )
-_LIBRARY_READ_PREFIXES = ("/albums/", "/artists/", "/playlists/", "/shows/")
+_LIBRARY_OBJECT_PATH = re.compile(
+    r"/(?:albums|artists|playlists|shows)/[A-Za-z0-9]{22}"
+    r"|/albums/[A-Za-z0-9]{22}/tracks"
+    r"|/playlists/[A-Za-z0-9]{22}/items"
+)
 
 
 class SpotifyApiError(Exception):
@@ -486,13 +491,7 @@ class SpotifyApi:
         max_bytes: int = 262144,
     ) -> Any:
         """One bounded GET of a read-only library endpoint through this owner."""
-        if path not in _LIBRARY_READ_PATHS and not (
-            path.startswith(_LIBRARY_READ_PREFIXES)
-            and path.count("/") == 2
-            and path.rsplit("/", 1)[1].isascii()
-            and path.rsplit("/", 1)[1].isalnum()
-            and len(path.rsplit("/", 1)[1]) == 22
-        ):
+        if path not in _LIBRARY_READ_PATHS and not _LIBRARY_OBJECT_PATH.fullmatch(path):
             raise SpotifyApiError("Unsupported library read")
         return await self._request(
             "GET",
