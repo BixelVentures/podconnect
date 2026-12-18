@@ -1,3 +1,8 @@
+## Control 0.10.64 — Se numrene på et album eller en playliste
+
+- PodView kan hente op til 20 numre ad gangen i Spotifys rækkefølge uden at starte eller ændre afspilningen. Lokale filer, podcastepisoder og utilgængelige numre springes over.
+- Læsningen bruger den valgte Spotify-konto. Visse playlister, herunder Spotifys egne redaktionelle playlister, kan være utilgængelige.
+
 ## Speakers 0.26.136 / Control 0.10.63 — Sæt et nummer i kø
 
 - Du kan føje ét Spotify-nummer til den aktive højttalers kø. Det placeres efter de øvrige valgte numre og før resten af afspilningslisten. Musikken fortsætter uden skift af nummer, rum eller lydstyrke.
