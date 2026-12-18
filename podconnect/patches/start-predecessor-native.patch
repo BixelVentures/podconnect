@@ -1,0 +1,277 @@
+diff --git a/daemon/content_predecessor.go b/daemon/content_predecessor.go
+new file mode 100644
+index 0000000..8c3c569
+--- /dev/null
++++ b/daemon/content_predecessor.go
+@@ -0,0 +1,97 @@
++package daemon
++
++import (
++	"context"
++	"time"
++)
++
++// A phone takeover or autoplay can change the Spotify session on the same
++// proven START writer. Keep the live session for all actor guards. Only the
++// predecessor sent to OwnTone must match the earlier immutable C receipt.
++// Store no pointer back to the prior operation (STARTs must not form a chain).
++type contentPredecessor struct {
++	generation uint64
++	offer      string
++}
++
++func (p *AppPlayer) startPredecessorCurrent(c *contentCapture) bool {
++	if c == nil {
++		return false
++	}
++	if c.predecessor == nil {
++		return true
++	}
++	a := p.app
++	a.moveCustodyMu.Lock()
++	defer a.moveCustodyMu.Unlock()
++	return !a.moveCustodyUnknown && a.retirementPending == nil && a.manualRelease == nil &&
++		a.moveCustody == nil && a.startCustody != nil && a.startCustody.Offer.OfferID == c.predecessor.offer &&
++		a.openedWriterOwner == p && a.openedWriterGeneration == c.predecessor.generation
++}
++
++// Called on the player actor only for explicit content starts. Alias probes,
++// moves and dealer transfers retain their existing ownership rules.
++func (p *AppPlayer) captureStart(ctx context.Context, scope roomVolumeScope) (*contentCapture, error) {
++	c, err := p.captureContent(scope)
++	if err != nil || c.OldOwner == nil {
++		return c, err
++	}
++	if err := p.bindStartPredecessor(ctx, c); err != nil {
++		return nil, errStartPredecessorUnproven
++	}
++	return c, nil
++}
++
++func (p *AppPlayer) bindStartPredecessor(ctx context.Context, c *contentCapture) error {
++	a := p.app
++	a.moveCustodyMu.Lock()
++	prior, generation := a.startCustody, a.openedWriterGeneration
++	a.moveCustodyMu.Unlock()
++	if prior == nil {
++		return nil
++	}
++	prior.mu.Lock()
++	if prior.Actual == nil {
++		prior.mu.Unlock()
++		return ErrAliasConflict
++	}
++	committed, offer := *prior.Actual, prior.Offer.OfferID
++	prior.mu.Unlock()
++	if committed == *c.OldOwner {
++		return nil
++	}
++	if !sameCompletedRoom(committed, *c.OldOwner) || offer == "" || generation == 0 {
++		return ErrAliasConflict
++	}
++	c.predecessor = &contentPredecessor{generation: generation, offer: offer}
++	c.OldOwner = &committed
++	return p.verifyStartPredecessor(ctx, c)
++}
++
++func (p *AppPlayer) verifyStartPredecessor(ctx context.Context, c *contentCapture) error {
++	if c == nil {
++		return ErrAliasConflict
++	}
++	if c.predecessor == nil {
++		return nil
++	}
++	if !p.startPredecessorCurrent(c) || c.OldOwner == nil || p.primaryStream == nil ||
++		p.primaryStream != c.Primary || c.Source == nil || c.Source != p.primaryStream.Source {
++		return ErrAliasConflict
++	}
++	live := *c.OldOwner
++	live.ConnectionID, live.SessionID = c.Connection, c.SessionID
++	check, cancel := context.WithTimeout(ctx, time.Second)
++	defer cancel()
++	w, err := p.verifyCompletedWriterPhase(check, live, "verify-current")
++	if err != nil || check.Err() != nil || w == nil || w.start == nil || !p.startPredecessorCurrent(c) {
++		return ErrAliasConflict
++	}
++	w.start.mu.Lock()
++	defer w.start.mu.Unlock()
++	if w.start.Offer.OfferID != c.predecessor.offer || w.start.Actual == nil || *w.start.Actual != *c.OldOwner ||
++		w.start.Capture == nil || w.start.Capture.Incarnation != c.Incarnation || w.start.Capture.Pipe != c.Pipe {
++		return ErrAliasConflict
++	}
++	return nil
++}
+diff --git a/daemon/content_predecessor_test.go b/daemon/content_predecessor_test.go
+new file mode 100644
+index 0000000..bc0bf59
+--- /dev/null
++++ b/daemon/content_predecessor_test.go
+@@ -0,0 +1,69 @@
++package daemon
++
++import (
++	"context"
++	"testing"
++)
++
++func TestStartPredecessorRejectsReplacedOrUnknownWriter(t *testing.T) {
++	p, _ := roomTransportAdmittedFixture(t)
++	op := &contentOperation{Owner: p}
++	op.Offer.OfferID = "offer"
++	p.app.openedWriterOwner = p
++	p.app.openedWriterGeneration = 12
++	p.app.startCustody = op
++	c := &contentCapture{predecessor: &contentPredecessor{generation: 12, offer: "offer"}}
++	if !p.startPredecessorCurrent(c) {
++		t.Fatal("matching predecessor rejected")
++	}
++	for _, change := range []string{"unknown", "retired", "generation", "owner", "offer"} {
++		switch change {
++		case "unknown":
++			p.app.moveCustodyUnknown = true
++		case "retired":
++			p.app.startCustody = nil
++		case "generation":
++			p.app.openedWriterGeneration++
++		case "owner":
++			p.app.openedWriterOwner = &AppPlayer{}
++		case "offer":
++			op.Offer.OfferID = "different"
++		}
++		if p.startPredecessorCurrent(c) {
++			t.Fatal("stale writer accepted:", change)
++		}
++		p.app.moveCustodyUnknown = false
++		p.app.startCustody = op
++		p.app.openedWriterGeneration = 12
++		p.app.openedWriterOwner = p
++		op.Offer.OfferID = "offer"
++	}
++	if !p.startPredecessorCurrent(&contentCapture{}) {
++		t.Fatal("ordinary start rejected")
++	}
++
++}
++
++func TestStartPredecessorRefusesUnprovenSessionHandoff(t *testing.T) {
++	p, offer := roomTransportAdmittedFixture(t)
++	old := offer.Snapshot.roomTransportIdentity
++	op := &contentOperation{Owner: p, Actual: &old}
++	op.Offer.OfferID = "offer"
++	p.app.openedWriterOwner = p
++	p.app.openedWriterGeneration = 12
++	p.app.startCustody = op
++	live := old
++	c := &contentCapture{OldOwner: &live}
++	if err := p.bindStartPredecessor(context.Background(), c); err != nil || c.predecessor != nil {
++		t.Fatal("normal same-session START changed")
++	}
++	live.AliasRevision++
++	if err := p.bindStartPredecessor(context.Background(), c); err == nil || c.predecessor != nil {
++		t.Fatal("changed room revision reused predecessor")
++	}
++	live = old
++	live.SessionID = "new-session"
++	if err := p.bindStartPredecessor(context.Background(), c); err == nil {
++		t.Fatal("unverified writer allowed to stand in for the prior session")
++	}
++}
+diff --git a/daemon/player.go b/daemon/player.go
+index 274633b..fe46ec1 100644
+--- a/daemon/player.go
++++ b/daemon/player.go
+@@ -759,7 +759,7 @@ func (p *AppPlayer) handleApiRequest(ctx context.Context, req ApiRequest) (any,
+ 	case apiCompletedCurrent:
+ 		return p.completedCurrent(req.Data.(completedCurrentRequest))
+ 	case apiContentObserve:
+-		return p.captureContent(req.Data.(roomVolumeScope))
++		return p.captureStart(ctx, req.Data.(roomVolumeScope))
+ 	case apiContentOffer:
+ 		return p.offerContent(req.Data.(contentOfferActorRequest))
+ 	case apiContentClaim:
+diff --git a/daemon/room_completed_writer_test.go b/daemon/room_completed_writer_test.go
+index fb779ad..e27ad97 100644
+--- a/daemon/room_completed_writer_test.go
++++ b/daemon/room_completed_writer_test.go
+@@ -139,6 +139,22 @@ func TestCompletedWriterFreshPhoneSessionAndNextTrackReproof(t *testing.T) {
+ 	}
+ 	p.app.moveCustody = nil
+ 	p.app.startCustody = op
++	op.Actual, op.CReceipt.Actual = &owned, &owned
++	p.app.openedWriterOwner = p
++	p.app.openedWriterGeneration = 4
++	capture := *op.Capture
++	capture.OldOwner = &identity
++	capture.Primary, capture.Source = p.primaryStream, selected
++	capture.Connection, capture.SessionID = p.spotConnId, p.state.player.SessionId
++	if err := p.bindStartPredecessor(context.Background(), &capture); err != nil ||
++		*capture.OldOwner != owned || capture.SessionID != identity.SessionID || capture.Connection != identity.ConnectionID {
++		t.Fatal("next START must carry the journal predecessor without replacing the live Spotify session", err)
++	}
++	p.app.openedWriter.FD = "999"
++	if err := p.verifyStartPredecessor(context.Background(), &capture); err == nil {
++		t.Fatal("replaced writer accepted at consume")
++	}
++	p.app.openedWriter.FD = actualFD
+ 	if _, err := p.verifyCompletedWriter(context.Background(), identity); err != nil {
+ 		t.Fatal("same App/new accepted phone owner lost exact writer", err)
+ 	}
+diff --git a/daemon/room_content.go b/daemon/room_content.go
+index 6e38293..06297c3 100644
+--- a/daemon/room_content.go
++++ b/daemon/room_content.go
+@@ -115,6 +115,7 @@ type contentCapture struct {
+ 	Session                                                                         *session.Session
+ 	Player                                                                          *player.Player
+ 	Primary                                                                         *player.Stream
++	predecessor                                                                     *contentPredecessor
+ 	OldOwner                                                                        *roomTransportIdentity
+ }
+ type contentOperation struct {
+@@ -258,6 +259,7 @@ func (p *AppPlayer) contentBusyLocked() bool {
+ }
+ 
+ // Same conflict classification and text; only the read handler names this stage.
++var errStartPredecessorUnproven = fmt.Errorf("%w", ErrAliasConflict)
+ var errContentPlaybackNotReady = fmt.Errorf("%w", ErrAliasConflict)
+ 
+ func (p *AppPlayer) captureContent(scope roomVolumeScope, readonly ...bool) (*contentCapture, error) {
+diff --git a/daemon/room_content_actor.go b/daemon/room_content_actor.go
+index ced978c..fbfeea3 100644
+--- a/daemon/room_content_actor.go
++++ b/daemon/room_content_actor.go
+@@ -12,7 +12,7 @@ import (
+ 
+ func (p *AppPlayer) consumeContent(request contentActorRequest) (any, error) {
+ 	op := request.Operation
+-	if op == nil {
++	if op == nil || p.verifyStartPredecessor(request.Context, op.Capture) != nil {
+ 		return nil, ErrAliasConflict
+ 	}
+ 	p.aliasMu.Lock()
+diff --git a/daemon/room_content_execute.go b/daemon/room_content_execute.go
+index ce804b5..a666b89 100644
+--- a/daemon/room_content_execute.go
++++ b/daemon/room_content_execute.go
+@@ -172,7 +172,7 @@ func (op *contentOperation) commit(ctx context.Context, server *ConcreteApiServe
+ 	var priorStart *contentOperation
+ 	if op.Owner.app != nil {
+ 		priorMove, priorStart, err = op.Owner.app.contentCustodySnapshot()
+-		if err != nil {
++		if err != nil || !op.Owner.startPredecessorCurrent(op.Capture) {
+ 			failed("custody_snapshot", "owner_changed", "")
+ 			return
+ 		}
+diff --git a/daemon/room_content_http.go b/daemon/room_content_http.go
+index 1ed34f4..a6a92b9 100644
+--- a/daemon/room_content_http.go
++++ b/daemon/room_content_http.go
+@@ -83,6 +83,8 @@ func (s *ConcreteApiServer) handleContentControls(w http.ResponseWriter, r *http
+ 		stage := "capture_unavailable"
+ 		if errors.Is(err, errContentPlaybackNotReady) {
+ 			stage = "playback_not_ready"
++		} else if errors.Is(err, errStartPredecessorUnproven) {
++			stage = "start_predecessor_unproven"
+ 		}
+ 		s.log.Warnf("content_read_failed stage=%s", stage)
+ 		roomTransportResponse(w, nil, err)
