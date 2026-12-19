@@ -66,3 +66,4 @@ f468b51250a6b8b892765295fd5ddfdc4e20f34a1c4f4758d50b79380d1fe406  /patches/conte
 35775a44a7e5ced28a1013e058ad9c211c5fa932bf1a88280dc20c9940edbb9b  /patches/stored-session-recovery-native.patch
 a08089de8d89789b395a07bd5dd12151551e4eb2d0483c87351607c3cafd7bfc  /patches/queue-append-native.patch
 898af33909dd3a8a27780c6adf5c4c20094b7a4a7049329a1b003d561c72a4ea  /patches/start-predecessor-native.patch
+77e05b335c07a7a428bd8a94d5705fa094ec0c5641bc47e10e79f696e1bf97f7  /patches/player-state-limit-native.patch

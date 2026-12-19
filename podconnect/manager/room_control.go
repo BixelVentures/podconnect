@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -45,16 +46,28 @@ func roomControlHandler(w http.ResponseWriter, r *http.Request) {
 		roomControlFail(w, http.StatusBadRequest, "", reason)
 		return
 	}
+	// Only validated actions and closed reason codes may enter the log. One
+	// per-request random id lets Control and Speakers count this failure once.
+	start := time.Now()
+	fail := func(status int, source, code, reason string) {
+		id := r.Header.Get("X-Podconnect-Attempt")
+		if len(id) != 32 || strings.Trim(id, "0123456789abcdef") != "" {
+			id = "-"
+		}
+		log.Printf("room_control event=failed attempt=%s action=%s reason=%s status=%d elapsed_ms=%d",
+			id, q.Action, reason, status, time.Since(start).Milliseconds())
+		roomControlFail(w, status, source, code)
+	}
 	rooms := loadRooms()
 	room := roomByIDIn(rooms, q.RoomID)
 	primary := primaryRoom()
 	if room == nil || primary == nil {
-		roomControlFail(w, http.StatusNotFound, "", "unknown_room")
+		fail(http.StatusNotFound, "", "unknown_room", "unknown_room")
 		return
 	}
 	if q.Action == "claim_interruption" {
 		if !claimInterruption(r, q) {
-			roomControlFail(w, http.StatusConflict, "", "interruption_unavailable")
+			fail(http.StatusConflict, "", "interruption_unavailable", "interruption_unavailable")
 			return
 		}
 		writeJSON(w, roomControlReply{OK: true})
@@ -63,7 +76,7 @@ func roomControlHandler(w http.ResponseWriter, r *http.Request) {
 	cancelInterruption()
 	desiredFromRoomControl(room.ID, q.Action, q.Volume, radioOwner.playingOn(room.ID))
 	if radioOwner.playingOn(room.ID) {
-		roomControlRadio(w, r, q)
+		roomControlRadio(w, r, q, fail)
 		return
 	}
 	ctx := r.Context()
@@ -74,22 +87,36 @@ func roomControlHandler(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		wish = newRoomVolumeWish(primary, room.ID)
 	}
+	beforeRead := roomControlOrder.gen.Load()
 	gl, statusKnown := librespotStatusContext(ctx, primary.Librespot)
 	devs, known := fetchOutputsContext(ctx, primary.OwnTone)
+	if q.Action == "next" || q.Action == "previous" {
+		if ctx.Err() != nil || !statusKnown || !known {
+			reason := "outputs_unavailable"
+			if !statusKnown {
+				reason = "status_unavailable"
+			}
+			if ctx.Err() != nil {
+				reason = "cancelled"
+			}
+			fail(http.StatusServiceUnavailable, "spotify", "room_output_unavailable", reason)
+			return
+		}
+	}
 	if q.Action == "volume" {
 		if wish.superseded() {
 			writeJSON(w, roomControlReply{OK: true})
 			return
 		}
 		if !statusKnown || !known || ctx.Err() != nil || wish.generation != roomControlOrder.gen.Load() || radioOwner.playingOn(room.ID) {
-			roomControlFail(w, http.StatusConflict, "", "room_output_unavailable")
+			fail(http.StatusConflict, "", "room_output_unavailable", "room_output_unavailable")
 			return
 		}
 		// An old selection during transfer cannot turn a bound command into
 		// a quiet-room write, or grant control of the new room's engine.
 		if gl.Active && !gl.Stopped && gl.AliasBinding != nil &&
 			(gl.AliasBinding.RoomID == room.ID) != (activeRouteRoomID(rooms, devs, gl) == room.ID) {
-			roomControlFail(w, http.StatusConflict, "spotify", "room_output_unavailable")
+			fail(http.StatusConflict, "spotify", "room_output_unavailable", "room_output_unavailable")
 			return
 		}
 	}
@@ -101,33 +128,52 @@ func roomControlHandler(w http.ResponseWriter, r *http.Request) {
 			// A quiet room always accepts its volume: it goes on the room's
 			// HomePod output, which is also the room's start level (max 35 %).
 			if err := setQuietRoomVolume(ctx, primary, room, *q.Volume); err != nil {
-				log.Printf("room-control[%s]: quiet volume failed: %v", room.ID, err)
-				roomControlFail(w, http.StatusBadGateway, "", "speaker_unavailable")
+				fail(http.StatusBadGateway, "", "speaker_unavailable", roomControlCause(err))
 				return
 			}
 			setRoomSessionLevel(room.ID, *q.Volume)
 			writeJSON(w, roomControlReply{OK: true, Source: "idle"})
 			return
 		}
-		roomControlFail(w, http.StatusConflict, "", "room_not_playing")
+		fail(http.StatusConflict, "", "room_not_playing", "room_not_playing")
 		return
 	}
 	var err error
 	if q.Action == "volume" {
 		err = wish.send(ctx, primary, room, gl, *q.Volume)
+	} else if q.Action == "next" || q.Action == "previous" {
+		err = roomControlSkip(ctx, primary, room, q.Action, gl, beforeRead)
 	} else {
 		err = roomControlSpotify(primary, room, q)
 	}
 	if err != nil {
-		log.Printf("room-control[%s]: %s failed: %v", room.ID, q.Action, err)
 		if errors.Is(err, errRoomOutput) {
-			roomControlFail(w, http.StatusConflict, "spotify", "room_output_unavailable")
+			reason := "room_output_unavailable"
+			switch stage := roomOutputStage(err); stage {
+			case "skip_expired", "skip_route_changed", "skip_session_changed", "volume_owner", "volume_binding",
+				"volume_retired", "volume_timeout", "volume_output_changed", "volume_session_changed", "volume_route":
+				reason = stage
+			}
+			fail(http.StatusConflict, "spotify", "room_output_unavailable", reason)
 			return
 		}
-		roomControlFail(w, http.StatusBadGateway, "spotify", "speaker_unavailable")
+		fail(http.StatusBadGateway, "spotify", "speaker_unavailable", roomControlCause(err))
 		return
 	}
 	writeJSON(w, roomControlReply{OK: true, Source: "spotify"})
+}
+
+func roomControlCause(err error) string {
+	switch {
+	case errors.Is(err, errPlayerNoSession):
+		return "no_session"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	default:
+		return "speaker_unavailable"
+	}
 }
 
 func (q roomControlRequest) invalid() string {
@@ -180,14 +226,46 @@ func roomControlSpotify(primary, room *Room, q roomControlRequest) error {
 	switch q.Action {
 	case "pause":
 		return roomControlPause(primary)
-	case "next":
-		return librespotTransport(base, q.Action)
-	case "previous":
-		return librespotTransport(base, "prev")
 	case "seek":
 		return librespotPostJSON(base, "/player/seek", map[string]int{"position": *q.PositionMS})
 	}
 	return fmt.Errorf("unsupported action %q", q.Action)
+}
+
+// A queued tap must still belong to the same Spotify session and output.
+// The track itself can change: two presses are two distinct skips.
+func roomControlSkip(ctx context.Context, primary, room *Room, action string, initial glStatus, beforeRead uint64) error {
+	queued := !roomControlOrder.mu.TryLock()
+	generation := roomControlOrder.gen.Add(1)
+	if queued {
+		roomControlOrder.mu.Lock()
+	}
+	defer roomControlOrder.mu.Unlock()
+	if ctx.Err() != nil || radioOwner.playingOn(room.ID) {
+		return roomOutputRefused("skip_expired")
+	}
+	if queued || generation != beforeRead+1 {
+		rooms := loadRooms()
+		target := roomByIDIn(rooms, room.ID)
+		engine := primaryRoom()
+		if target == nil || target.HomepodID != room.HomepodID || engine == nil ||
+			engine.ID != primary.ID || engine.Librespot != primary.Librespot || engine.OwnTone != primary.OwnTone {
+			return roomOutputRefused("skip_route_changed")
+		}
+		gl, ok := librespotStatusContext(ctx, primary.Librespot)
+		if !ok || !gl.Active || gl.Stopped || gl.accountSHA != initial.accountSHA ||
+			gl.SelAlias != initial.SelAlias || !sameAliasBinding(gl.AliasBinding, initial.AliasBinding) {
+			return roomOutputRefused("skip_session_changed")
+		}
+		devs, known := fetchOutputsContext(ctx, primary.OwnTone)
+		if !known || len(devs) == 0 || activeRouteRoomID(rooms, devs, gl) != room.ID || radioOwner.playingOn(room.ID) {
+			return roomOutputRefused("skip_route_changed")
+		}
+	}
+	if action == "previous" {
+		action = "prev"
+	}
+	return librespotTransportContext(ctx, primary.Librespot, action)
 }
 
 // roomVolumeSent is guarded by roomControlOrder.mu.
@@ -286,7 +364,7 @@ func resumeOutcome(err error) error {
 
 // roomControlRadio maps the room command onto the radio: pause stops the
 // station, volume sets it, resume keeps it playing. Tracks do not exist on radio.
-func roomControlRadio(w http.ResponseWriter, r *http.Request, q roomControlRequest) {
+func roomControlRadio(w http.ResponseWriter, r *http.Request, q roomControlRequest, fail func(int, string, string, string)) {
 	command := radioCommand{ActionID: roomControlActionID()}
 	switch q.Action {
 	case "pause":
@@ -298,12 +376,11 @@ func roomControlRadio(w http.ResponseWriter, r *http.Request, q roomControlReque
 		writeJSON(w, roomControlReply{OK: true, Source: "radio"})
 		return
 	default:
-		roomControlFail(w, http.StatusConflict, "radio", "unsupported_for_radio")
+		fail(http.StatusConflict, "radio", "unsupported_for_radio", "unsupported_for_radio")
 		return
 	}
 	if _, err := radioOwner.execute(r.Context(), command); err != nil {
-		log.Printf("room-control[%s]: radio %s failed: %v", q.RoomID, q.Action, err)
-		roomControlFail(w, http.StatusBadGateway, "radio", "speaker_unavailable")
+		fail(http.StatusBadGateway, "radio", "speaker_unavailable", roomControlCause(err))
 		return
 	}
 	writeJSON(w, roomControlReply{OK: true, Source: "radio"})

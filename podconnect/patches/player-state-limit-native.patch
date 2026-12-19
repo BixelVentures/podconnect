@@ -1,0 +1,217 @@
+diff --git a/daemon/player.go b/daemon/player.go
+index fe46ec1..f06d5ac 100644
+--- a/daemon/player.go
++++ b/daemon/player.go
+@@ -90,6 +90,7 @@ type AppPlayer struct {
+ 	secondaryStream *player.Stream
+ 
+ 	prefetchTimer *time.Timer
++	stateRetryAt  time.Time // Player loop only. No pending command or saved payload.
+ 
+ 	aliasMu             sync.Mutex
+ 	aliasRegistry       []ApiAlias
+@@ -166,6 +167,7 @@ func (p *AppPlayer) handleConnectionMessage(ctx context.Context, msg dealer.Mess
+ 		return fmt.Errorf("connection owner retired or reserved")
+ 	}
+ 	if p.spotConnId != id {
++		p.stateRetryAt = time.Time{}
+ 		p.advanceRoomTransportGenerationLocked()
+ 		p.hasInitialConnectState = false
+ 	}
+@@ -1200,6 +1202,9 @@ func (p *AppPlayer) Run(ctx context.Context, apiRecv <-chan ApiRequest, mprisRec
+ 			return
+ 		case <-transportCleanup.C:
+ 			p.discardExpiredRoomTransport()
++			if !p.stateRetryAt.IsZero() {
++				p.updateState(ctx)
++			}
+ 			p.collectAutoplayPreview()
+ 			if preview := p.autoplayPreview; preview != nil && !p.autoplayPreviewCurrent(preview) {
+ 				p.clearAutoplayPreview()
+diff --git a/daemon/player_state.go b/daemon/player_state.go
+index 0b46025..8a86fb8 100644
+--- a/daemon/player_state.go
++++ b/daemon/player_state.go
+@@ -182,13 +182,30 @@ func (p *AppPlayer) initState() {
+ }
+ 
+ func (p *AppPlayer) updateState(ctx context.Context) {
+-	if err := p.putConnectState(ctx, connectpb.PutStateReason_PLAYER_STATE_CHANGED); err != nil {
++	p.publishPlayerState(ctx, p.sess.Spclient())
++}
++
++// During Spotify backoff the actor continues to apply controls and update
++// local state. Its next publication (or maintenance tick) uses the latest
++// state, including paused and end-of-track changes, even if input stopped.
++func (p *AppPlayer) publishPlayerState(ctx context.Context, sp *spclient.Spclient) {
++	if ctx.Err() != nil || time.Now().Before(p.stateRetryAt) {
++		return
++	}
++	p.stateRetryAt = time.Time{}
++	if err := p.putConnectStateWithClient(ctx, connectpb.PutStateReason_PLAYER_STATE_CHANGED, sp); err != nil {
++		if limited, ok := err.(*spclient.StateRateLimit); ok {
++			p.stateRetryAt = limited.RetryAt
++			p.app.log.Warn("Spotify player state rate limited (429), deferring latest state")
++			return
++		}
+ 		p.app.log.WithError(err).Error("failed put state after update")
+ 	}
+ }
+ 
+ func (p *AppPlayer) putConnectState(ctx context.Context, reason connectpb.PutStateReason) error {
+ 	if reason == connectpb.PutStateReason_BECAME_INACTIVE {
++		p.stateRetryAt = time.Time{}
+ 		return p.sess.Spclient().PutConnectStateInactive(ctx, p.spotConnId, false)
+ 	}
+ 	return p.putConnectStateWithClient(ctx, reason, p.sess.Spclient())
+diff --git a/daemon/state_limit_test.go b/daemon/state_limit_test.go
+new file mode 100644
+index 0000000..843c14b
+--- /dev/null
++++ b/daemon/state_limit_test.go
+@@ -0,0 +1,82 @@
++package daemon
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"strings"
++	"testing"
++	"time"
++
++	connectpb "github.com/devgianlu/go-librespot/proto/spotify/connectstate"
++	"google.golang.org/protobuf/proto"
++)
++
++func TestStateLimitDoesNotBlockPlayer(t *testing.T) {
++	p, _ := pc10InitialOwner(t)
++	p.state.active = true
++	p.hasInitialConnectState, p.hasSpotConnId, p.spotConnId = true, true, "fixture"
++	var timestamps []int64
++	sp := pc13Spclient(t, pc13RoundTrip(func(r *http.Request) (*http.Response, error) {
++		data, err := io.ReadAll(r.Body)
++		if err != nil {
++			t.Fatal(err)
++		}
++		var body connectpb.PutStateRequest
++		if proto.Unmarshal(data, &body) != nil || body.PutStateReason != connectpb.PutStateReason_PLAYER_STATE_CHANGED {
++			t.Fatal("expected state update")
++		}
++		timestamps = append(timestamps, body.Device.PlayerState.Timestamp)
++		status := http.StatusTooManyRequests
++		if body.Device.PlayerState.Timestamp == 999 {
++			status = http.StatusOK
++		}
++		return &http.Response{StatusCode: status, Header: http.Header{"Retry-After": {"17"}}, Body: io.NopCloser(strings.NewReader("no JSON"))}, nil
++	}))
++	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
++	defer cancel()
++	before := time.Now()
++	p.publishPlayerState(ctx, sp)
++	if ctx.Err() != nil || len(timestamps) != 1 {
++		t.Fatalf("rate-limited state PUT blocked the player or retried: calls=%d expired=%t", len(timestamps), ctx.Err() != nil)
++	}
++
++	if p.stateRetryAt.Before(before.Add(17*time.Second)) || p.stateRetryAt.After(time.Now().Add(17*time.Second)) {
++		t.Fatal("missing Retry-After deadline")
++	}
++	// The actor receives more changes while blocked, then the user stops.
++	for i := range 25 {
++		p.state.player.Timestamp = int64(200 + i)
++		p.publishPlayerState(ctx, sp)
++	}
++	if len(timestamps) != 1 {
++		t.Fatal("sent a state update during backoff")
++	}
++	p.state.player.Timestamp = 999
++	p.stateRetryAt = time.Now().Add(-time.Second)
++	cancelled, stop := context.WithCancel(ctx)
++	stop()
++	p.publishPlayerState(cancelled, sp)
++	if p.stateRetryAt.IsZero() || len(timestamps) != 1 {
++		t.Fatal("cancelled request consumed the deferred update")
++	}
++	// Same publication path as the player's maintenance tick.
++	p.publishPlayerState(ctx, sp)
++	if len(timestamps) != 2 || timestamps[1] != 999 || !p.stateRetryAt.IsZero() {
++		t.Fatalf("did not flush exactly the latest player state: %v", timestamps)
++	}
++}
++
++func TestStateLimitClearedForReplacement(t *testing.T) {
++	p, _ := pc10InitialOwner(t)
++	p.stateRetryAt = time.Now().Add(time.Minute)
++	sp := pc13Spclient(t, pc13RoundTrip(func(r *http.Request) (*http.Response, error) {
++		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
++	}))
++	if err := p.handleConnectionMessage(context.Background(), pc10Connection("fixture-replacement-connection-00000002"), sp); err != nil {
++		t.Fatal(err)
++	}
++	if !p.stateRetryAt.IsZero() {
++		t.Fatal("carried deferred state over to a replacement connection")
++	}
++}
+diff --git a/spclient/spclient.go b/spclient/spclient.go
+index 7989d56..9715731 100644
+--- a/spclient/spclient.go
++++ b/spclient/spclient.go
+@@ -190,6 +190,23 @@ func (c *Spclient) PutConnectStateInactive(ctx context.Context, spotConnId strin
+ 	}
+ }
+ 
++// StateRateLimit applies only to routine player-state publication. Retry with
++// a fresh state from the player loop, never the serialized request on this stack.
++type StateRateLimit struct{ RetryAt time.Time }
++
++func (e *StateRateLimit) Error() string { return "Spotify player state rate limited (429)" }
++
++func stateRetryAt(now time.Time, value string) time.Time {
++	value = strings.TrimSpace(value)
++	if seconds, err := strconv.ParseUint(value, 10, 32); err == nil {
++		return now.Add(time.Duration(max(seconds, 1)) * time.Second)
++	}
++	if date, err := http.ParseTime(value); err == nil && date.After(now) {
++		return date
++	}
++	return now.Add(3 * time.Second)
++}
++
+ func (c *Spclient) PutConnectState(ctx context.Context, spotConnId string, reqProto *connectpb.PutStateRequest) error {
+ 	reqBody, err := proto.Marshal(reqProto)
+ 	if err != nil {
+@@ -212,6 +229,9 @@ func (c *Spclient) PutConnectState(ctx context.Context, spotConnId string, reqPr
+ 		}
+ 		defer func() { _ = resp.Body.Close() }()
+ 
++		if resp.StatusCode == http.StatusTooManyRequests && reqProto.PutStateReason == connectpb.PutStateReason_PLAYER_STATE_CHANGED {
++			return nil, backoff.Permanent(&StateRateLimit{RetryAt: stateRetryAt(time.Now(), resp.Header.Get("Retry-After"))})
++		}
+ 		if resp.StatusCode != 200 {
+ 			var putError putStateError
+ 			if err := json.NewDecoder(resp.Body).Decode(&putError); err != nil {
+diff --git a/spclient/state_limit_test.go b/spclient/state_limit_test.go
+new file mode 100644
+index 0000000..b22af8a
+--- /dev/null
++++ b/spclient/state_limit_test.go
+@@ -0,0 +1,19 @@
++package spclient
++
++import (
++	"net/http"
++	"testing"
++	"time"
++)
++
++func TestStateLimitRetryAfter(t *testing.T) {
++	now := time.Unix(1700000000, 0).UTC()
++	for header, delay := range map[string]time.Duration{
++		"": 3 * time.Second, "invalid": 3 * time.Second, " 21 ": 21 * time.Second, "0": time.Second,
++		now.Add(time.Minute).Format(http.TimeFormat): time.Minute,
++	} {
++		if got := stateRetryAt(now, header).Sub(now); got != delay {
++			t.Fatalf("Retry-After %q: got %s want %s", header, got, delay)
++		}
++	}
++}

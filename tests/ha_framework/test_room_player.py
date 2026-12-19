@@ -10,6 +10,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry, entity_registry
 
 from custom_components.podconnect.room_player import ROOM_POLL
+from custom_components.podconnect.speakers import SpeakersClient, SpeakersError
 
 
 class RoomPlayerFrameworkTests(unittest.IsolatedAsyncioTestCase):
@@ -47,6 +48,8 @@ class RoomPlayerFrameworkTests(unittest.IsolatedAsyncioTestCase):
             },
         }
         self.control_status = 200
+        self.control_attempts = []
+        self.control_error = "room_not_playing"
         self.switch_status = 200
         await fixture.TargetFrameworkTests.asyncSetUp(self)
         self.calls.clear()
@@ -60,11 +63,12 @@ class RoomPlayerFrameworkTests(unittest.IsolatedAsyncioTestCase):
             ]
             return web.json_response({"rooms": rows})
         if request.path == "/api/room-control":
+            self.control_attempts.append(request.headers.get("X-Podconnect-Attempt"))
             body = await request.json()
             self.calls.append((request.method, request.path, body, False))
             if self.control_status != 200:
                 return web.json_response(
-                    {"ok": False, "error": "room_not_playing"}, status=self.control_status
+                    {"ok": False, "error": self.control_error}, status=self.control_status
                 )
             return web.json_response({"ok": True, "source": "spotify"})
         if request.path == "/api/room-switch" and request.method == "POST" and self.switch_status != 200:
@@ -312,6 +316,64 @@ class RoomPlayerFrameworkTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HomeAssistantError):
             await self.call("media_pause", "room-beta")
         self.assertEqual(self.controls(), [{"room_id": "room-beta", "action": "pause"}])
+
+    async def test_room_control_reports_one_anonymous_cause_per_failed_attempt(self):
+        logger = "custom_components.podconnect.speakers"
+        with self.assertNoLogs(logger, level="WARNING"):
+            await self.call("media_next_track", "room-alpha")
+        for status, error, outcome, reason in (
+            (409, "room_not_playing", "rejected", "room_not_playing"),
+            (409, "room_output_unavailable", "rejected", "room_output_unavailable"),
+            (503, "room_output_unavailable", "rejected", "room_output_unavailable"),
+            (502, "speaker_unavailable", "unknown", "speaker_unavailable"),
+            (409, "private phrase\nroom-alpha", "unknown", "http_error"),
+            (502, "room_not_playing", "unknown", "http_error"),
+        ):
+            self.control_status, self.control_error = status, error
+            with self.subTest(status=status, reason=reason):
+                with self.assertLogs(logger, "WARNING") as logs, self.assertRaises(HomeAssistantError):
+                    await self.call("media_next_track", "room-alpha")
+                self.assertEqual(len(logs.records), 1)
+                self.assertRegex(
+                    logs.records[0].getMessage(),
+                    rf"^room_control event=failed attempt={self.control_attempts[-1]} action=next "
+                    rf"outcome={outcome} reason={reason} status={status} elapsed_ms=\d+$",
+                )
+        self.assertEqual(len(self.controls()), 7)
+        self.assertEqual(len(set(self.control_attempts)), 7)
+        for attempt in self.control_attempts:
+            self.assertRegex(attempt, r"^[a-f0-9]{32}$")
+
+    async def test_room_control_timeout_is_unknown_without_replay(self):
+        session = unittest.mock.Mock()
+        session.request.side_effect = TimeoutError("private details")
+        client = SpeakersClient(session, "http://localhost")
+        with self.assertLogs("custom_components.podconnect.speakers", "WARNING") as logs:
+            with self.assertRaises(SpeakersError):
+                await client.room_control("room-alpha", "previous")
+        session.request.assert_called_once()
+        attempt = session.request.call_args.kwargs["headers"]["X-Podconnect-Attempt"]
+        self.assertEqual(len(logs.records), 1)
+        self.assertRegex(
+            logs.records[0].getMessage(),
+            rf"^room_control event=failed attempt={attempt} action=previous "
+            r"outcome=unknown reason=timeout status=none elapsed_ms=\d+$",
+        )
+
+    async def test_interruption_control_uses_its_own_anonymous_attempt(self):
+        self.control_status, self.control_error = 409, "interruption_unavailable"
+        with self.assertLogs("custom_components.podconnect.speakers", "WARNING") as logs:
+            with self.assertRaises(SpeakersError):
+                await self.entries[0].runtime_data.speakers.claim_interruption("room-alpha", "a" * 32)
+        self.assertEqual(len(self.control_attempts), 1)
+        self.assertRegex(self.control_attempts[0], r"^[a-f0-9]{32}$")
+        self.assertNotEqual(self.control_attempts[0], "a" * 32)
+        self.assertEqual(len(logs.records), 1)
+        self.assertRegex(
+            logs.records[0].getMessage(),
+            rf"^room_control event=failed attempt={self.control_attempts[0]} action=claim_interruption "
+            r"outcome=rejected reason=interruption_unavailable status=409 elapsed_ms=\d+$",
+        )
 
     async def test_play_media_selects_the_room_and_plays_on_the_speaker(self):
         await self.call(

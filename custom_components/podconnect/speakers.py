@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
+import secrets
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from aiohttp import ClientError, ClientTimeout
@@ -35,6 +37,52 @@ class SpeakersError(Exception):
             if isinstance(room_read_reason, str)
             and room_read_reason in ROOM_READ_REASONS
             else None
+        )
+
+
+class _ControlAttempt:
+    """One anonymous reference per command, shared with Speakers but never reused."""
+
+    def __init__(self, action: str) -> None:
+        allowed = {"pause", "resume", "next", "previous", "volume", "seek", "claim_interruption"}
+        self.action = action if action in allowed else "other"
+        self.ref = secrets.token_hex(16)
+        self.started = asyncio.get_running_loop().time()
+        self.status: int | None = None
+        self.reason = "http_error"
+        self.outcome = "unknown"
+
+    def classify(self, reply) -> None:
+        if not isinstance(reply, dict) or reply.get("ok") is not False:
+            return
+        reason = reply.get("error")
+        if not isinstance(reason, str):
+            return
+        if self.status == 502 and reason == "speaker_unavailable":
+            # The engine may have acted before Speakers lost the response.
+            self.reason = reason
+        elif (
+            (self.status == 400 and reason in {"invalid_request", "invalid_arguments", "unsupported_action"})
+            or (self.status == 404 and reason == "unknown_room")
+            or (self.status == 409 and reason in {
+                "room_output_unavailable", "room_not_playing", "unsupported_for_radio", "interruption_unavailable",
+            })
+            # Speakers rejects a skip before dispatch when the routing read fails.
+            or (self.status == 503 and reason == "room_output_unavailable" and self.action in {"next", "previous"})
+        ):
+            self.outcome, self.reason = "rejected", reason
+
+    def log_failure(self, err: SpeakersError) -> None:
+        if isinstance(err.__cause__, TimeoutError):
+            self.reason = "timeout"
+        elif isinstance(err.__cause__, ClientError):
+            self.reason = "transport_error"
+        elif self.status == 200:
+            self.reason = "invalid_response"
+        elapsed = round((asyncio.get_running_loop().time() - self.started) * 1000)
+        logging.getLogger(__name__).warning(
+            "room_control event=failed attempt=%s action=%s outcome=%s reason=%s status=%s elapsed_ms=%d",
+            self.ref, self.action, self.outcome, self.reason, self.status or "none", elapsed,
         )
 
 
@@ -80,8 +128,11 @@ class SpeakersClient:
         queue_autoplay: bool = False,
         queue_edit: bool = False,
         playback_cursor: str | None = None,
+        control: _ControlAttempt | None = None,
     ):
         headers = {"Accept": "application/json"}
+        if control is not None:
+            headers["X-Podconnect-Attempt"] = control.ref
         if playback_cursor is not None:
             headers["X-Podconnect-Playback-Revision"] = playback_cursor
             headers["Cache-Control"] = "no-store"
@@ -101,6 +152,8 @@ class SpeakersClient:
                     allow_redirects=False,
                     timeout=ClientTimeout(total=budget - 1),
                 ) as response:
+                    if control is not None:
+                        control.status = response.status
                     if playback_cursor is not None and response.status == 204:
                         return None
                     diagnostic = (
@@ -109,10 +162,11 @@ class SpeakersClient:
                         and path.startswith("/api/room-transport/state?")
                         and response.status == 409
                     )
-                    if response.status != 200 and not diagnostic:
+                    control_failure = control is not None and response.status in {400, 404, 409, 502, 503}
+                    if response.status != 200 and not diagnostic and not control_failure:
                         raise SpeakersError(f"Speakers returned HTTP {response.status}")
                     raw = bytearray()
-                    max_bytes = 512 if playback_cursor is not None else 65536
+                    max_bytes = 512 if playback_cursor is not None or control_failure else 65536
                     async for chunk in response.content.iter_chunked(8192):
                         raw.extend(chunk)
                         if len(raw) > max_bytes:
@@ -127,6 +181,9 @@ class SpeakersClient:
                         return result
 
                     value = json.loads(raw, object_pairs_hook=pairs)
+                    if control_failure:
+                        control.classify(value)
+                        raise SpeakersError(f"Speakers returned HTTP {response.status}")
                     if diagnostic:
                         reason = None
                         if (
@@ -346,11 +403,9 @@ class SpeakersClient:
 
     async def claim_interruption(self, room_id: str, key: str) -> None:
         """Atomically consume the exact saved pause. This never starts the engine."""
-        reply = await self._request("POST", "/api/room-control", {
+        await self._send_control({
             "room_id": room_id, "action": "claim_interruption", "interruption_id": key,
-        })
-        if not isinstance(reply, dict) or reply.get("ok") is not True:
-            raise SpeakersError("Interruption claim rejected")
+        }, budget=5)
 
     async def room_control(
         self,
@@ -369,9 +424,21 @@ class SpeakersClient:
         # A resume may heal (reload the track at its position) before it answers; Speakers replies within 2.5 s
         # and finishes a longer heal in the background. The old 4 s timeout turned such a resume into HA's 500
         # while the music then played (Green 30 Nov 09:19).
-        reply = await self._request("POST", "/api/room-control", body, budget=ROOM_CONTROL_BUDGET_S)
-        if not isinstance(reply, dict) or reply.get("ok") is not True:
-            raise SpeakersError("Room control rejected")
+        await self._send_control(body, budget=ROOM_CONTROL_BUDGET_S)
+
+    async def _send_control(self, body: dict, *, budget: int) -> None:
+        attempt = _ControlAttempt(body["action"])
+        try:
+            reply = await self._request(
+                "POST", "/api/room-control", body, budget=budget, control=attempt,
+            )
+            if not isinstance(reply, dict) or reply.get("ok") is not True:
+                if attempt.action == "claim_interruption":
+                    raise SpeakersError("Interruption claim rejected")
+                raise SpeakersError("Room control rejected")
+        except SpeakersError as err:
+            attempt.log_failure(err)
+            raise
 
     async def pause_native_engine(self) -> None:
         """Account-agnostic local pause of the primary Native engine and its AirPlay.

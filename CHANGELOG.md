@@ -1,3 +1,9 @@
+## Speakers 0.26.138 / Control 0.10.65 — Hurtige sangskift
+
+- Når Spotify beder om en pause i statusopdateringerne, kan afspilleren fortsat behandle tryk. Den sender den nyeste status efter pausen.
+- Næste og forrige kontrollerer ventende tryk igen ved ændret rum, konto eller forbindelse. Afbrudte kald sendes ikke videre efter ventetid. Sangskift gentages aldrig automatisk.
+- Control og Speakers kan sammenholde fejl ved samme tryk med en tilfældig reference uden brugeroplysninger eller sangtitler.
+
 ## Speakers 0.26.137 — Nyt musikvalg efter skift af Spotify-session
 
 - Når Spotify skifter session på den samme højttaler, kan Chad og PodView vælge ny musik på den eksisterende forbindelse. Speakers kontrollerer først, at den stadig tilhører det samme rum, den samme konto og den samme afspiller. Hvis det ikke kan bekræftes, bliver handlingen afvist og årsagen registreret.
