@@ -539,10 +539,16 @@ func owntoneTransport(base, action string) error {
 	return nil
 }
 
+var errPlayerNoSession = errors.New("go-librespot returned HTTP 204 (no session)")
+
 // librespotTransport issues a go-librespot transport command ("pause" or "resume").
 func librespotTransport(base, action string) error {
+	return librespotTransportContext(context.Background(), base, action)
+}
+
+func librespotTransportContext(ctx context.Context, base, action string) error {
 	cl := &http.Client{Timeout: 3 * time.Second}
-	req, err := http.NewRequest(http.MethodPost, base+"/player/"+action, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/player/"+action, nil)
 	if err != nil {
 		return err
 	}
@@ -552,6 +558,9 @@ func librespotTransport(base, action string) error {
 	}
 	defer resp.Body.Close()
 	// The pinned engine uses 204 for ErrNoSession; accepted commands return 200.
+	if resp.StatusCode == http.StatusNoContent {
+		return errPlayerNoSession
+	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("go-librespot %s returned HTTP %d", action, resp.StatusCode)
 	}
