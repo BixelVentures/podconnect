@@ -1,3 +1,7 @@
+## Speakers 0.26.139 — Genoptagelse efter udfald
+
+- Højttalerne venter på den valgte udgang efter en genstart. Mangler udgangen, sendes ingen afspilning eller stopkommando.
+
 ## Speakers 0.26.138 / Control 0.10.65 — Hurtige sangskift
 
 - Når Spotify beder om en pause i statusopdateringerne, kan afspilleren fortsat behandle tryk. Den sender den nyeste status efter pausen.
