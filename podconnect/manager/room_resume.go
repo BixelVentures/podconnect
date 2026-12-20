@@ -14,6 +14,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"regexp"
@@ -113,27 +114,42 @@ func resumePlaybackAfterReset(primary *Room, snap playbackSnapshot, still func()
 	if !resumeTrackURI.MatchString(snap.TrackURI) {
 		return recoveryStopped, "playback_unreadable"
 	}
-	// The fresh engine logs in with its stored credentials.
-	ready := false
-	for deadline := time.Now().Add(resumeEngineReadyWait); ; {
-		if st, ok := readEngineStatus(base); ok && st.Username != "" {
-			ready = true
-			break
-		}
-		if !time.Now().Before(deadline) {
-			break
-		}
-		time.Sleep(resumePoll)
+	// Native can log in before OwnTone listens or discovers the room.
+	// Wait on reads alone within the same budget, never retry an alias POST.
+	ctx, cancel := context.WithTimeout(context.Background(), resumeEngineReadyWait)
+	defer cancel()
+	room := roomByID(snap.RoomID)
+	if room == nil || room.HomepodID == "" {
+		return recoveryStopped, "output_not_ready"
 	}
-	if !ready {
-		return recoveryStopped, "engine_not_ready" // Nothing was started on an engine that never came up.
+	for {
+		reason := "engine_not_ready"
+		if st, ok := readEngineStatus(base); ok && st.Username != "" {
+			outputs, _ := fetchOutputsContext(ctx, primary.OwnTone)
+			if idx, _ := matchOutput(outputs, room.HomepodID, ""); idx >= 0 && ctx.Err() == nil {
+				break
+			}
+			if ok, why := still(); !ok {
+				return recoveryStopped, why
+			}
+			reason = "output_not_ready"
+		}
+		select {
+		case <-ctx.Done():
+			return recoveryStopped, reason
+		case <-time.After(resumePoll):
+		}
 	}
 	if ok, why := still(); !ok {
 		return recoveryStopped, why
 	}
+	current := roomByID(snap.RoomID)
+	if current == nil || current.HomepodID != room.HomepodID {
+		return recoveryStopped, "output_not_ready"
+	}
 	// The fresh engine plays only in the same room, on its HomePod alone.
 	played, refused := false, ""
-	_ = playInRoom(primary, roomByID(snap.RoomID), func() error {
+	_ = playInRoom(primary, current, func() error {
 		if ok, why := still(); !ok {
 			refused = why
 			return nil
