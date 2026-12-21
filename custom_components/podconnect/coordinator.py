@@ -525,7 +525,10 @@ class PodConnectCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 rows = []
                 for read in reads:
                     state, kind, status = "pending", "none", 0
-                    if read.cancelled():
+                    if read is reads[1] and not read_devices:
+                        # keep_devices is a placeholder, not a Spotify request.
+                        state = "cached"
+                    elif read.cancelled():
                         state = "cancelled"
                     elif read.done():
                         error = read.exception()

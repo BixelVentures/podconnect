@@ -775,6 +775,45 @@ class RoomTransportFrameworkTests(CommandFrameworkTests):
             return_response=True,
         )
 
+    async def test_playback_failure_distinguishes_cached_devices_from_a_live_read(self):
+        coordinator = self.entries[0].runtime_data.coordinator
+        read_devices = coordinator.api.devices
+        completed = asyncio.Event()
+
+        async def successful_devices():
+            rows = await read_devices()
+            completed.set()
+            return rows
+
+        async def failed_playback():
+            if refresh_devices:
+                await asyncio.wait_for(completed.wait(), 2)
+            raise SpotifyApiError("private diagnostic sentinel", status=500)
+
+        for refresh_devices, expected in ((False, "cached"), (True, "success")):
+            coordinator._devices_wanted = refresh_devices
+            with (
+                self.subTest(devices=expected),
+                self.assertLogs("custom_components.podconnect", level="WARNING") as captured,
+                patch.object(coordinator.api, "playback_state", failed_playback),
+                patch.object(coordinator.api, "devices", successful_devices),
+            ):
+                await coordinator.async_refresh()
+                self.assertFalse(coordinator.last_update_success)
+                self.assertEqual(completed.is_set(), refresh_devices)
+                diagnostic = [
+                    record.getMessage()
+                    for record in captured.records
+                    if record.getMessage().startswith("playback_poll event=failed ")
+                ]
+                self.assertEqual(len(diagnostic), 1)
+                self.assertIn(
+                    f"playback_status=500 devices={expected} devices_kind=none devices_status=0",
+                    diagnostic[0],
+                )
+                self.assertNotIn("private diagnostic sentinel", diagnostic[0])
+        self.assertEqual(self.calls, [("GET", "/spotify/me/player/devices", None, True)])
+
     async def test_devices_failure_after_playback_keeps_snapshot_unavailable_then_recovers(
         self,
     ):

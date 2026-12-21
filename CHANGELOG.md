@@ -1,3 +1,8 @@
+## Speakers 0.26.140 / Control 0.10.66 — Musik i det valgte rum
+
+- Speakers bevarer afspilningen i det valgte rum, når en anden, ubrugt højttaler forsvinder fra netværket. Et tab af den aktive højttaler afbryder stadig forbindelsen.
+- Ved fejl i Spotifys afspillerstatus skelner Control nu mellem en gemt enhedsliste og et nyt opslag hos Spotify.
+
 ## Speakers 0.26.139 — Genoptagelse efter udfald
 
 - Højttalerne venter på den valgte udgang efter en genstart. Mangler udgangen, sendes ingen afspilning eller stopkommando.
