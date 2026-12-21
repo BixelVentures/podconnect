@@ -97,6 +97,18 @@ index d9c7e47..733e4dd 100644
  void
  outputs_device_remove(struct output_device *remove)
  {
+@@ -2047,7 +2128,10 @@ outputs_device_remove(struct output_device *remove)
+   struct output_device *prev;
+   int ret;
+ 
+-  transport_selection_changed();
++  /* Discovery lost an idle, unselected output. The selected set did not
++   * change; bumping its revision would fence a START on another output. */
++  if (remove->selected || remove->session || remove->advertised)
++    transport_selection_changed();
+   attention_restart_cancel(remove);
+ 
+   // Device stop should be able to handle that we invalidate the device, even
 diff --git a/src/outputs.h b/src/outputs.h
 index 58e54ac..eb22e24 100644
 --- a/src/outputs.h
@@ -212,7 +224,7 @@ diff --git a/tests/outputs_attention_owner.c b/tests/outputs_attention_owner.c
 index a845884..5e410a3 100644
 --- a/tests/outputs_attention_owner.c
 +++ b/tests/outputs_attention_owner.c
-@@ -2088,6 +2088,42 @@ static void exact_pause_confirmation_http_contract(void)
+@@ -2088,6 +2088,84 @@ static void exact_pause_confirmation_http_contract(void)
    }
  }
  
@@ -252,14 +264,57 @@ index a845884..5e410a3 100644
 +  puts("PASS RAOP stop-advertising keeps the AirPlay 2 route: bound read stays 200; AirPlay 2 removal still refuses");
 +}
 +
++/* A different, idle output disappearing from discovery must not silence a
++ * completed START. The active output losing its own advert still fences it. */
++static void idle_output_removal_keeps_playing_route(void)
++{
++  struct output_device *a=add_device(1), *b=add_device(2);
++  struct output_device advert={.id=2,.type=OUTPUT_TYPE_AIRPLAY,.v4_port=1};
++  struct start_slot owned={0};
++  int session=0;
++  a->v4_address=strdup("192.0.2.10");
++  b->v4_address=strdup("192.0.2.11");
++  assert(a->v4_address && b->v4_address && !b->selected && !b->session);
++  outputs_device_select(a,-1);
++  assert(outputs_device_session_add(1,&session)==0);
++  a->state=OUTPUT_STATE_CONNECTED;
++  outputs_transport_input_changed(777,"/srv/media/spotify",true);
++  owned.result.phase=OUTPUT_START_COMPLETED;
++  owned.result.command.device_id=1;
++  owned.result.target_incarnation=a->incarnation;
++  owned.target_epoch=a->session_epoch;
++  owned.session=&session;
++  assert(transport_identity_get(1,&owned.result.route_identity)==0);
++  start_active=&owned;
++  atomic_store(&start_owned_latch,true);
++  assert(!strcmp(outputs_device_emission(a),"open"));
++
++  assert(outputs_device_family_removed(b,&advert) && !b->session);
++  outputs_device_remove(b);
++  assert(!strcmp(outputs_device_emission(a),"open"));
++  assert(owned.result.route_identity.selection_revision==transport_selection_revision);
++
++  advert.id=1;
++  assert(outputs_device_family_removed(a,&advert));
++  assert(!strcmp(outputs_device_emission(a),"unowned"));
++  atomic_store(&start_owned_latch,false);
++  start_active=NULL;
++  a->session=NULL;
++  a->state=OUTPUT_STATE_STOPPED;
++  outputs_transport_input_changed(0,NULL,false);
++  clear_devices();
++  assert(owned.result.route_identity.selection_revision!=transport_selection_revision);
++}
++
  int main(int argc,char **argv)
  {
    if(argc==2 && !strcmp(argv[1],"--deployed-uid-proc")){
-@@ -2142,6 +2178,7 @@ int main(int argc,char **argv)
+@@ -2142,6 +2220,8 @@ int main(int argc,char **argv)
    exact_room_volume_owner();
    exact_room_volume_http_contract();
    exact_same_owner_burst();
 +  raop_stop_advertising_keeps_airplay_route();
++  idle_output_removal_keeps_playing_route();
    exact_bound_http_contract();
    exact_bound_volume_http_contract();
    move_fd_wire_parser();
