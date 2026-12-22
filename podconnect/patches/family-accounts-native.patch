@@ -147,10 +147,10 @@ index 9914c84..0a03362 100644
  	})
 diff --git a/daemon/accounts.go b/daemon/accounts.go
 new file mode 100644
-index 0000000..938d382
+index 0000000..0dfd61f
 --- /dev/null
 +++ b/daemon/accounts.go
-@@ -0,0 +1,400 @@
+@@ -0,0 +1,408 @@
 +package daemon
 +
 +// One engine, several people: the family's Spotify logins and the change between them.
@@ -494,6 +494,14 @@ index 0000000..938d382
 +	}
 +	app.ownerMu.Lock()
 +	defer app.ownerMu.Unlock()
++	for pending := app.playerTransition; pending != nil && deadline.Err() == nil; pending = app.playerTransition {
++		app.ownerMu.Unlock() // A phone is just taking over: nobody is logged in between the two.
++		select {
++		case <-pending:
++		case <-deadline.Done():
++		}
++		app.ownerMu.Lock()
++	}
 +	return app.accountsLocked(), nil
 +}
 +
