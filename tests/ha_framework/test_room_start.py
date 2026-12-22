@@ -2,6 +2,7 @@
 
 import asyncio
 import unittest
+from types import MappingProxyType
 from unittest.mock import patch
 
 import test_room_player as rooms
@@ -113,6 +114,23 @@ class RoomStartTests(unittest.IsolatedAsyncioTestCase):
         release.set()
         await asyncio.gather(first, second)
         self.assertEqual(self.plays(), [SONG])
+
+    async def test_a_refused_press_leaves_a_start_alone(self):
+        """Dad's song is on its way; a child presses where music may not start, or on something that is nothing."""
+        entry = self.entries[0]
+        rules = {"rooms": {"room-alpha": {"actions": ["pause"], "max_volume": 40}}, "other_account_guard": True,
+                 "unlisted_rooms": "allow"}
+        object.__setattr__(entry, "options", MappingProxyType({**entry.options, "speaker_rules": rules}))
+        for room, content in (("room-alpha", OTHER), ("room-alpha", "a song to search for"), ("room-beta", "spotify:")):
+            with self.subTest(room=room, content=content):
+                self.calls.clear()
+                self.held.clear()
+                start, release = await self.begin(SONG)
+                with self.assertRaises(HomeAssistantError):
+                    await self.start(content, room)
+                release.set()
+                await start
+                self.assertEqual(self.plays(), [SONG])
 
     async def test_volume_and_another_rooms_pause_leave_a_start_alone(self):
         start, release = await self.begin(SONG)
