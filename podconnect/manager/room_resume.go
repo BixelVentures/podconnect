@@ -121,7 +121,7 @@ func (rt *roomRuntime) resumeAfterCrash(now time.Time) {
 	}
 	rt.crashResumedAt = now
 	snap := playbackSnapshot{RoomID: room.ID, ContextURI: resumableContext(contextURI), TrackURI: st.trackURI,
-		PositionMS: max(st.positionMS, 0)}
+		PositionMS: max(st.positionMS, 0), Account: st.accountSHA}
 	gen, end := userCommandGen(room.ID), healBegin(room.ID)
 	go func() {
 		defer end()

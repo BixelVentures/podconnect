@@ -104,6 +104,7 @@ func accountOf(primary *Room) string {
 // accountChanged: the last account's music ended by the family's own choice. No heal, continue offer or wish may start
 // it again on the new one. The radio's rooms keep playing.
 func accountChanged() {
+	roomControlOrder.gen.Add(1) // A heal of the last account's song stops at its next step.
 	for _, room := range loadRooms() {
 		noteUserCommand(room.ID)
 		if desiredSource(room.ID) == sourceSpotify {

@@ -81,7 +81,8 @@ func radioActionHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	reply := map[string]any{"schema": "podconnect.radio-action.v1", "action_id": q.ActionID, "status": "accepted", "retry_allowed": false}
 	if err != nil {
-		reply["status"], reply["error"] = "rejected", radioReason(err, state.Enabled)
+		reply["status"] = "rejected"
+		log.Printf("radio: action rejected reason=%s", radioReason(err, state.Enabled))
 		if !state.Enabled {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		} else {
@@ -91,7 +92,7 @@ func radioActionHandler(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(reply)
 }
 
-// radioReason is why a radio action changed nothing: a short fixed code.
+// radioReason is why a radio action changed nothing: a short fixed code for the log.
 func radioReason(err error, enabled bool) string {
 	switch {
 	case !enabled:

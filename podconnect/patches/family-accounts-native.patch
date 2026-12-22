@@ -1,8 +1,46 @@
+diff --git a/ap/ap.go b/ap/ap.go
+index 95cb95b..474d84d 100644
+--- a/ap/ap.go
++++ b/ap/ap.go
+@@ -38,6 +38,15 @@ func (e *AccesspointLoginError) Error() string {
+ 	return fmt.Sprintf("accesspoint login failed: %s %v", e.Message.ErrorCode.String(), e.Message.ErrorDescription)
+ }
+ 
++// Final: Spotify will not take this login later either.
++func (e *AccesspointLoginError) Final() bool {
++	switch e.Message.GetErrorCode() {
++	case pb.ErrorCode_BadCredentials, pb.ErrorCode_CouldNotValidateCredentials, pb.ErrorCode_ExtraVerificationRequired, pb.ErrorCode_PremiumAccountRequired, pb.ErrorCode_TravelRestriction:
++		return true
++	}
++	return false
++}
++
+ type Accesspoint struct {
+ 	log librespot.Logger
+ 
+@@ -206,8 +215,7 @@ func (ap *Accesspoint) Connect(ctx context.Context, creds *pb.LoginCredentials)
+ 		err := ap.connect(ctx, creds)
+ 		var denied *AccesspointLoginError
+ 		if creds.GetTyp() == pb.AuthenticationType_AUTHENTICATION_STORED_SPOTIFY_CREDENTIALS && errors.As(err, &denied) {
+-			switch denied.Message.GetErrorCode() {
+-			case pb.ErrorCode_BadCredentials, pb.ErrorCode_CouldNotValidateCredentials, pb.ErrorCode_ExtraVerificationRequired, pb.ErrorCode_PremiumAccountRequired, pb.ErrorCode_TravelRestriction:
++			if denied.Final() {
+ 				return backoff.Permanent(err)
+ 			}
+ 		}
 diff --git a/cmd/daemon/file_state_store.go b/cmd/daemon/file_state_store.go
-index bbe0073..1e2f866 100644
+index bbe0073..387e70b 100644
 --- a/cmd/daemon/file_state_store.go
 +++ b/cmd/daemon/file_state_store.go
-@@ -8,6 +8,7 @@ import (
+@@ -1,6 +1,7 @@
+ package main
+ 
+ import (
++	"bytes"
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
+@@ -8,11 +9,15 @@ import (
  	"path/filepath"
  
  	librespot "github.com/devgianlu/go-librespot"
@@ -10,7 +48,15 @@ index bbe0073..1e2f866 100644
  )
  
  type FileStateStore struct {
-@@ -32,7 +33,9 @@ func (s *FileStateStore) Load() (*librespot.AppState, error) {
+ 	statePath       string
+ 	credentialsPath string
++	// The login the file holds: only a change of it waits for the disk, a volume step does not.
++	savedUser  string
++	savedLogin []byte
+ 
+ 	log librespot.Logger
+ }
+@@ -32,7 +37,9 @@ func (s *FileStateStore) Load() (*librespot.AppState, error) {
  	switch {
  	case err == nil:
  		if err := json.Unmarshal(content, state); err != nil {
@@ -21,7 +67,7 @@ index bbe0073..1e2f866 100644
  		}
  		s.log.Debugf("app state loaded")
  	case errors.Is(err, os.ErrNotExist):
-@@ -66,18 +69,12 @@ func (s *FileStateStore) Save(state *librespot.AppState) error {
+@@ -66,18 +73,17 @@ func (s *FileStateStore) Save(state *librespot.AppState) error {
  	state.Lock()
  	defer state.Unlock()
  
@@ -34,13 +80,17 @@ index bbe0073..1e2f866 100644
 -
 -	if err := json.NewEncoder(tmpFile).Encode(state); err != nil {
 -		return fmt.Errorf("failed writing marshalled app state: %w", err)
--	}
++	write := daemon.WriteSynced
++	if login := state.Credentials; login.Username == s.savedUser && bytes.Equal(login.Data, s.savedLogin) {
++		write = func(dir, name string, raw []byte) error { return daemon.WriteReplaced(dir, name, raw, false) }
+ 	}
 -
 -	if err := os.Rename(tmpFile.Name(), s.statePath); err != nil {
-+	if err := daemon.WriteSynced(filepath.Dir(s.statePath), filepath.Base(s.statePath), raw); err != nil {
++	if err := write(filepath.Dir(s.statePath), filepath.Base(s.statePath), raw); err != nil {
  		return fmt.Errorf("failed replacing app state file: %w", err)
  	}
 -
++	s.savedUser, s.savedLogin = state.Credentials.Username, bytes.Clone(state.Credentials.Data)
  	return nil
  }
 diff --git a/cmd/daemon/file_state_store_test.go b/cmd/daemon/file_state_store_test.go
@@ -97,10 +147,10 @@ index 9914c84..0a03362 100644
  	})
 diff --git a/daemon/accounts.go b/daemon/accounts.go
 new file mode 100644
-index 0000000..4562903
+index 0000000..938d382
 --- /dev/null
 +++ b/daemon/accounts.go
-@@ -0,0 +1,378 @@
+@@ -0,0 +1,400 @@
 +package daemon
 +
 +// One engine, several people: the family's Spotify logins and the change between them.
@@ -154,7 +204,9 @@ index 0000000..4562903
 +
 +type accountsRequest struct {
 +	Accounts []string `json:"accounts,omitempty"`
-+	Account  string   `json:"account_sha256,omitempty"`
++	// Removed from the home: only an account named here loses its login.
++	Forget  []string `json:"forget,omitempty"`
++	Account string   `json:"account_sha256,omitempty"`
 +}
 +
 +type accountsReply struct {
@@ -229,11 +281,16 @@ index 0000000..4562903
 +	return WriteSynced(app.accountsDir, account+".json", raw)
 +}
 +
++// readLogin: an account can be changed to only while it belongs to the home.
 +func (app *App) readLogin(account string) (session.StoredCredentials, bool) {
-+	var login session.StoredCredentials
 +	if app.accountsDir == "" || !app.family[account] {
-+		return login, false
++		return session.StoredCredentials{}, false
 +	}
++	return app.savedLogin(account)
++}
++
++func (app *App) savedLogin(account string) (session.StoredCredentials, bool) {
++	var login session.StoredCredentials
 +	raw, err := os.ReadFile(filepath.Join(app.accountsDir, account+".json"))
 +	if err != nil || json.Unmarshal(raw, &login) != nil || len(login.Data) == 0 || hashAccount(login.Username) != account {
 +		return session.StoredCredentials{}, false
@@ -243,19 +300,7 @@ index 0000000..4562903
 +
 +// WriteSynced replaces one private file so that a power cut leaves the old or the new one, never half of it.
 +func WriteSynced(dir, name string, raw []byte) error {
-+	if err := os.MkdirAll(dir, 0o700); err != nil {
-+		return err
-+	}
-+	file, err := os.CreateTemp(dir, name+".*.tmp") // 0600
-+	if err != nil {
-+		return err
-+	}
-+	defer os.Remove(file.Name())
-+	_, err = file.Write(raw)
-+	if err = errors.Join(err, file.Sync(), file.Close()); err != nil {
-+		return err
-+	}
-+	if err := os.Rename(file.Name(), filepath.Join(dir, name)); err != nil {
++	if err := WriteReplaced(dir, name, raw, true); err != nil {
 +		return err
 +	}
 +	folder, err := os.Open(dir)
@@ -265,22 +310,47 @@ index 0000000..4562903
 +	return errors.Join(folder.Sync(), folder.Close())
 +}
 +
-+// permitAccounts takes Control's whole list: only these are kept, every other saved login is deleted.
-+func (app *App) permitAccounts(accounts []string) (*accountsReply, error) {
++// WriteReplaced waits for the disk only when asked to: what is written at every volume step must not.
++func WriteReplaced(dir, name string, raw []byte, synced bool) error {
++	if err := os.MkdirAll(dir, 0o700); err != nil {
++		return err
++	}
++	file, err := os.CreateTemp(dir, name+".*.tmp") // 0600
++	if err != nil {
++		return err
++	}
++	defer os.Remove(file.Name())
++	_, err = file.Write(raw)
++	if synced {
++		err = errors.Join(err, file.Sync())
++	}
++	if err = errors.Join(err, file.Close()); err != nil {
++		return err
++	}
++	return os.Rename(file.Name(), filepath.Join(dir, name))
++}
++
++// permitAccounts takes Control's whole list: only these are kept from now on and can be changed to. A saved login is
++// deleted only when its account is named in forget, so a short or lost list costs nobody their login.
++func (app *App) permitAccounts(accounts, forget []string) (*accountsReply, error) {
++	unreadable := func(account string) bool { return !accountHash.MatchString(account) }
 +	if len(accounts) == 0 || len(accounts) > maxAccounts || app.accountsDir == "" ||
-+		slices.ContainsFunc(accounts, func(account string) bool { return !accountHash.MatchString(account) }) {
-+		return nil, ErrBadRequest // An empty or unreadable list deletes nothing.
++		slices.ContainsFunc(accounts, unreadable) || slices.ContainsFunc(forget, unreadable) ||
++		slices.ContainsFunc(forget, func(account string) bool { return slices.Contains(accounts, account) }) {
++		return nil, ErrBadRequest
 +	}
 +	app.ownerMu.Lock()
 +	defer app.ownerMu.Unlock()
-+	if err := app.forgetStoredLocked(accounts); err != nil {
++	if err := app.forgetLocked(accounts[0], forget); err != nil {
++		app.log.Error("failed deleting a removed account's Spotify login")
 +		return nil, errLoginFailed
 +	}
 +	family := familySet(accounts)
 +	if family == nil {
-+		if err := os.RemoveAll(app.accountsDir); err != nil {
++		if err := os.Remove(filepath.Join(app.accountsDir, familyFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
 +			return nil, errLoginFailed
 +		}
++		_ = os.Remove(app.accountsDir) // Goes only when it is empty.
 +		app.family = nil
 +		return app.accountsLocked(), nil
 +	}
@@ -290,16 +360,6 @@ index 0000000..4562903
 +		return nil, errLoginFailed
 +	}
 +	app.family = family
-+	files, _ := os.ReadDir(app.accountsDir)
-+	for _, file := range files {
-+		if account, ok := strings.CutSuffix(file.Name(), ".json"); file.Name() == familyFile || ok && family[account] {
-+			continue
-+		}
-+		if err := os.Remove(filepath.Join(app.accountsDir, file.Name())); err != nil {
-+			app.log.Error("failed deleting a removed account's Spotify login")
-+			return nil, errLoginFailed
-+		}
-+	}
 +	// The current login was authenticated before the home named it.
 +	saved := session.StoredCredentials{Username: app.state.Credentials.Username, Data: app.state.Credentials.Data}
 +	if player := app.currentPlayer; player != nil && len(player.login.Data) > 0 {
@@ -316,21 +376,29 @@ index 0000000..4562903
 +	return app.accountsLocked(), nil
 +}
 +
-+// forgetStoredLocked takes a removed account out of state.json: a restart uses the home's own account (first in the
-+// list) if its login is kept, else none.
-+func (app *App) forgetStoredLocked(accounts []string) error {
-+	stored := hashAccount(app.state.Credentials.Username)
-+	if !app.family[stored] || slices.Contains(accounts, stored) {
-+		return nil
-+	}
-+	login, _ := app.readLogin(accounts[0])
-+	app.state.Credentials.Username, app.state.Credentials.Data = login.Username, login.Data
-+	if err := app.persistState(); err != nil {
-+		app.log.Error("failed deleting a removed account's Spotify login")
-+		return err
-+	}
-+	if player := app.currentPlayer; player != nil && hashAccount(player.login.Username) == stored {
-+		player.persisted = false
++// forgetLocked deletes the logins of accounts removed from the home. One that is also in state.json leaves it first: a
++// restart then uses the home's own account if its login is kept, else none.
++func (app *App) forgetLocked(home string, forget []string) error {
++	for _, account := range forget {
++		files, _ := filepath.Glob(filepath.Join(app.accountsDir, account+".json*"))
++		if len(files) == 0 {
++			continue // Not one of ours: the login of a home that never had more than one account is not touched.
++		}
++		if hashAccount(app.state.Credentials.Username) == account {
++			login, _ := app.savedLogin(home)
++			app.state.Credentials.Username, app.state.Credentials.Data = login.Username, login.Data
++			if err := app.persistState(); err != nil {
++				return err
++			}
++		}
++		for _, file := range files {
++			if err := os.Remove(file); err != nil {
++				return err
++			}
++		}
++		if player := app.currentPlayer; player != nil && hashAccount(player.login.Username) == account {
++			player.persisted = false
++		}
 +	}
 +	return nil
 +}
@@ -359,6 +427,10 @@ index 0000000..4562903
 +	app.ownerMu.Lock()
 +	app.accountLogin++
 +	mine := app.accountLogin
++	if app.accountStop != nil {
++		app.accountStop() // The newest press does not wait for an older one's login.
++	}
++	app.accountStop = cancel
 +	app.ownerMu.Unlock()
 +	refused := func() error {
 +		app.ownerMu.Lock()
@@ -405,7 +477,7 @@ index 0000000..4562903
 +		}
 +		var refusedLogin *login5.LoginError
 +		var access *ap.AccesspointLoginError
-+		if !temporaryStoredLogin(err) && (errors.As(err, &refusedLogin) || errors.As(err, &access)) {
++		if !temporaryStoredLogin(err) && (errors.As(err, &refusedLogin) || errors.As(err, &access) && access.Final()) {
 +			return nil, errLoginRejected
 +		}
 +		return nil, errLoginFailed
@@ -428,7 +500,7 @@ index 0000000..4562903
 +func (app *App) accountsRequest(ctx context.Context, req ApiRequest) {
 +	body := req.Data.(accountsRequest)
 +	if req.Type == apiAccountsPermit {
-+		reply, err := app.permitAccounts(body.Accounts)
++		reply, err := app.permitAccounts(body.Accounts, body.Forget)
 +		req.Reply(reply, err)
 +		return
 +	}
@@ -461,7 +533,7 @@ index 0000000..4562903
 +	}
 +	kind, valid := apiAccountsPermit, body.Account == ""
 +	if strings.HasSuffix(r.URL.Path, "/login") {
-+		kind, valid = apiAccountsLogin, body.Accounts == nil && accountHash.MatchString(body.Account)
++		kind, valid = apiAccountsLogin, body.Accounts == nil && body.Forget == nil && accountHash.MatchString(body.Account)
 +	}
 +	if !valid {
 +		w.WriteHeader(http.StatusBadRequest)
@@ -481,10 +553,10 @@ index 0000000..4562903
 +}
 diff --git a/daemon/accounts_test.go b/daemon/accounts_test.go
 new file mode 100644
-index 0000000..7a7464e
+index 0000000..3be45dc
 --- /dev/null
 +++ b/daemon/accounts_test.go
-@@ -0,0 +1,410 @@
+@@ -0,0 +1,521 @@
 +package daemon
 +
 +import (
@@ -504,8 +576,10 @@ index 0000000..7a7464e
 +	"time"
 +
 +	librespot "github.com/devgianlu/go-librespot"
++	"github.com/devgianlu/go-librespot/ap"
 +	"github.com/devgianlu/go-librespot/login5"
 +	"github.com/devgianlu/go-librespot/mpris"
++	pbks "github.com/devgianlu/go-librespot/proto/spotify"
 +	pb "github.com/devgianlu/go-librespot/proto/spotify/login5/v3"
 +	"github.com/devgianlu/go-librespot/session"
 +)
@@ -573,7 +647,12 @@ index 0000000..7a7464e
 +
 +func (h *accountHouse) permit(accounts ...string) *accountsReply {
 +	h.Helper()
-+	reply, err := h.app.permitAccounts(accounts)
++	return h.forget(nil, accounts...)
++}
++
++func (h *accountHouse) forget(gone []string, accounts ...string) *accountsReply {
++	h.Helper()
++	reply, err := h.app.permitAccounts(accounts, gone)
 +	if err != nil {
 +		h.Fatal(err)
 +	}
@@ -706,6 +785,70 @@ index 0000000..7a7464e
 +	})
 +}
 +
++// Spotify never answers the first press. The next one is not made to wait for it.
++func TestAPressAfterOneThatHangsWorks(t *testing.T) {
++	inHouse(t, func(h *accountHouse) {
++		h.permit(nora, emil, hashAccount("ida"))
++		for _, name := range []string{"nora", "emil", "ida"} {
++			h.pair(name)
++		}
++		h.spotify = func(ctx context.Context, name string) error {
++			answer := time.After(1500 * time.Millisecond)
++			if name == "nora" {
++				answer = nil
++			}
++			select {
++			case <-answer:
++				return nil
++			case <-ctx.Done():
++				return ctx.Err()
++			}
++		}
++		first := make(chan error, 1)
++		go func() { _, err := h.login(nora); first <- err }()
++		time.Sleep(time.Second)
++		pressed := time.Now()
++		reply, err := h.login(emil)
++		if err != nil || reply.Account != emil || time.Since(pressed) > 2*time.Second {
++			t.Fatalf("%+v %v after %s", reply, err, time.Since(pressed))
++		}
++		if err := <-first; !errors.Is(err, errLoginSuperseded) {
++			t.Fatal(err)
++		}
++	})
++}
++
++// Only a login Spotify will never take sends the person back to their phone.
++func TestABusySpotifyIsNotARefusedLogin(t *testing.T) {
++	inHouse(t, func(h *accountHouse) {
++		h.family()
++		for code, want := range map[pbks.ErrorCode]error{
++			pbks.ErrorCode_TryAnotherAP: errLoginFailed, pbks.ErrorCode_BadCredentials: errLoginRejected,
++		} {
++			h.spotify = func(context.Context, string) error {
++				return &ap.AccesspointLoginError{Message: &pbks.APLoginFailed{ErrorCode: &code}}
++			}
++			if _, err := h.login(nora); !errors.Is(err, want) {
++				t.Errorf("%s: %v", code, err)
++			}
++		}
++	})
++}
++
++func TestALoginBackAfterARestartIsStillKept(t *testing.T) {
++	inHouse(t, func(h *accountHouse) {
++		h.family()
++		if _, err := h.app.replaceAppPlayer(context.Background(), h.app.currentPlayer, func(ctx context.Context) (*AppPlayer, error) {
++			return h.app.restoreStored(ctx, h.create)
++		}); err != nil {
++			t.Fatal(err)
++		}
++		if reply, err := h.login(emil); err != nil || !reply.Persisted {
++			t.Fatalf("%+v %v", reply, err)
++		}
++	})
++}
++
 +func TestAGuestIsNeverStored(t *testing.T) {
 +	inHouse(t, func(h *accountHouse) {
 +		h.family()
@@ -743,28 +886,51 @@ index 0000000..7a7464e
 +	})
 +}
 +
-+func TestRemovedAccountsLoginIsDeleted(t *testing.T) {
++// Only an account the home names as removed loses its login. A short, wrong or forged list takes nothing.
++func TestOnlyANamedAccountsLoginIsDeleted(t *testing.T) {
 +	inHouse(t, func(h *accountHouse) {
 +		h.family()
-+		for _, wrong := range [][]string{nil, {}, {"nora"}, {nora, "../" + emil[3:]}} {
-+			if _, err := h.app.permitAccounts(wrong); !errors.Is(err, ErrBadRequest) {
++		for _, wrong := range []struct{ accounts, gone []string }{
++			{nil, []string{emil}}, {[]string{}, nil}, {[]string{"nora"}, nil}, {[]string{nora, "../" + emil[3:]}, nil},
++			{[]string{nora}, []string{"../" + emil[3:]}}, {[]string{nora, emil}, []string{emil}},
++		} {
++			if _, err := h.app.permitAccounts(wrong.accounts, wrong.gone); !errors.Is(err, ErrBadRequest) {
 +				t.Fatalf("%v accepted", wrong)
 +			}
-+		}
-+		if reply := h.permit(nora, emil); len(reply.Saved) != 2 {
-+			t.Fatal("a wrong list deleted a login")
 +		}
 +		if reply := h.permit(nora, hashAccount("ida")); len(reply.Saved) != 1 || reply.Saved[0] != nora {
 +			t.Fatalf("%+v", reply)
 +		}
-+		if _, err := os.Stat(filepath.Join(h.app.accountsDir, emil+".json")); !errors.Is(err, os.ErrNotExist) {
-+			t.Fatal("removed account's login is still on disk")
++		if h.permit(nora); h.app.family != nil {
++			t.Fatal("still a family")
++		}
++		if h.state.user != "emil" {
++			t.Fatal("a short list changed what a restart uses")
++		}
++		if reply := h.permit(nora, emil); len(reply.Saved) != 2 || !reply.Persisted {
++			t.Fatalf("a short list deleted a login: %+v", reply)
 +		}
 +		if h.permit(nora); h.app.family != nil {
 +			t.Fatal("still a family")
 +		}
++		if reply := h.forget([]string{emil, hashAccount("ida")}, nora); reply.Account != emil || h.state.user != "nora" {
++			t.Fatalf("a restart uses %q, playing %+v", h.state.user, reply)
++		}
++		if _, err := os.Stat(filepath.Join(h.app.accountsDir, emil+".json")); !errors.Is(err, os.ErrNotExist) {
++			t.Fatal("removed account's login is still on disk")
++		}
++	})
++}
++
++// A home that never had more accounts has nothing here to delete: its own login is the engine's.
++func TestAHomeWithOneAccountCannotLoseItsLogin(t *testing.T) {
++	inHouse(t, func(h *accountHouse) {
++		h.pair("nora")
++		if h.forget([]string{nora}, emil); h.state.user != "nora" {
++			t.Fatal("the home's own login is gone")
++		}
 +		if _, err := os.Stat(h.app.accountsDir); !errors.Is(err, os.ErrNotExist) {
-+			t.Fatal("logins left behind")
++			t.Fatal("a folder for one account")
 +		}
 +	})
 +}
@@ -858,7 +1024,9 @@ index 0000000..7a7464e
 +	}
 +	for _, wrong := range []struct{ method, path, body string }{
 +		{"GET", "/accounts", list}, {"POST", "/accounts", `{}`}, {"POST", "/accounts", `{"accounts":[]}`},
-+		{"POST", "/accounts/login", list}, {"POST", "/accounts/login", `{"account_sha256":"nora"}`},
++		{"POST", "/accounts/login", list},
++		{"POST", "/accounts/login", fmt.Sprintf(`{"account_sha256":%q,"forget":[%q]}`, nora, nora)},
++		{"POST", "/accounts", fmt.Sprintf(`{"forget":[%q]}`, nora)}, {"POST", "/accounts/login", `{"account_sha256":"nora"}`},
 +		{"POST", "/accounts", fmt.Sprintf(`{"accounts":[%q],"login":"x"}`, nora)},
 +	} {
 +		if code, _ := call(wrong.method, wrong.path, wrong.body); code/100 != 4 {
@@ -877,11 +1045,12 @@ index 0000000..7a7464e
 +
 +// The login a restart would use must go too, also when the removed account is the one playing.
 +func TestTheRemovedAccountIsNotWhatARestartUses(t *testing.T) {
++	gone := []string{emil}
 +	for name, left := range map[string][]string{"one left": {nora}, "two left": {nora, hashAccount("ida")}} {
 +		t.Run(name, func(t *testing.T) {
 +			inHouse(t, func(h *accountHouse) {
 +				h.family() // Emil is logged in.
-+				if reply := h.permit(left...); reply.Account != emil || h.state.user != "nora" {
++				if reply := h.forget(gone, left...); reply.Account != emil || h.state.user != "nora" {
 +					t.Fatalf("a restart uses %q, playing %+v", h.state.user, reply)
 +				}
 +			})
@@ -890,8 +1059,22 @@ index 0000000..7a7464e
 +	inHouse(t, func(h *accountHouse) {
 +		h.permit(nora, emil)
 +		h.pair("emil")
-+		if h.permit(nora); h.state.user != "" {
++		if h.forget(gone, nora); h.state.user != "" {
 +			t.Fatal("removed account's login is still in state.json")
++		}
++	})
++}
++
++// Spotify answered with another account than the one asked for: the incumbent stays.
++func TestAnotherAccountThanAskedForIsRefused(t *testing.T) {
++	inHouse(t, func(h *accountHouse) {
++		h.family()
++		incumbent := h.app.currentPlayer
++		_, err := h.app.loginAccount(context.Background(), nora, func(context.Context, session.StoredCredentials) (*AppPlayer, error) {
++			return h.player("guest"), nil
++		})
++		if !errors.Is(err, errLoginRejected) || h.app.currentPlayer != incumbent {
++			t.Fatalf("%v", err)
 +		}
 +	})
 +}
@@ -909,10 +1092,10 @@ index 550e426..8834850 100644
  	m.HandleFunc("/player/play", func(w http.ResponseWriter, r *http.Request) {
  		if r.Method != "POST" {
 diff --git a/daemon/app.go b/daemon/app.go
-index 0b462ef..e5e6318 100644
+index 0b462ef..064ad1f 100644
 --- a/daemon/app.go
 +++ b/daemon/app.go
-@@ -63,8 +63,12 @@ type App struct {
+@@ -63,8 +63,13 @@ type App struct {
  	pendingRestore   chan struct{}
  	runCancel        context.CancelFunc
  	closed           bool
@@ -922,12 +1105,13 @@ index 0b462ef..e5e6318 100644
 +	accountsDir  string
 +	family       map[string]bool
 +	accountLogin uint64
++	accountStop  context.CancelFunc
 +	closeOnce    sync.Once
 +	closeErr     error
  }
  
  func parseDeviceType(val string) (devicespb.DeviceType, error) {
-@@ -112,6 +116,9 @@ func New(opts *Options) (*App, error) {
+@@ -112,6 +117,9 @@ func New(opts *Options) (*App, error) {
  		app.state = &librespot.AppState{}
  	}
  
@@ -937,7 +1121,7 @@ index 0b462ef..e5e6318 100644
  	app.resolver = apresolve.NewApResolver(app.log, app.client)
  
  	if app.cfg.DeviceId != "" {
-@@ -372,12 +379,7 @@ func (app *App) transitionOwnedPlayer(ctx context.Context, expected *AppPlayer,
+@@ -372,26 +380,24 @@ func (app *App) transitionOwnedPlayer(ctx context.Context, expected *AppPlayer,
  			published = true
  			app.currentPlayer = next
  			if incoming && app.cfg.Credentials.Zeroconf.PersistCredentials {
@@ -948,15 +1132,18 @@ index 0b462ef..e5e6318 100644
 -					app.log.WithError(err).Errorf("failed persisting zeroconf credentials")
 -				}
 +				next.persisted = app.keepLoginLocked(next.login)
++			} else {
++				next.persisted = app.state.Credentials.Username == next.login.Username // back from state.json
  			}
  			app.currentAPI = make(chan ApiRequest)
  			app.currentDone = make(chan struct{})
-@@ -385,13 +387,13 @@ func (app *App) transitionOwnedPlayer(ctx context.Context, expected *AppPlayer,
+ 			apiCh := app.currentAPI
  			runDone = make(chan struct{})
++			run := runAppPlayer
  			go func() {
  				defer close(runDone)
 -				next.Run(ctx, apiCh, app.mpris.Receive())
-+				runAppPlayer(next, ctx, apiCh, app.mpris.Receive())
++				run(next, ctx, apiCh, app.mpris.Receive())
  			}()
  		}
  		if app.zeroconf != nil {
@@ -967,7 +1154,7 @@ index 0b462ef..e5e6318 100644
  			}
  			app.zeroconf.SetCurrentUser(username)
  		}
-@@ -438,6 +440,9 @@ func (app *App) newAppPlayer(ctx context.Context, creds any) (_ *AppPlayer, err
+@@ -438,6 +444,9 @@ func (app *App) newAppPlayer(ctx context.Context, creds any) (_ *AppPlayer, err
  		return nil, err
  	}
  
@@ -977,7 +1164,7 @@ index 0b462ef..e5e6318 100644
  	appPlayer.initState()
  
  	if appPlayer.player, err = player.NewPlayer(&player.Options{
-@@ -606,6 +611,11 @@ func (app *App) forwardAPI(ctx context.Context) {
+@@ -606,6 +615,11 @@ func (app *App) forwardAPI(ctx context.Context) {
  				req.Reply(value, err)
  				continue
  			}
