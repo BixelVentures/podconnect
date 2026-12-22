@@ -18,7 +18,10 @@
       "no_url_available": "No URL available. See the documentation for more information.",
       "oauth_error": "Received invalid token data.",
       "reauth_account_mismatch": "The authenticated Spotify account does not match the one being re-authenticated.",
-      "user_not_premium": "Spotify Premium is required to control playback."
+      "user_not_premium": "Spotify Premium is required to control playback.",
+      "user_not_registered": "Spotify does not know this person in your app yet. Add them under »User Management« in the Spotify developer dashboard, and try again.",
+      "home_not_confirmed": "PodConnect has not yet seen the home's own Spotify account on the speaker. Update PodConnect Speakers, play a song on the speaker with the home's account, and try again.",
+      "user_name_unsupported": "This Spotify account has a user name the speaker can't recognize reliably, so it can't be added. Add another account, or pick the speaker in Spotify on the phone as before."
     },
     "create_entry": {
       "default": "Successfully authenticated with Spotify."
@@ -69,6 +72,51 @@
     },
     "unknown_account": {
       "message": "No PodConnect account with that config entry id."
+    },
+    "spotify_paused": {
+      "message": "Spotify is not taking calls right now. Nothing was started or changed."
+    },
+    "spotify_unreachable": {
+      "message": "PodConnect could not reach Spotify. Nothing was started or changed."
+    },
+    "spotify_login_needed": {
+      "message": "Spotify needs you to log in again in Home Assistant. Nothing was started or changed."
+    },
+    "spotify_refused": {
+      "message": "Spotify refused."
+    },
+    "speaker_not_on_spotify": {
+      "message": "Spotify does not see the speaker right now."
+    },
+    "speaker_unreachable": {
+      "message": "PodConnect Speakers does not answer."
+    },
+    "speaker_not_ready": {
+      "message": "The speaker could not be made ready."
+    },
+    "other_room_busy": {
+      "message": "The music is playing in another room."
+    },
+    "room_not_playing": {
+      "message": "Nothing is playing in the room."
+    },
+    "not_for_radio": {
+      "message": "Radio cannot do that."
+    },
+    "superseded": {
+      "message": "A newer choice replaced this one."
+    },
+    "profile_plays_elsewhere": {
+      "message": "{name} is playing on another device. Nothing was started or changed."
+    },
+    "profile_unconfirmed": {
+      "message": "Spotify did not say whether somebody is listening on the account. Nothing was started or changed."
+    },
+    "profile_login_failed": {
+      "message": "The speaker could not log in as the chosen profile. Nothing was started."
+    },
+    "no_answer": {
+      "message": "Not confirmed: no answer came. It is not sent again by itself."
     }
   }
 }

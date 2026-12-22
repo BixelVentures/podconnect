@@ -75,7 +75,7 @@ func roomControlHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	cancelInterruption()
 	desiredFromRoomControl(room.ID, q.Action, q.Volume, radioOwner.playingOn(room.ID))
-	if radioOwner.playingOn(room.ID) {
+	if radioOwner.playingOn(room.ID) || q.Action == "pause" && radioOwner.startingOn(room.ID) {
 		roomControlRadio(w, r, q, fail)
 		return
 	}

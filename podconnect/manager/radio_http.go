@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -78,16 +79,30 @@ func radioActionHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	state, err := radioOwner.execute(r.Context(), q)
 	w.Header().Set("Content-Type", "application/json")
-	status := "accepted"
+	reply := map[string]any{"schema": "podconnect.radio-action.v1", "action_id": q.ActionID, "status": "accepted", "retry_allowed": false}
 	if err != nil {
-		status = "rejected"
+		reply["status"] = "rejected"
+		log.Printf("radio: action rejected reason=%s", radioReason(err, state.Enabled))
 		if !state.Enabled {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		} else {
 			w.WriteHeader(http.StatusConflict)
 		}
 	}
-	_ = json.NewEncoder(w).Encode(map[string]any{"schema": "podconnect.radio-action.v1", "action_id": q.ActionID, "status": status, "retry_allowed": false})
+	_ = json.NewEncoder(w).Encode(reply)
+}
+
+// radioReason is why a radio action changed nothing: a short fixed code for the log.
+func radioReason(err error, enabled bool) string {
+	switch {
+	case !enabled:
+		return "radio_unavailable" // switched off, or its player is not up yet
+	case errors.Is(err, errRadioUnavailable):
+		return "speaker_unavailable"
+	case errors.Is(err, errRadioInvalid):
+		return "invalid"
+	}
+	return "station_did_not_start"
 }
 
 // radioResultHandler answers for an action this process executed. Every

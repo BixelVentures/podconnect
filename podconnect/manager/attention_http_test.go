@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -181,5 +182,41 @@ func writeOptions(t *testing.T, body string) {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(dataDir, "options.json"), []byte(body), 0o644); err != nil {
 		t.Fatalf("write options.json: %v", err)
+	}
+}
+
+// Voice PE wakes while the wall holds the same room: its BEGIN is refused, and
+// its cleanup must be told that nothing is left, or it never listens again.
+func TestAttentionReleaseOfNeverAdmittedSessionHasNothingToClean(t *testing.T) {
+	oldDir, oldStore, oldMgr := dataDir, store, mgr
+	t.Cleanup(func() { dataDir, store, mgr = oldDir, oldStore, oldMgr })
+	setupAttentionRoom(t)
+	attentionFor("r0").loadCustody(filepath.Join(dataDir, "rooms", "r0", "attention-custody.json"), "r0")
+	post := func(h http.HandlerFunc, path, session string, revision int, extra string) *httptest.ResponseRecorder {
+		return callAttention(h, http.MethodPost, path, fmt.Sprintf(
+			`{"room":"r0","session":%q,"expected":{"process":%q,"revision":"%d"}%s}`,
+			session, attentionManagerProcess(), revision, extra), nil)
+	}
+	begin := `,"begin":true,"level":0,"owner":"voice","ttl_ms":4000`
+	if w := post(attentionHandler, "/api/attention", testConversationA, 0, begin); w.Code != http.StatusOK {
+		t.Fatalf("wall begin: %d %s", w.Code, w.Body.String())
+	}
+	if w := post(attentionHandler, "/api/attention", testConversationB, 1, begin); w.Code != http.StatusConflict {
+		t.Fatalf("second conversation admitted over the wall: %d", w.Code)
+	}
+	w := post(attentionReleaseHandler, "/api/attention/release", testConversationB, 2, "")
+	var snap attSnapshot
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &snap) != nil {
+		t.Fatalf("cleanup of a refused duck: %d %s", w.Code, w.Body.String())
+	}
+	if snap.Contract != "native_attention_v1" || snap.Outcome != "released" || snap.Active {
+		t.Fatalf("cleanup receipt: %+v", snap)
+	}
+	if state := attentionFor("r0").snapshot(time.Now()); !state.Active || state.Owner != "voice" {
+		t.Fatalf("the refused session's cleanup ended the wall's duck: %+v", state)
+	}
+	// An admitted session still needs its exact identity.
+	if w := post(attentionReleaseHandler, "/api/attention/release", testConversationA, 7, ""); w.Code != http.StatusConflict {
+		t.Fatalf("stale release of an admitted session: %d %s", w.Code, w.Body.String())
 	}
 }

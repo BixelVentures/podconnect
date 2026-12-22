@@ -7,7 +7,8 @@ package main
 // Spotify command or Spotify playback for that speaker stops the radio. Radio
 // keeps no custody, writes nothing durable and never asks Native or Spotify's
 // OwnTone for permission, so it can never block Spotify. It only "holds" a
-// speaker while its own player is selected on it and playing.
+// speaker while its own player is selected on it and playing. (A conversation
+// ducks it with a lease of its own, see attention_radio.go.)
 import (
 	"bytes"
 	"context"
@@ -107,6 +108,7 @@ type radioActionResult struct {
 var (
 	errRadioUnavailable = errors.New("radio unavailable")
 	errRadioInvalid     = errors.New("invalid radio command")
+	errRadioSuperseded  = errors.New("a newer radio command took over")
 )
 
 // radioOutput is one AirPlay output as the radio player sees it.
@@ -160,6 +162,9 @@ var radioStartWait = 8 * time.Second
 // radioPlayPoll is how often a start reads whether the stream plays yet.
 const radioPlayPoll = 100 * time.Millisecond
 
+// radioUnansweredMax is how many reads in a row (one each 5 s) may go unanswered before the radio counts as gone.
+const radioUnansweredMax = 3
+
 type radioPlayer struct {
 	cfg     radioPlayerConfig
 	base    string
@@ -168,16 +173,21 @@ type radioPlayer struct {
 	spotify radioSpotify
 	launch  func(context.Context) error // nil: the player process is managed elsewhere (tests)
 
-	op sync.Mutex // one effect at a time; a newer command waits, then wins
+	op sync.Mutex // one effect at a time; a newer start, move or stop makes the one before it let go
 
 	mu       sync.Mutex
 	state    radioState
 	pending  bool
 	outputs  map[string]string // room id -> radio player output id while selected
 	starting string            // room a start is taking right now (Spotify is being handed over)
+	newer    chan struct{}     // closed when a start, move or stop newer than the latest one arrives
 	results  map[string]radioActionResult
 	order    []string
 	up       bool
+
+	unanswered     int       // reads in a row without an answer while the radio plays; only watch's loop
+	crashed        bool      // the player process ended while the radio played; guarded by mu
+	crashResumedAt time.Time // when a station last went on after that; only watch's loop
 }
 
 var radioOwner = newRadioPlayer(radioPlayerConfig{})
@@ -283,27 +293,57 @@ func (p *radioPlayer) reachable(ctx context.Context) bool {
 // watch notices when the radio stopped on its own (stream ended, HomePod taken
 // by another sender) and then lets go of the speaker. It is one bounded read
 // while radio plays and changes nothing otherwise.
+// When the player itself died, the new one plays the same station on, at most
+// once per crashResumeRest.
 func (p *radioPlayer) watch(ctx context.Context) {
 	p.mu.Lock()
 	playing := p.state.State == "playing" && p.state.SourceKind == "radio" && !p.pending
 	p.mu.Unlock()
-	up := p.reachable(ctx)
-	if !playing {
-		return
+	status, err := p.player(ctx)
+	p.mu.Lock()
+	p.up = err == nil
+	crashed := p.crashed && playing
+	if !playing || err == nil && status.State == "play" {
+		p.crashed = false // over, or the family's own new start plays already
 	}
-	if up {
-		if status, err := p.player(ctx); err == nil && status.State == "play" {
-			return
+	target, newer := p.state.TargetID, p.newer
+	p.mu.Unlock()
+	room := roomByIDIn(p.rooms(), target)
+	if crashed && err == nil && status.State != "play" {
+		// The new player needs a moment to find the speaker again.
+		outputs, _ := p.playerOutputs(ctx)
+		if _, found := radioOutputFor(outputs, room); !found {
+			err = errRadioUnavailable
 		}
+	}
+	if err == nil || !playing {
+		p.unanswered = 0
+	} else {
+		p.unanswered++
+	}
+	// No answer says nothing about the sound: only a player that stays silent is gone.
+	if !playing || err == nil && status.State == "play" || err != nil && p.unanswered < radioUnansweredMax {
+		return
 	}
 	if !p.op.TryLock() {
 		return
 	}
 	defer p.op.Unlock()
 	p.mu.Lock()
-	still := p.state.State == "playing" && p.state.SourceKind == "radio"
+	before := p.state
+	p.crashed = false
 	p.mu.Unlock()
-	if !still {
+	if before.State != "playing" || before.SourceKind != "radio" || replaced(newer) {
+		return // a newer command decides
+	}
+	if crashed && err == nil && time.Since(p.crashResumedAt) > crashResumeRest {
+		p.crashResumedAt = time.Now()
+		log.Printf("radio: the player crashed; the station goes on")
+		start, cancel := context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+		again := radioCommand{Action: "start", StationID: before.StationID}
+		_ = p.apply(start, again, room, before, newer)
+		roomsChanged.signal()
 		return
 	}
 	log.Printf("radio: playback ended by the speaker or stream; releasing the speaker")
@@ -415,7 +455,7 @@ func (p *radioPlayer) setVolume(ctx context.Context, outputID string, volume int
 }
 
 // play selects exactly one speaker and starts the stream there.
-func (p *radioPlayer) play(ctx context.Context, station string, room *Room) (level int, err error) {
+func (p *radioPlayer) play(ctx context.Context, station string, room *Room, newer <-chan struct{}) (level int, err error) {
 	// One content-free timing line per start (milliseconds per step) so a
 	// device test shows exactly where a start spends its time.
 	began := time.Now()
@@ -423,7 +463,9 @@ func (p *radioPlayer) play(ctx context.Context, station string, room *Room) (lev
 	mark := func(step string) { marks = append(marks, fmt.Sprintf("%s=%d", step, time.Since(began).Milliseconds())) }
 	defer func() {
 		outcome := "playing"
-		if err != nil {
+		if errors.Is(err, errRadioSuperseded) {
+			outcome = "superseded"
+		} else if err != nil {
 			outcome = "failed"
 		}
 		log.Printf("radio: start timing outcome=%s %s", outcome, strings.Join(marks, " "))
@@ -452,6 +494,9 @@ func (p *radioPlayer) play(ctx context.Context, station string, room *Room) (lev
 		return 0, err
 	}
 	mark("volume_set")
+	if replaced(newer) {
+		return 0, errRadioSuperseded
+	}
 	query := url.Values{"uris": {radioStreamURLs[station]}, "clear": {"true"}, "playback": {"start"}}
 	if err := p.call(ctx, http.MethodPost, "/api/queue/items/add?"+query.Encode(), nil, nil); err != nil {
 		return 0, err
@@ -469,6 +514,8 @@ func (p *radioPlayer) play(ctx context.Context, station string, room *Room) (lev
 		}
 		select {
 		case <-ctx.Done():
+		case <-newer:
+			return 0, errRadioSuperseded
 		case <-time.After(radioPlayPoll):
 		}
 	}
@@ -524,6 +571,9 @@ func (p *radioPlayer) runProcess(ctx context.Context) error {
 		} else {
 			_ = cmd.Wait()
 			if ctx.Err() == nil {
+				p.mu.Lock()
+				p.crashed = p.state.State == "playing" && p.state.SourceKind == "radio"
+				p.mu.Unlock()
 				log.Printf("radio: player exited; restarting")
 			}
 		}
@@ -559,9 +609,38 @@ func (p *radioPlayer) snapshot() radioState {
 	return s
 }
 
+// takeOver makes this the newest start, move or stop: the one before it stops
+// waiting for sound at once. The returned channel closes when this one is
+// replaced in turn.
+func (p *radioPlayer) takeOver() <-chan struct{} {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.newer != nil {
+		close(p.newer)
+	}
+	p.newer = make(chan struct{})
+	return p.newer
+}
+
+func replaced(newer <-chan struct{}) bool {
+	select {
+	case <-newer:
+		return true
+	default:
+		return false
+	}
+}
+
+// startingOn reports whether a start is taking roomID ("" = any room) right now.
+func (p *radioPlayer) startingOn(roomID string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.starting != "" && (roomID == "" || p.starting == roomID)
+}
+
 func (p *radioPlayer) actionsLocked() []string {
 	actions := []string{}
-	if !p.state.Enabled || p.pending {
+	if !p.state.Enabled {
 		return actions
 	}
 	selectable, movable := false, false
@@ -579,6 +658,8 @@ func (p *radioPlayer) actionsLocked() []string {
 	}
 	if playing {
 		actions = append(actions, "stop")
+	}
+	if playing && !p.pending {
 		if movable {
 			actions = append(actions, "move")
 		}
@@ -693,6 +774,10 @@ func (p *radioPlayer) execute(ctx context.Context, q radioCommand) (radioState, 
 	}
 	desiredFromRadio(q, room, p.snapshot())
 
+	var newer <-chan struct{} // a volume replaces nothing and is never replaced
+	if q.Action != "volume" {
+		newer = p.takeOver()
+	}
 	p.op.Lock()
 	defer p.op.Unlock()
 	p.mu.Lock()
@@ -706,16 +791,21 @@ func (p *radioPlayer) execute(ctx context.Context, q radioCommand) (radioState, 
 
 	effect, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
-	err = p.apply(effect, q, room, before)
+	err = errRadioSuperseded
+	if !replaced(newer) {
+		err = p.apply(effect, q, room, before, newer)
+	}
 
 	p.mu.Lock()
 	p.pending = false
 	p.state.Revision++
 	roomsChanged.signal() // the radio's room changes what /api/rooms reports
 	p.stampLocked()
-	result := radioActionResult{Schema: "podconnect.radio-result.v1", ProcessID: p.state.ProcessID, ActionID: q.ActionID, Generation: generation, Terminal: true, Outcome: "committed", err: err}
-	if err != nil {
-		result.Outcome = "rejected"
+	result := radioActionResult{Schema: "podconnect.radio-result.v1", ProcessID: p.state.ProcessID, ActionID: q.ActionID, Generation: generation, Terminal: true, Outcome: "committed"}
+	if errors.Is(err, errRadioSuperseded) {
+		result.Outcome, err = "preempted", nil // the newer choice decides; nothing went wrong
+	} else if err != nil {
+		result.Outcome, result.err = "rejected", err
 	}
 	result.Observation = p.observationLocked()
 	p.mu.Unlock()
@@ -766,7 +856,7 @@ func (p *radioPlayer) validate(q radioCommand) (*Room, error) {
 	return nil, errRadioInvalid
 }
 
-func (p *radioPlayer) apply(ctx context.Context, q radioCommand, room *Room, before radioState) error {
+func (p *radioPlayer) apply(ctx context.Context, q radioCommand, room *Room, before radioState, newer <-chan struct{}) error {
 	switch q.Action {
 	case "stop":
 		err := p.release(ctx)
@@ -835,7 +925,10 @@ func (p *radioPlayer) apply(ctx context.Context, q radioCommand, room *Room, bef
 		before.VolumePercent != nil {
 		markRoomAudible(room.ID, *before.VolumePercent)
 	}
-	level, err := p.play(ctx, station, room)
+	level, err := p.play(ctx, station, room, newer)
+	if errors.Is(err, errRadioSuperseded) {
+		return err // the newer command takes the player over as it is
+	}
 	if err != nil {
 		// A failed start leaves nothing behind: no selected speaker, no queue.
 		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -864,14 +957,18 @@ func (p *radioPlayer) setStoppedLocked() {
 // yield stops the radio when it plays on roomID ("" = any speaker). Spotify
 // commands call it before they act; it never fails a Spotify command.
 func (p *radioPlayer) yield(ctx context.Context, roomID string) bool {
-	if !p.playingOn(roomID) {
+	starting := p.startingOn(roomID)
+	if !starting && !p.playingOn(roomID) {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(ctx, radioYieldTimeout)
 	defer cancel()
+	if starting {
+		p.takeOver() // Spotify is the newer choice for this speaker
+	}
 	p.op.Lock()
 	defer p.op.Unlock()
-	if !p.playingOn(roomID) {
+	if !starting && !p.playingOn(roomID) {
 		return false
 	}
 	if err := p.release(ctx); err != nil {
@@ -1109,7 +1206,7 @@ func spotifyTakesOver(next http.HandlerFunc) http.HandlerFunc {
 
 func radioYieldForCommand(r *http.Request) {
 	owner := radioOwner
-	if owner == nil || !owner.playingOn("") {
+	if owner == nil || !owner.playingOn("") && !owner.startingOn("") {
 		return
 	}
 	rooms := spotifyCommandRooms(r)

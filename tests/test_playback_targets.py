@@ -15,7 +15,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import ANY, AsyncMock
+from unittest.mock import ANY, AsyncMock, Mock
 from urllib.parse import urlsplit, urlunsplit
 
 ROOT = Path(__file__).parents[1] / "custom_components/podconnect"
@@ -107,6 +107,10 @@ T = load_body(
         HomeAssistantError=HAError,
         SpotifyApiError=SpotifyError,
         SpeakersError=S["SpeakersError"],
+        explain=lambda error, cause=None, **code: error,  # tests/ha_framework/test_reasons.py
+        may_have_acted=lambda err: not err.rejected,
+        room_account=lambda row, account: "unknown",
+        account_id=lambda entry: entry.unique_id,  # tests/ha_framework/test_profiles.py
         DOMAIN="podconnect", CONF_ROOM_AREAS="room_areas",
         er=ER, dr=DR, ar=AR,
     ),
@@ -170,6 +174,7 @@ def services(api=None, speakers=None):
         )
     ]
     api._session, api._web = object(), object()
+    api.rate_limit_remaining = lambda: 0  # Spotify takes calls
     data.session, data.observations = object(), object()
     data.commands = SimpleNamespace(room_transport=SimpleNamespace(observe=AsyncMock()))
     data.coordinator = SimpleNamespace(
@@ -840,6 +845,7 @@ class TargetTests(unittest.IsolatedAsyncioTestCase):
                 json=json,
                 CONF_TOKEN="token",
                 SPEAKER_RULES="speaker_rules",
+                is_profile=lambda entry: False,
             ),
             names={"async_unload_entry", "_options_updated", "_configuration_identity"},
         )
@@ -913,7 +919,9 @@ class TargetTests(unittest.IsolatedAsyncioTestCase):
                     ConfigEntryNotReady=RuntimeError,
                     ConfigEntryAuthFailed=RuntimeError,
                     SPOTIFY_SCOPES=["scope-A"],
-                    SpotifyApi=lambda *a: data.api,
+                    SpotifyApi=Mock(return_value=data.api, ANSWER_BUDGET_S=8),
+                    OAuth2TokenRequestReauthError=type("Reauth", (ClientError,), {}),
+                    asyncio=asyncio,
                     Store=lambda *a: None,
                     DOMAIN="podconnect",
                     PodConnectCoordinator=lambda *a: coord,
@@ -934,6 +942,9 @@ class TargetTests(unittest.IsolatedAsyncioTestCase):
                     register_target_services=lambda h: None,
                     register_observation_services=lambda h: None,
                     register_speaker_rules_services=lambda h: None,
+                    register_profile_service=lambda h: None,
+                    is_profile=lambda entry: False,
+                    Profiles=lambda *args: SimpleNamespace(load=AsyncMock()),
                     SPEAKER_RULES="speaker_rules",
                     _options_updated=object(),
                     PLATFORMS=["media_player"],

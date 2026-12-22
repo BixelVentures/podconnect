@@ -32,12 +32,39 @@ class SpeakersError(Exception):
 
     def __init__(self, message, *, room_read_reason=None):
         super().__init__(message)
+        # For a room command or a room choice: Speakers' own reason code, and whether it refused (nothing happened).
+        self.reason: str | None = None
+        self.rejected = False
         self.room_read_reason = (
             room_read_reason
             if isinstance(room_read_reason, str)
             and room_read_reason in ROOM_READ_REASONS
             else None
         )
+
+
+def _refusal(raw: bytes) -> str | None:
+    """The fixed reason code in a refused room choice; None from an older Speakers, which sends no body."""
+    try:
+        reason = json.loads(raw)["error"]
+    except (ValueError, TypeError, KeyError):
+        return None
+    known = ("other_room_busy", "room_output_unavailable", "speaker_unavailable")
+    return reason if reason in known else None
+
+
+_HASH = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def _login_refusal(status: int, raw: bytes) -> tuple[str | None, bool]:
+    """Why Speakers did not change the login, and whether it surely did not: only 502 is an unknown outcome."""
+    if status == 404:
+        return "unsupported", True  # an older Speakers
+    try:
+        reason = json.loads(raw)["error"]
+    except (ValueError, TypeError, KeyError):
+        reason = None
+    return reason if isinstance(reason, str) else None, status in (400, 405, 409, 415, 503)
 
 
 class _ControlAttempt:
@@ -164,7 +191,15 @@ class SpeakersClient:
                     )
                     control_failure = control is not None and response.status in {400, 404, 409, 502, 503}
                     if response.status != 200 and not diagnostic and not control_failure:
-                        raise SpeakersError(f"Speakers returned HTTP {response.status}")
+                        refused = SpeakersError(f"Speakers returned HTTP {response.status}")
+                        if (method, path) == ("POST", "/api/room-switch"):
+                            refused.reason = _refusal(await anext(response.content.iter_chunked(512), b""))
+                            refused.rejected = response.status == 409
+                        elif path.startswith("/api/accounts"):
+                            refused.reason, refused.rejected = _login_refusal(
+                                response.status, await anext(response.content.iter_chunked(512), b"")
+                            )
+                        raise refused
                     raw = bytearray()
                     max_bytes = 512 if playback_cursor is not None or control_failure else 65536
                     async for chunk in response.content.iter_chunked(8192):
@@ -401,6 +436,27 @@ class SpeakersClient:
         except (ClientError, TimeoutError, ValueError) as err:
             raise SpeakersError("Speakers rooms unavailable") from err
 
+    async def name_accounts(self, hashes: list[str], forget: list[str]) -> dict:
+        """Who belongs to the home (sha256 of each Spotify user), Huset first, and whose saved login to delete."""
+        body = {"accounts": hashes, **({"forget": forget} if forget else {})}
+        return await self._accounts("/api/accounts", body, budget=5)
+
+    async def login_account(self, digest: str) -> dict:
+        """Change the engine to one of the home's accounts. Speakers' answer is the final one: at most 10 s for a
+        conversation to end and 15 s for Spotify."""
+        return await self._accounts("/api/accounts/login", {"account_sha256": digest}, budget=30)
+
+    async def _accounts(self, path: str, body: dict, *, budget: int) -> dict:
+        reply = await self._request("POST", path, body, budget=budget)
+        if (
+            not isinstance(reply, dict)
+            or not isinstance(reply.get("account_sha256"), str)
+            or not isinstance(reply.get("saved"), list)
+            or not all(isinstance(digest, str) and _HASH.match(digest) for digest in reply["saved"])
+        ):
+            raise SpeakersError("Speakers account answer is invalid")
+        return reply
+
     async def claim_interruption(self, room_id: str, key: str) -> None:
         """Atomically consume the exact saved pause. This never starts the engine."""
         await self._send_control({
@@ -438,6 +494,7 @@ class SpeakersClient:
                 raise SpeakersError("Room control rejected")
         except SpeakersError as err:
             attempt.log_failure(err)
+            err.reason, err.rejected = attempt.reason, attempt.outcome == "rejected"
             raise
 
     async def pause_native_engine(self) -> None:

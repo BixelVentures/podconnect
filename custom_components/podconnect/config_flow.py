@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import logging
+import re
 from typing import Any
 
 import voluptuous as vol
@@ -16,15 +17,22 @@ from homeassistant.helpers.selector import AreaSelector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .const import CONF_ROOM_AREAS, CONF_SPEAKERS_URL, DOMAIN, LOGGER, SPOTIFY_API, SPOTIFY_SCOPES
+from .profiles import PICTURE, PROFILE_OF, home_confirmed, homes, is_profile
 from .speakers import SpeakersClient, SpeakersError, speakers_url
 from .targets import configured_alias_targets
+
+
+# The speaker knows a person by the hash of the user name it logs in with, PodConnect by the hash of the id. Nothing
+# promises that Spotify spells both alike, but letter case and escaping cannot change a name of these characters.
+_SAME_NAME = re.compile(r"[a-z0-9._-]+")
 
 
 class PodConnectFlowHandler(config_entry_oauth2_flow.AbstractOAuth2FlowHandler, domain=DOMAIN):
     """Handle the PodConnect (Spotify) OAuth2 config flow."""
 
     DOMAIN = DOMAIN
-    VERSION = 1
+    # The newest version PodConnect loads: an added person. A home is made, and stays, version 1 (__init__).
+    VERSION = 2
 
     @staticmethod
     @callback
@@ -42,7 +50,14 @@ class PodConnectFlowHandler(config_entry_oauth2_flow.AbstractOAuth2FlowHandler, 
 
         Spotify (as used by HA core) takes comma-joined scopes here.
         """
-        return {"scope": ",".join(SPOTIFY_SCOPES)}
+        # Always ask who: the browser is often still logged in as the last person who was added.
+        return {"scope": ",".join(SPOTIFY_SCOPES), "show_dialog": "true"}
+
+    async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Say before the login, not after it, when another person can't be added yet."""
+        if len(found := homes(self.hass)) == 1 and not home_confirmed(found[0]):
+            return self.async_abort(reason="home_not_confirmed")
+        return await super().async_step_user(user_input)
 
     async def async_oauth_create_entry(self, data: dict[str, Any]) -> ConfigFlowResult:
         """Create or update the entry, keyed on the Spotify account."""
@@ -52,6 +67,8 @@ class PodConnectFlowHandler(config_entry_oauth2_flow.AbstractOAuth2FlowHandler, 
             async with web.get(
                 f"{SPOTIFY_API}/me", headers={"Authorization": f"Bearer {token}"}
             ) as resp:
+                if resp.status == 403:
+                    return self.async_abort(reason="user_not_registered")
                 if resp.status != 200:
                     return self.async_abort(reason="connection_error")
                 me = await resp.json()
@@ -64,12 +81,29 @@ class PodConnectFlowHandler(config_entry_oauth2_flow.AbstractOAuth2FlowHandler, 
 
         if self.source == SOURCE_REAUTH:
             self._abort_if_unique_id_mismatch(reason="reauth_account_mismatch")
-            return self.async_update_reload_and_abort(
-                self._get_reauth_entry(), title=name, data=data
-            )
+            entry = self._get_reauth_entry()
+            if is_profile(entry):  # It keeps its home, name and picture.
+                data = {**entry.data, **data}
+            return self.async_update_reload_and_abort(entry, title=name, data=data)
 
         self._abort_if_unique_id_configured()
-        return self.async_create_entry(title=name, data={**data, CONF_NAME: name})
+        data = {**data, CONF_NAME: name}
+        found = homes(self.hass)
+        if len(found) != 1:
+            self.VERSION = 1
+            return self.async_create_entry(title=name, data=data)
+        if not home_confirmed(found[0]):
+            return self.async_abort(reason="home_not_confirmed")
+        if not _SAME_NAME.fullmatch(me["id"]):
+            return self.async_abort(reason="user_name_unsupported")
+        # Somebody else in the home that already has the speakers.
+        images = me.get("images")
+        picture = next((i["url"] for i in images if isinstance(i, dict) and isinstance(i.get("url"), str)), None) if (
+            isinstance(images, list)
+        ) else None
+        return self.async_create_entry(
+            title=name, data={**data, PROFILE_OF: found[0].entry_id, PICTURE: picture}
+        )
 
     async def async_step_reauth(self, entry_data: Mapping[str, Any]) -> ConfigFlowResult:
         """Start reauth."""

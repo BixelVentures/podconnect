@@ -107,6 +107,16 @@ class InterruptedPlaybackTests(unittest.IsolatedAsyncioTestCase):
             await pending
         self.assertFalse(self.plays() or self.claims)
 
+    async def test_pause_while_checking_withdraws_the_continuation(self):
+        self.hold_read = True
+        pending = self._task(self.resume())
+        await asyncio.wait_for(self.entered.wait(), 3)
+        await self.call("media_pause", "room-alpha")
+        self.release.set()
+        await pending
+        self.assertEqual([body["action"] for body in self.claims], ["pause"])
+        self.assertFalse(self.plays())
+
     async def test_missing_route_or_different_owner_never_offered(self):
         self.offer["account_sha256"] = "f" * 64
         await self.status.async_refresh()

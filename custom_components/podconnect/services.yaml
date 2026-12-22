@@ -1103,3 +1103,18 @@ get_speaker_rules:
       selector:
         config_entry:
           integration: podconnect
+
+choose_profile:
+  name: Choose whose Spotify plays
+  description: Response-only. Lists and the next start use the chosen person's Spotify account. Playing music is never stopped, and the answer comes when the outcome is known.
+  fields:
+    config_entry_id:
+      required: true
+      selector:
+        config_entry:
+          integration: podconnect
+    profile_id:
+      required: true
+      selector:
+        config_entry:
+          integration: podconnect

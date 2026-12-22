@@ -125,7 +125,7 @@ class PollTruthTests(unittest.IsolatedAsyncioTestCase):
         method = next(
             n
             for n in ast.walk(tree)
-            if isinstance(n, ast.AsyncFunctionDef) and n.name == "_async_update_data"
+            if isinstance(n, ast.AsyncFunctionDef) and n.name == "_read_account"
         )
         ns = {
             "asyncio": asyncio,
@@ -162,7 +162,7 @@ class PollTruthTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
         obj._check_command_owner = lambda: ns["_check_command_owner"](obj)
-        task = asyncio.create_task(ns["_async_update_data"](obj))
+        task = asyncio.create_task(ns["_read_account"](obj))
         await asyncio.sleep(0)
         self.assertEqual(obj.poll_sequence, 5)
         gate.set()
@@ -197,7 +197,7 @@ class CoordinatorReadDiagnosticTests(unittest.IsolatedAsyncioTestCase):
             node
             for node in ast.walk(tree)
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            and node.name in {"_check_command_owner", "_async_update_data"}
+            and node.name in {"_check_command_owner", "_read_account"}
         ]
         logger = logger or Mock()
         namespace = {
@@ -228,7 +228,7 @@ class CoordinatorReadDiagnosticTests(unittest.IsolatedAsyncioTestCase):
             ),
         )
         obj._check_command_owner = lambda: namespace["_check_command_owner"](obj)
-        return obj, lambda: namespace["_async_update_data"](obj), logger, namespace
+        return obj, lambda: namespace["_read_account"](obj), logger, namespace
 
     def records(self, logger, name):
         return [

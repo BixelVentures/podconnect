@@ -14,6 +14,7 @@ import uuid
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util import dt as dt_util
 
+from .accounts import account_id
 from .artwork import validate_spotify_artwork
 from .observations import PLAYBACK_MAX_AGE_S, QUEUE_CACHE_S, current
 from .room_transport import _NATIVE, valid_identity
@@ -282,7 +283,7 @@ class RoomQueue:
         The room PodView asks about is bound when Speakers says Spotify plays there
         for this account; the engine is Speakers' own configured Spotify identity.
         """
-        from .speaker_rules import room_account
+        from .speaker_rules import row_account
 
         data = current(hass, entry, self.commands.data)
         config = hass.config_entries.async_get_entry(entry)
@@ -299,7 +300,7 @@ class RoomQueue:
         if len(playing) != 1:
             return {"ok": False, "error_kind": "not_playing"}
         row = playing[0]
-        if room_account(row, config.unique_id) == "other":
+        if row_account(config, row) == "other":
             return {"ok": False, "error_kind": "other_account"}
         homepod = row.get("homepod_id")
         if not isinstance(row.get("id"), str) or not _decimal(homepod, 1):
@@ -387,7 +388,7 @@ class RoomQueue:
 
         current(hass, entry, self.commands.data)
         config = hass.config_entries.async_get_entry(entry)
-        account = config.unique_id if config is not None else None
+        account = account_id(config) if config is not None else None
         if (
             not self.commands._refresh_owner_current(hass, entry)
             or not isinstance(account, str)

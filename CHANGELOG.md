@@ -1,3 +1,16 @@
+## Speakers 0.26.142 / Control 0.10.67 — Skift Spotify-profil, og musik, der holder
+
+- Familien kan vælge, hvis Spotify musikken spiller fra. Højttaleren husker hver persons login og går tilbage til Huset, når musikken har været stille i en halv time. Er en person i gang på sin egen telefon, startes intet, og musikken på telefonen bliver ved.
+- En samtale dæmper kun højttaleren i det rum, man taler i. Chad dæmper også radioen, og Voice PE lytter igen, selv om væggen holdt rummet.
+- Det seneste tryk vinder. En sang på vej kan fortrydes med pause, og et afvist tryk stopper ikke en andens sang.
+- En ny radiostation overtager med det samme. Radioen stopper ikke, fordi et enkelt svar går tabt.
+- Går Spotify-motoren eller radioens afspiller ned, fortsætter musikken i samme rum.
+- Væggen får at vide, hvorfor musikken ikke startede eller flyttede.
+- En sang fra en playliste kan fortsætte listen.
+- Rum, lydstyrke og pause virker også, når Spotify-login er udløbet, eller internettet er væk. Musikken kan flyttes mellem egne højttalere, mens Spotify holder pause.
+- En slukket HomePod holder ikke de andre rum tilbage, og højttalerne starter selv efter strømsvigt.
+- Familiens Spotify-login kan ikke længere hentes fra højttaleren via hjemmets wifi.
+
 ## Speakers 0.26.140 / Control 0.10.66 — Musik i det valgte rum
 
 - Speakers bevarer afspilningen i det valgte rum, når en anden, ubrugt højttaler forsvinder fra netværket. Et tab af den aktive højttaler afbryder stadig forbindelsen.

@@ -117,7 +117,7 @@ volume_steps: 100
 initial_volume: %d
 server:
   enabled: true
-  address: 0.0.0.0
+  address: 127.0.0.1
   port: %d
 `, r.OwnTone, r.Name, devID, roomBitrate(r), aliasesBlock, r.Pipe, startVolumePercent, r.GLPort)
 	return os.WriteFile(filepath.Join(r.ConfigDir, "config.yml"), []byte(cfg), 0o644)

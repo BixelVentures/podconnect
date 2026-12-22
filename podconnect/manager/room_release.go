@@ -365,6 +365,9 @@ func roomRows(r *http.Request, includeRelease bool) []roomInfo {
 			Bitrate:           roomBitrate(rm),
 			BitrateOverridden: rm.Bitrate != "",
 		}
+		if rm == primary {
+			info.EngineAccountSHA256 = gl.accountSHA
+		}
 		info.Source, info.State = roomSource(rm.ID, route, gl, outputPlaying)
 		if rm.ID == route {
 			track := currentTrack(raw)

@@ -17,13 +17,14 @@ import (
 
 // fakeRadioPlayer is an OwnTone JSON API stand-in for the radio player.
 type fakeRadioPlayer struct {
-	mu        sync.Mutex
-	state     string // "stop" | "play"
-	selected  []string
-	volumes   map[string]int
-	requests  []string
-	neverPlay bool
-	queue     []string
+	mu           sync.Mutex
+	state        string // "stop" | "play"
+	selected     []string
+	volumes      map[string]int
+	requests     []string
+	neverPlay    bool
+	undiscovered bool // a fresh player has not found its speakers yet
+	queue        []string
 }
 
 func (f *fakeRadioPlayer) handler(t *testing.T) http.Handler {
@@ -37,6 +38,9 @@ func (f *fakeRadioPlayer) handler(t *testing.T) http.Handler {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/outputs":
 			outputs := []map[string]any{}
 			for _, row := range []struct{ id, name string }{{"101", "Køkken HomePod"}, {"107", "Fridas HomePod"}} {
+				if f.undiscovered {
+					break
+				}
 				selected := false
 				for _, id := range f.selected {
 					selected = selected || id == row.id
@@ -352,6 +356,12 @@ func TestRadioActionHTTPContract(t *testing.T) {
 	code, out = post(`{"action_id":"x2","action":"start","station_id":"nope","target_id":"r7","expected_revision":1,"expected_process_id":"","expected_owner_generation":0,"expected_generation":0}`)
 	if code != 409 || out["status"] != "rejected" {
 		t.Fatalf("invalid %d %v", code, out)
+	}
+	// PodVoice takes exactly these four fields; one more and it throws the whole answer away.
+	for _, key := range []string{"schema", "action_id", "status", "retry_allowed"} {
+		if _, ok := out[key]; !ok || len(out) != 4 {
+			t.Fatalf("PodVoice cannot read %v", out)
+		}
 	}
 	s := p.snapshot()
 	rec := httptest.NewRecorder()

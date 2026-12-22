@@ -20,8 +20,11 @@ from homeassistant.helpers import (
     entity_registry as er,
 )
 
+from .accounts import account_id
 from .api import SpotifyApiError
 from .const import CONF_ROOM_AREAS, DOMAIN
+from .reasons import explain, may_have_acted
+from .speaker_rules import room_account
 from .speakers import SpeakersError
 
 
@@ -198,6 +201,21 @@ class MoveNotReady(HomeAssistantError):
     again. Anything after a possible effect is never this."""
 
 
+async def _own_engine_playback(api, speakers, account, native_id) -> dict | None:
+    """What the account plays, as our own speaker knows it, while Spotify has asked for a pause in calls.
+
+    Only music of exactly this account on our own engine: moving it is local. Anything else (a phone, another
+    account, silence) needs Spotify's answer and waits for it.
+    """
+    if api.rate_limit_remaining() <= 0:
+        return None
+    rooms = await speakers.rooms()
+    rows = [row for row in rooms if row.get("source") == "spotify" and row.get("state") in ("playing", "paused")]
+    if len(rows) != 1 or room_account(rows[0], account) != "own":
+        return None
+    return {"is_playing": rows[0]["state"] == "playing", "device": {"id": native_id}}
+
+
 async def select_playback_source(
     hass,
     entry_id,
@@ -227,7 +245,7 @@ async def select_playback_source(
         data.coordinator.config_entry,
     )
     epoch, poll = coordinator.owner_epoch, coordinator.poll_sequence
-    account = entry.unique_id
+    account = account_id(entry)
     binding_owner = (data.session, data.observations, api._session, api._web)
 
     def owned(*, same_poll=True):
@@ -241,7 +259,7 @@ async def select_playback_source(
             or data.speakers is not speakers
             or data.commands is not commands
             or hass.config_entries.async_get_entry(entry_id) is not entry
-            or entry.unique_id != account
+            or account_id(entry) != account
             or coordinator.owner_epoch != epoch
             or (same_poll and coordinator.poll_sequence != poll)
             or any(
@@ -266,10 +284,16 @@ async def select_playback_source(
         owned()
         aliases = await configured_alias_targets(speakers)
         owned()
-        devices = spotify_devices(await api.devices())
-        owned()
-        playback = await api.playback_state()
-        owned()
+        playback = None
+        if kind == "configured_alias" or any(row["name"] == name for row in aliases):
+            playback = await _own_engine_playback(api, speakers, account, native_id)
+            owned()
+        devices = []
+        if playback is None:
+            devices = spotify_devices(await api.devices())
+            owned()
+            playback = await api.playback_state()
+            owned()
         if playback is not None and (
             not isinstance(playback, dict)
             or type(playback.get("is_playing")) is not bool
@@ -324,16 +348,23 @@ async def select_playback_source(
             if not selected["homepod_id"]:
                 raise HomeAssistantError("Configured output unavailable")
             if not native_playback:
+                if isinstance(playback, dict) and playback["is_playing"] is True:
+                    await api.refuse_elsewhere()  # The transfer below would ask too, but then the room is changed.
+                    owned()
                 effect = True
-                result = await speakers.move(
-                    selected["target_id"],
-                    {
-                        "binding": selected["binding"],
-                        "aliases": [{"room_id": row["target_id"]} for row in aliases],
-                    },
-                    idle_only=True,
-                    execution_guard=owned,
-                )
+                try:
+                    result = await speakers.move(
+                        selected["target_id"],
+                        {
+                            "binding": selected["binding"],
+                            "aliases": [{"room_id": row["target_id"]} for row in aliases],
+                        },
+                        idle_only=True,
+                        execution_guard=owned,
+                    )
+                except SpeakersError as err:
+                    effect = may_have_acted(err)  # refused: the music plays on where it was
+                    raise
                 owned()
                 if isinstance(playback, dict) and playback["is_playing"] is True:
                     # The account plays on another device (e.g. a phone): the room
@@ -400,7 +431,10 @@ async def select_playback_source(
                 result = await move.start(hass, request)
                 owned(same_poll=False)
                 if result.get("ok") is not True or result.get("outcome") != "accepted":
-                    raise HomeAssistantError("Native move rejected or outcome unknown")
+                    raise explain(
+                        HomeAssistantError("Native move rejected or outcome unknown"),
+                        unknown=result.get("outcome") != "rejected",
+                    )
                 return {
                     "kind": "configured_alias",
                     "target_id": selected["target_id"],
@@ -489,23 +523,24 @@ async def select_playback_source(
             "provider_request_accepted": True,
             "play": playback["is_playing"],
         }
-    except MoveNotReady:
-        raise
+    except MoveNotReady as err:
+        raise explain(err)
     except CommandRejected as err:
         # An admission (a command or preparation in flight) refused before anything was sent.
         if not effect:
-            raise MoveNotReady("Source selection not ready") from err
-        raise HomeAssistantError("Source selection unavailable") from err
+            raise explain(MoveNotReady("Source selection not ready")) from err
+        raise explain(HomeAssistantError("Source selection unavailable"), unknown=True) from err
     except (
         SpeakersError,
         SpotifyApiError,
         ClientError,
         TimeoutError,
     ) as err:
-        raise HomeAssistantError("Source selection unavailable") from err
+        raise explain(HomeAssistantError("Source selection unavailable"), err, unknown=effect) from err
     except HomeAssistantError as err:
         if not effect and str(err) == "PodConnect selection owner changed":
-            raise MoveNotReady(str(err)) from err
+            raise explain(MoveNotReady(str(err))) from err
+        explain(err, unknown=effect)
         raise
 
 
@@ -711,7 +746,7 @@ def register_target_services(hass) -> None:
                     ):
                         raise
                 if moves["latest"] != wish:
-                    raise HomeAssistantError("Superseded by a newer room choice")
+                    raise explain(HomeAssistantError("Superseded by a newer room choice"), code="superseded")
         finally:
             moves["waiting"].discard(events)
             events.close()

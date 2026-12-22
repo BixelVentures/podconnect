@@ -60,6 +60,7 @@ type attention struct {
 	settlingOriginal    bool // fences new direct effects and duplicate revision changes during release-only custody
 	nativeGrants        map[string]*nativeAttentionGrant
 	nativeResults       map[string]nativeAttentionResult
+	nativeCaps          map[string]bool      // outputs OwnTone has acknowledged at the lower level
 	nativeManualAttempt *nativeManualAttempt // Only the serial bridge mutates this.
 	nativeManualReport  *nativeManualReport  // Mutex-published immutable API snapshot.
 	active              bool
@@ -78,7 +79,9 @@ type attSnapshot struct {
 	Contract        string                           `json:"contract"`
 	NativeResults   map[string]nativeAttentionResult `json:"native_results"`
 	ManualResult    *nativeManualReport              `json:"manual_result,omitempty"`
-	Active          bool                             `json:"active"`
+	Active          bool                             `json:"active"`           // the request is held; see Ducked
+	Ducked          bool                             `json:"ducked"`           // the source playing in the room is turned down
+	Source          string                           `json:"source,omitempty"` // which one: "spotify" or "radio"
 	Level           int                              `json:"level"`
 	Owner           string                           `json:"owner"`
 	RemainingMS     int                              `json:"remaining_ms"` // ms until auto-release (0 when inactive)

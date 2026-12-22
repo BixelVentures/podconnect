@@ -34,10 +34,12 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
 from . import PodConnectConfigEntry
+from .accounts import library_api
 from .api import SpotifyApiError
 from .const import DOMAIN, LOGGER
 from .coordinator import PodConnectCoordinator
 from .native_start import start_guards
+from .reasons import explain
 from .room_player import async_setup_rooms, room_device_key, room_unique_id
 from .targets import configured_alias_targets, select_playback_source
 
@@ -442,9 +444,8 @@ class PodConnectMediaPlayer(
                 raise
             await self.coordinator.async_request_refresh()
             if isinstance(err, SpotifyApiError):
-                raise HomeAssistantError(
-                    f"Spotify rejected the command: {err}"
-                ) from err
+                failed = HomeAssistantError(f"Spotify rejected the command: {err}")
+                raise (explain(failed, err) if getattr(err, "code", None) else failed) from err
             raise
         if generation == self._command_generation:
             self._optimistic_poll_floor = self.coordinator.poll_sequence
@@ -896,18 +897,22 @@ class PodConnectMediaPlayer(
 
         data = current(self.coordinator.hass, self._entry_id)
         coordinator = self.coordinator
-        source = (
-            data,
-            coordinator,
-            self.coordinator.api,
-            data.speakers,
-            data.commands,
-            self.coordinator.config_entry,
-            self._device_id,
-            coordinator.owner_epoch,
-            coordinator.poll_sequence,
-            (data.session, data.observations, data.api._session, data.api._web),
-        )
+
+        def owner():
+            return (
+                data,
+                coordinator,
+                self.coordinator.api,
+                data.speakers,
+                data.commands,
+                self.coordinator.config_entry,
+                self._device_id,
+                coordinator.owner_epoch,
+                coordinator.poll_sequence,
+                (data.session, data.observations, data.api._session, data.api._web),
+            )
+
+        source = owner()
         if not media_id.startswith("spotify:"):
             query = media_id
             media_id = await self._search_top_uri(query, media_type) or ""
@@ -918,6 +923,10 @@ class PodConnectMediaPlayer(
             if media_id.startswith(("spotify:track:", "spotify:episode:"))
             else "play_context"
         )
+        # Only now: an unknown song or a rule must not cost the music that plays.
+        if (profiles := getattr(data, "profiles", None)) is not None and await profiles.login_for_chosen():
+            await coordinator.async_refresh()  # Every start needs an observation of the account it plays with.
+            source = owner()
         if await self._native_selected_content(media_id, source):
             return
         if media_id.startswith(("spotify:track:", "spotify:episode:")):
@@ -969,7 +978,7 @@ class PodConnectMediaPlayer(
         }
         want = type_map.get((media_type or "").lower(), "track")
         try:
-            data = await self.coordinator.api.search(query, want)
+            data = await library_api(self.coordinator.config_entry.runtime_data).search(query, want)
         except SpotifyApiError as err:
             raise HomeAssistantError(f"Spotify search failed: {err}") from err
         for item in (data.get(want + "s") or {}).get("items", []):
@@ -1000,7 +1009,7 @@ class PodConnectMediaPlayer(
 
     async def _browse_category(self, category: str) -> list[BrowseMedia]:
         """Fetch one profile category as playable leaves."""
-        api = self.coordinator.api
+        api = library_api(self.coordinator.config_entry.runtime_data)
         try:
             if category == "playlists":
                 items = await api.playlists()
@@ -1115,7 +1124,7 @@ class PodConnectMediaPlayer(
             if sel:
                 types = ",".join(sel)
         try:
-            data = await self.coordinator.api.search(query.search_query, types)
+            data = await library_api(self.coordinator.config_entry.runtime_data).search(query.search_query, types)
         except SpotifyApiError as err:
             raise HomeAssistantError(f"Spotify search failed: {err}") from err
 

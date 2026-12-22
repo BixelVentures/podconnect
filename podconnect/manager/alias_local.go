@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"time"
@@ -149,6 +150,21 @@ func roomSwitchHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// roomSwitchRefuse answers a selection after which nothing plays. The stage goes
+// to the log; the reply carries the few reasons a person can act on, in the
+// same words as /api/room-control (Control's reasons.py reads them).
+func roomSwitchRefuse(w http.ResponseWriter, status int, roomID, stage string) {
+	log.Printf("room-switch[%s]: refused stage=%s", roomID, stage)
+	reason := "room_output_unavailable"
+	switch stage {
+	case "prepare_engine_busy_elsewhere":
+		reason = "other_room_busy"
+	case "engine_unreachable", "engine_reply":
+		reason = "speaker_unavailable"
+	}
+	roomControlFail(w, status, "", reason)
+}
+
 // roomSwitchAt relays the alias read or selection to the engine. A selection is
 // the first half of a start in that room (Control then plays on the engine): it
 // succeeds only once prepare has confirmed the room's HomePod as the engine's
@@ -189,8 +205,7 @@ func roomSwitchAt(w http.ResponseWriter, r *http.Request, base string, prepare f
 		}
 		store.mu.Unlock()
 		if !valid {
-			log.Printf("room-switch[%s]: refused stage=registry", body.RoomID)
-			w.WriteHeader(http.StatusConflict)
+			roomSwitchRefuse(w, http.StatusConflict, body.RoomID, "registry")
 			return
 		}
 	}
@@ -209,7 +224,8 @@ func roomSwitchAt(w http.ResponseWriter, r *http.Request, base string, prepare f
 	response, err := client.Do(request)
 	if err != nil {
 		if r.Method == http.MethodPost {
-			log.Printf("room-switch[%s]: refused stage=engine_unreachable", body.RoomID)
+			roomSwitchRefuse(w, http.StatusBadGateway, body.RoomID, "engine_unreachable")
+			return
 		}
 		w.WriteHeader(http.StatusBadGateway)
 		return
@@ -233,14 +249,12 @@ func roomSwitchAt(w http.ResponseWriter, r *http.Request, base string, prepare f
 			return
 		}
 		if r.Method == http.MethodPost && (!reply.AcceptedLocal || body.IdleOnly && !reply.IdleOnly || reply.Binding.RoomID != body.RoomID || reply.Binding.Registry != body.ExpectedRegistry || reply.Binding.Incarnation != body.ExpectedIncarnation) {
-			log.Printf("room-switch[%s]: refused stage=engine_reply", body.RoomID)
-			w.WriteHeader(http.StatusBadGateway)
+			roomSwitchRefuse(w, http.StatusBadGateway, body.RoomID, "engine_reply")
 			return
 		}
 		if r.Method == http.MethodPost {
 			if err := prepare(body.RoomID); err != nil {
-				log.Printf("room-switch[%s]: refused stage=prepare_%s", body.RoomID, roomOutputStage(err))
-				w.WriteHeader(http.StatusConflict)
+				roomSwitchRefuse(w, http.StatusConflict, body.RoomID, "prepare_"+roomOutputStage(err))
 				return
 			}
 		}
@@ -254,7 +268,8 @@ func roomSwitchAt(w http.ResponseWriter, r *http.Request, base string, prepare f
 		}
 	}
 	if r.Method == http.MethodPost && response.StatusCode != http.StatusOK {
-		log.Printf("room-switch[%s]: refused stage=engine_status_%d", body.RoomID, response.StatusCode)
+		roomSwitchRefuse(w, response.StatusCode, body.RoomID, fmt.Sprintf("engine_status_%d", response.StatusCode))
+		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(response.StatusCode)

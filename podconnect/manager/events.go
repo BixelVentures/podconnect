@@ -13,6 +13,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"math"
 	"sync"
@@ -26,9 +27,12 @@ type glLive struct {
 	connectRecoverySeen  map[string]uint64
 	mu                   sync.Mutex
 	st                   glStatus
+	account              string // who the last status said is logged in
 	roomID               string // the room whose engine this is (reconciler fallback)
 	trackURI             string
-	contextURI           string // the playing context, from the engine's own playback events
+	contextURI           string   // the playing context, from the engine's own playback events
+	answered             glStatus // the engine's last answer to /status while nothing changed since; kept when it dies
+	answeredAt           time.Time
 	trackChangeSeq       uint64 // bumped whenever metadata.uri changes
 	playbackRevisionWake chan struct{}
 	playbackRevision     uint64
@@ -262,10 +266,12 @@ func (l *glLive) acceptStatus(request glStatusRequest, st glStatus) bool {
 		return false
 	}
 	accepted := false
-	transport, alias := l.transportRevision, l.aliasRevision
+	transport, alias, account := l.transportRevision, l.aliasRevision, l.account
+	l.account = st.accountSHA
 	defer func() {
-		// A status read that changed the engine's state (the event was missed) is a room change too.
-		if l.transportRevision != transport || l.aliasRevision != alias {
+		// A status read that changed the engine's state (the event was missed) is a room change too, and so is
+		// another login while nothing plays.
+		if l.transportRevision != transport || l.aliasRevision != alias || l.account != account {
 			roomsChanged.signal()
 		}
 	}()
@@ -315,10 +321,14 @@ func (l *glLive) refreshStatus(source glSource, base string) bool {
 	if !ok {
 		return false
 	}
-	st := librespotStatus(base) // No mutex is held during HTTP or parsing.
+	st, answered := librespotStatusContext(context.Background(), base) // No mutex is held during HTTP or parsing.
 	l.acceptStatus(request, st)
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	unchanged := request.wire == l.wireRevision && request.playbackRevision == l.playbackRevision
+	if answered && unchanged && l.sourceCurrent(source) {
+		l.answered, l.answeredAt = st, time.Now()
+	}
 	return l.sourceCurrent(source)
 }
 
@@ -349,6 +359,9 @@ func (l *glLive) applySourceEvent(source glSource, typ string, data map[string]a
 }
 
 func (l *glLive) applyEventLocked(typ string, data map[string]any) {
+	if typ != "volume" && typ != "volume_action" {
+		l.answered = glStatus{} // Something else plays, or nothing: the last answer is history.
+	}
 	switch typ {
 	case "playing", "will_play", "paused", "seek", "metadata", "selected_alias":
 		cancelInterruption()

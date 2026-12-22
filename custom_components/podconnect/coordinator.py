@@ -9,11 +9,13 @@ import time
 from datetime import timedelta
 from typing import Any
 
+from aiohttp import ClientError
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
+from .accounts import account_id
 from .api import SpotifyApi, SpotifyApiError, SpotifyBudgetExceeded
 from .const import (
     ACCOUNT_READ_GAP_SECONDS,
@@ -112,6 +114,17 @@ class PodConnectCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._publish_playback_change()
             self._sync_native_watch()
 
+    def replace_account(self, api: SpotifyApi) -> None:
+        """Another person plays now: nothing read for the last one stays, and the new account is read once."""
+        self.api = api
+        self.owner_epoch = secrets.token_hex(16)
+        self.data = None
+        self._devices, self._devices_wanted = None, True
+        self._playback_key = ()  # The next observation is a change, whatever it says.
+        self._read_started_at = None
+        self._sync_native_watch()
+        self.async_request_account_read()
+
     def set_native_playback_client(self, client, *, restore_poll=False):
         self._native_client = client
         self._sync_native_watch()
@@ -154,7 +167,7 @@ class PodConnectCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             ):
                 device = playback.get("device")
                 target = device.get("id") if isinstance(device, dict) else None
-                account = entry.unique_id
+                account = account_id(entry)
                 if (
                     isinstance(account, str)
                     and 1 <= len(account) <= 160
@@ -448,6 +461,19 @@ class PodConnectCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await super().async_shutdown()
 
     async def _async_update_data(self) -> dict[str, Any]:
+        """One observation of the account that plays; a read of the account before it is dropped, never shown."""
+        while True:
+            epoch = getattr(self, "owner_epoch", None)
+            try:
+                result = await self._read_account()
+            except (UpdateFailed, ClientError, TimeoutError):
+                if getattr(self, "owner_epoch", None) == epoch:
+                    raise
+                continue
+            if getattr(self, "owner_epoch", None) == epoch:
+                return result
+
+    async def _read_account(self) -> dict[str, Any]:
         """Fetch playback state + the device list."""
         self._check_command_owner()
         # Spotify asked this account to back off: no read, no per-tick log line, and

@@ -621,7 +621,7 @@ func observeRoomWatchdog(rt *roomRuntime) watchdogObservation {
 		roomID = primary.ID
 	}
 	obs.Busy = boundStateBusy.busy(now)
-	if fileExists(releasedPath(primary)) || rt.tonePlaying.Load() || rt.att.snapshot(now).Active || radioOwner.playingOn(roomID) {
+	if fileExists(releasedPath(primary)) || rt.tonePlaying.Load() || roomDucked(roomID, now) || radioOwner.playingOn(roomID) {
 		obs.Excluded = true
 		return obs
 	}
@@ -653,7 +653,7 @@ func observeRoomWatchdog(rt *roomRuntime) watchdogObservation {
 // Spotify session is active: the only observation lostRoute needs.
 func idleRouteLost(rt *roomRuntime, obs watchdogObservation) watchdogObservation {
 	primary := rt.room
-	if fileExists(releasedPath(primary)) || rt.tonePlaying.Load() || rt.att.snapshot(time.Now()).Active {
+	if fileExists(releasedPath(primary)) || rt.tonePlaying.Load() || anyRoomDucked(time.Now()) {
 		obs.Excluded = true
 		return obs
 	}

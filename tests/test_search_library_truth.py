@@ -25,17 +25,23 @@ def methods(file, names, namespace=None):
               SearchMedia=SimpleNamespace, _SEARCH_KINDS={'tracks':('track','track')},
               vol=VOL, json=json, re=re,
               _SEARCH_URI=re.compile(r'^spotify:track:[A-Za-z0-9]{22}$'),
+              library_api=lambda data: data.api, library_scope=lambda entry, data: None,
+              _same_person=lambda hass, entry, owner, scope: ns["current"](hass, entry.entry_id, owner),
               _SEARCH_MAX_LIMIT=20, _SEARCH_MAX_REPLY_BYTES=65536)
     ns.update(namespace or {})
     exec(compile(ast.fix_missing_locations(ast.Module(body=[future,*nodes],type_ignores=[])), str(ROOT/file), 'exec'), ns)
     return ns
 
 
+def account(api):
+    return SimpleNamespace(config_entry=SimpleNamespace(runtime_data=SimpleNamespace(api=api)))
+
+
 class SearchLibraryTruth(unittest.IsolatedAsyncioTestCase):
     async def test_requested_artist_source_order_survives_popularity(self):
         rows = [None, {'name':'Halo','artists':[{'name':'Beyonce'}],'popularity':60,'uri':'spotify:track:requested'},
                 {'name':'Halo','artists':[{'name':'Cover Artist'}],'popularity':99,'uri':'spotify:track:cover'}]
-        obj = SimpleNamespace(coordinator=SimpleNamespace(api=SimpleNamespace(search=AsyncMock(return_value={'tracks':{'items':rows}}))),
+        obj = SimpleNamespace(coordinator=account(SimpleNamespace(search=AsyncMock(return_value={'tracks':{'items':rows}}))),
                               _result_item=lambda item,*args:SimpleNamespace(media_content_id=item['uri']))
         ns = methods('media_player.py', ['_search_top_uri','async_search_media'])
         self.assertEqual(await ns['_search_top_uri'](obj,'Halo Beyonce','music'), rows[1]['uri'])
@@ -43,7 +49,7 @@ class SearchLibraryTruth(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r.media_content_id for r in result.result], [rows[1]['uri'],rows[2]['uri']])
 
     async def test_assist_search_error_is_not_empty_success(self):
-        obj = SimpleNamespace(coordinator=SimpleNamespace(api=SimpleNamespace(search=AsyncMock(side_effect=SpotifyApiError('HTTP 429')))))
+        obj = SimpleNamespace(coordinator=account(SimpleNamespace(search=AsyncMock(side_effect=SpotifyApiError('HTTP 429')))))
         ns = methods('media_player.py',['async_search_media'])
         with self.assertRaisesRegex(HomeAssistantError,'429'):
             await ns['async_search_media'](obj,SimpleNamespace(search_query='song',media_filter_classes=[]))

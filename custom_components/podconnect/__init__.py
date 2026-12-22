@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import aiohttp
 import voluptuous as vol
@@ -20,6 +21,7 @@ from homeassistant.exceptions import (
     ConfigEntryAuthFailed,
     ConfigEntryNotReady,
     HomeAssistantError,
+    OAuth2TokenRequestReauthError,
 )
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.config_entry_oauth2_flow import (
@@ -29,6 +31,7 @@ from homeassistant.helpers.config_entry_oauth2_flow import (
 )
 from homeassistant.helpers.storage import Store
 
+from .accounts import library_api, library_scope
 from .account_diagnostic_service import register_account_diagnostic_service
 from .api import SpotifyApi, SpotifyApiError
 from .artwork import spotify_album_artwork
@@ -39,6 +42,13 @@ from .coordinator import PodConnectCoordinator
 from .library_shelves import register_library_shelves
 from .observations import ObservationReader, current, register_observation_services
 from .playlist_catalogue import register_playlist_search
+from .profiles import (
+    Profiles,
+    async_setup_profile,
+    is_profile,
+    register_profile_service,
+    removed,
+)
 from .speaker_rules import OPTION as SPEAKER_RULES
 from .speaker_rules_service import register_speaker_rules_services
 from .speakers import SpeakersClient
@@ -61,6 +71,21 @@ class PodConnectData:
     configuration_identity: tuple[str | None, str, str] | None = None
     # Speakers' room observation (room_player.RoomStatus); the speaker rules read it.
     rooms: object | None = None
+    # The start the family wants now (room_player._Start): one engine per account, so one start in all its rooms.
+    start: object | None = None
+    start_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # The family's Spotify accounts; `api`, `session`, `observations` and `commands` are those of the one who plays.
+    profiles: Profiles | None = None
+
+    @property
+    def library_api(self) -> SpotifyApi:
+        """The chosen person's login, for lists and searches."""
+        return library_api(self)
+
+    @property
+    def account_key(self) -> str | None:
+        """Whose lists PodConnect answers with; None in a home with one account."""
+        return self.profiles.chosen if self.profiles is not None and self.profiles.on else None
 
 
 PodConnectConfigEntry = ConfigEntry[PodConnectData]
@@ -201,6 +226,13 @@ def _library_owner(hass, config_entry_id=None):
     return entry, data
 
 
+def _same_person(hass, entry, owner, scope) -> None:
+    """An answer read for one person is never given as another's."""
+    current(hass, entry.entry_id, owner)
+    if library_scope(entry, owner) != scope:
+        raise HomeAssistantError("The chosen profile changed")
+
+
 def _register_services(hass: HomeAssistant) -> None:
     """Register the response-returning library services once (idempotent across config entries)."""
 
@@ -208,7 +240,8 @@ def _register_services(hass: HomeAssistant) -> None:
         async def _handler(call: ServiceCall) -> ServiceResponse:
             entry, owner = _library_owner(hass, call.data.get("config_entry_id"))
             try:
-                items = await getattr(owner.api, method_name)()
+                scope = library_scope(entry, owner)
+                items = await getattr(library_api(owner), method_name)()
             except SpotifyApiError as err:
                 if getattr(err, "status", None) == 429:
                     raise HomeAssistantError(
@@ -217,7 +250,7 @@ def _register_services(hass: HomeAssistant) -> None:
                 raise HomeAssistantError(
                     f"Spotify library request failed: {err}"
                 ) from err
-            current(hass, entry.entry_id, owner)
+            _same_person(hass, entry, owner, scope)
             return _track_list(items, entry.entry_id)
 
         return _handler
@@ -250,8 +283,9 @@ def _register_services(hass: HomeAssistant) -> None:
             query = call.data["query"]
             limit = call.data["limit"]
             entry, owner = _library_owner(hass, entry_id)
+            scope = library_scope(entry, owner)
             try:
-                result = await owner.api.search(query, types="track", limit=limit)
+                result = await library_api(owner).search(query, types="track", limit=limit)
             except SpotifyApiError as err:
                 current(hass, entry.entry_id, owner)
                 if getattr(err, "status", None) == 429:
@@ -259,7 +293,7 @@ def _register_services(hass: HomeAssistant) -> None:
                         "Spotify rate limited search; try again later"
                     ) from err
                 raise HomeAssistantError("Spotify search failed") from err
-            current(hass, entry.entry_id, owner)
+            _same_person(hass, entry, owner, scope)
             return _search_projection(result, entry.entry_id, query, limit)
 
         hass.services.async_register(
@@ -297,8 +331,25 @@ def _configuration_identity(
     )
 
 
+async def async_migrate_entry(hass: HomeAssistant, entry: PodConnectConfigEntry) -> bool:
+    """Version 2 only marks an added person, so that an older Control leaves the entry alone. Nothing is rewritten:
+    the home stays version 1 and loads in an older Control too."""
+    return entry.version in (1, 2)
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: PodConnectConfigEntry) -> None:
+    """A person who is removed is also forgotten by the speaker."""
+    if is_profile(entry):
+        removed(hass, entry)
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: PodConnectConfigEntry) -> bool:
     """Set up PodConnect from a config entry."""
+    if is_profile(entry):
+        try:
+            return await async_setup_profile(hass, entry)
+        except ImplementationUnavailableError as err:
+            raise ConfigEntryNotReady("OAuth2 implementation not available yet") from err
     configuration_identity = _configuration_identity(entry)
     try:
         implementation = await async_get_config_entry_implementation(hass, entry)
@@ -306,14 +357,27 @@ async def async_setup_entry(hass: HomeAssistant, entry: PodConnectConfigEntry) -
         raise ConfigEntryNotReady("OAuth2 implementation not available yet") from err
 
     session = OAuth2Session(hass, entry, implementation)
+    # The family's speakers do not need Spotify's answer: their rooms, volume, pause and next come up whatever
+    # Spotify says, and the poll finds Spotify again by itself. Without Speakers there is nothing to load yet.
+    base = entry.options.get(CONF_SPEAKERS_URL)
+
+    def ask_for_login(reason: str, err: Exception | None = None) -> None:
+        if not base:
+            raise ConfigEntryAuthFailed(reason) from err
+        entry.async_start_reauth(hass)
+
     try:
-        await session.async_ensure_token_valid()
-    except aiohttp.ClientError as err:
-        raise ConfigEntryNotReady from err
+        async with asyncio.timeout(SpotifyApi.ANSWER_BUDGET_S):
+            await session.async_ensure_token_valid()
+    except OAuth2TokenRequestReauthError as err:  # a login lasts six months; also an aiohttp.ClientError
+        ask_for_login("Spotify asks for a new login", err)
+    except (aiohttp.ClientError, TimeoutError) as err:
+        if not base:
+            raise ConfigEntryNotReady from err
 
     # Spotify returns granted scopes space-separated in the token.
     if not set(session.token["scope"].split(" ")).issuperset(SPOTIFY_SCOPES):
-        raise ConfigEntryAuthFailed("Spotify scopes changed; please re-authenticate")
+        ask_for_login("Spotify scopes changed; please re-authenticate")
 
     # Spotify's Retry-After survives a restart: no call before its deadline (Green
     # 29 Nov: a restart during an 8395 s backoff called again and got 7229 s more).
@@ -324,17 +388,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: PodConnectConfigEntry) -
     coordinator = PodConnectCoordinator(hass, entry, api)
     try:
         await coordinator.async_config_entry_first_refresh()
+    except ConfigEntryAuthFailed as err:
+        ask_for_login("Spotify asks for a new login", err)
     except ConfigEntryNotReady:
-        # A Spotify rate limit is not a broken setup: load anyway so services and
-        # local Speakers control keep working; the poll resumes after Retry-After.
-        if api.rate_limit_remaining() <= 0:
+        # A Spotify rate limit is not a broken setup either; the poll resumes after Retry-After.
+        if not base and api.rate_limit_remaining() <= 0:
             raise
-        LOGGER.warning(
-            "PodConnect loaded while Spotify is rate limited; "
-            "Spotify state follows when the limit ends"
-        )
+        LOGGER.warning("PodConnect loaded without Spotify's answer; Spotify state follows when it answers")
 
-    base = entry.options.get(CONF_SPEAKERS_URL)
     speakers = SpeakersClient(async_get_clientsession(hass), base) if base else None
     if configuration_identity != _configuration_identity(entry):
         raise ConfigEntryNotReady("PodConnect configuration changed during setup")
@@ -347,6 +408,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: PodConnectConfigEntry) -
     )
     entry.runtime_data.observations = ObservationReader(coordinator, api)
     entry.runtime_data.commands = PlaybackCommands(entry.runtime_data)
+    if speakers is not None:
+        entry.runtime_data.profiles = Profiles(
+            hass, entry, entry.runtime_data, Store(hass, 1, f"{DOMAIN}.profiles.{entry.entry_id}")
+        )
+        await entry.runtime_data.profiles.load()
     _register_services(hass)
     register_playlist_search(hass, _library_owner, _search_query, _search_limit)
     register_library_shelves(hass, _library_owner)
@@ -355,6 +421,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: PodConnectConfigEntry) -
     register_account_diagnostic_service(hass)
     register_target_services(hass)
     register_speaker_rules_services(hass)
+    register_profile_service(hass)
     entry.async_on_unload(entry.add_update_listener(_options_updated))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.runtime_data.active = True
@@ -364,14 +431,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: PodConnectConfigEntry) -
 
 async def async_unload_entry(hass: HomeAssistant, entry: PodConnectConfigEntry) -> bool:
     """Unload a config entry."""
+    if is_profile(entry):
+        return True  # The home keeps the login; removing the person is async_remove_entry.
     data = entry.runtime_data
     previously_active = data.active
     data.active = False  # Retire new admission before the platform unload can yield.
+    data.start = None  # A song that is not sent yet is never sent by an owner that is gone.
     await data.coordinator.async_stop_native_playback()
     unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if not unloaded:
         data.active = previously_active
         data.coordinator.set_native_playback_client(data.speakers, restore_poll=True)
+    elif (profiles := getattr(data, "profiles", None)) is not None:
+        profiles.close()
     return unloaded
 
 

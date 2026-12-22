@@ -240,12 +240,27 @@ func (a *attention) custodySessionLocked() *custodySession {
 	}
 	return nil
 }
+
+// custodyKeepFinished finished conversations stay in the journal for troubleshooting.
+const custodyKeepFinished = 32
+
+// withoutFinished drops older finished conversations: their volume is proven restored, so nothing is owed for them.
+// It is part of the admission's one atomic write, and an unfinished conversation always stays.
+func (c *attentionCustody) withoutFinished() []*custodySession {
+	kept := make([]*custodySession, 0, custodyKeepFinished+1)
+	for i, s := range c.Sessions {
+		if !s.Retired || i >= len(c.Sessions)-custodyKeepFinished {
+			kept = append(kept, s)
+		}
+	}
+	return kept
+}
 func (a *attention) custodyAdmitLocked(nonce string) bool {
 	if a.custody == nil {
 		return true
 	}
 	s := &custodySession{Process: attentionManagerProcess(), Revision: strconv.FormatUint(a.admissionRevision+1, 10), Nonce: nonce, Outputs: map[string]*custodyOutput{}}
-	a.custody.Sessions = append(a.custody.Sessions, s)
+	a.custody.Sessions = append(a.custody.withoutFinished(), s)
 	return a.custody.save() == nil
 }
 func (a *attention) custodyBeginLocked(base, id string, g *nativeAttentionGrant) bool {
@@ -291,6 +306,7 @@ func (a *attention) retireNativeGrant(output string, g *nativeAttentionGrant) bo
 		return false
 	}
 	delete(a.nativeGrants, output)
+	delete(a.nativeCaps, output)
 	return true
 }
 func (a *attention) custodyFinishLocked() bool {
@@ -564,6 +580,7 @@ func (a *attention) reconcileCustody() bool {
 	c.imported = false
 	// Original volatile grants are retired only after all durable child proofs.
 	a.nativeGrants = map[string]*nativeAttentionGrant{}
+	a.nativeCaps = nil
 	a.nativePending = false
 	a.pendingRelease = false
 	a.active = false
@@ -613,26 +630,49 @@ func (a *attention) custodyRelease(nonce string, expected attentionChallenge) (a
 	return snap, true
 }
 
+// neverAdmitted answers the cleanup of a session that never held this room (its
+// BEGIN was refused, e.g. another conversation holds it). Admission is saved to
+// the journal before BEGIN is acknowledged, and only finished sessions leave
+// it, so an unknown session has nothing to restore.
+func (a *attention) neverAdmitted(nonce string) (attSnapshot, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !validAttentionNonce(nonce) || nonce == a.sessionNonce || a.custody == nil || a.custody.fault != nil {
+		return attSnapshot{}, false
+	}
+	for _, s := range a.custody.Sessions {
+		if s.Nonce == nonce {
+			return attSnapshot{}, false
+		}
+	}
+	return attSnapshot{Challenge: attentionChallenge{attentionManagerProcess(), strconv.FormatUint(a.admissionRevision, 10)}, Contract: "native_attention_v1", Outcome: "released", NativeResults: map[string]nativeAttentionResult{}}, true
+}
+
 // Commit admission follows all catalog I/O. Cleanup may start only after already
 // admitted direct native/config owners finish; no mutex spans HTTP or disk work.
 func custodyMutationAdmission(w http.ResponseWriter) (func(), bool) {
-	room := primaryRoom()
-	if room == nil {
-		return func() {}, true
+	admitted := []*attention{}
+	done := func() {
+		for _, a := range admitted {
+			a.mu.Lock()
+			a.directEffects--
+			a.mu.Unlock()
+		}
 	}
-	a := attentionFor(room.ID)
-	if a == nil {
-		return func() {}, true
-	}
-	a.mu.Lock()
-	if a.custodyBlockedLocked() || a.settlingOriginal {
+	for _, owner := range supervisedAttentions() {
+		a := owner.att
+		a.mu.Lock()
+		if a.custodyBlockedLocked() || a.settlingOriginal {
+			a.mu.Unlock()
+			done()
+			http.Error(w, "original attention restoration pending", http.StatusConflict)
+			return nil, false
+		}
+		a.directEffects++
 		a.mu.Unlock()
-		http.Error(w, "original attention restoration pending", http.StatusConflict)
-		return nil, false
+		admitted = append(admitted, a)
 	}
-	a.directEffects++
-	a.mu.Unlock()
-	return func() { a.mu.Lock(); a.directEffects--; a.mu.Unlock() }, true
+	return done, true
 }
 func (a *attention) nativeReleaseAccepted(r nativeAttentionResult) bool {
 	a.mu.Lock()
@@ -642,9 +682,13 @@ func (a *attention) nativeReleaseAccepted(r nativeAttentionResult) bool {
 }
 
 func custodyDeleteAdmission(w http.ResponseWriter, id string) (func(), bool) {
+	done, admitted := custodyMutationAdmission(w)
+	if !admitted {
+		return nil, false
+	}
 	a := attentionFor(id)
 	if a == nil {
-		return custodyMutationAdmission(w)
+		return done, true
 	}
 	a.mu.Lock()
 	pending := a.custodyBlockedLocked() || a.nativeBusy
@@ -658,11 +702,11 @@ func custodyDeleteAdmission(w http.ResponseWriter, id string) (func(), bool) {
 	}
 	if pending {
 		a.mu.Unlock()
+		done()
 		http.Error(w, "original attention cleanup pending", http.StatusConflict)
 		return nil, false
 	}
 	a.deleting = true
-	a.directEffects++
 	a.mu.Unlock()
-	return func() { a.mu.Lock(); a.directEffects--; a.deleting = false; a.mu.Unlock() }, true
+	return func() { a.mu.Lock(); a.deleting = false; a.mu.Unlock(); done() }, true
 }

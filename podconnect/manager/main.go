@@ -398,6 +398,7 @@ type glStatus struct {
 	SelAlias     int           // device-aliases: currently selected alias id (0 = none), from the fork's /status
 	AliasBinding *aliasBinding // nil preserves the old engine protocol; nonnil must be current
 	trackURI     string        // private item anchor for revision hints
+	positionMS   int64         // where in that item, at this read
 	accountSHA   string        // sha256 of the engine's logged-in canonical username, "" if unread
 }
 
@@ -450,10 +451,11 @@ func librespotSnapshot(ctx context.Context, base string) (glStatus, json.RawMess
 	out := glStatus{Active: st.Username != "" || st.Volume != nil, Paused: st.Paused, Stopped: st.Stopped, AliasBinding: st.AliasBinding}
 	out.accountSHA = canonicalUsernameDigest(st.Username)
 	var track struct {
-		URI string `json:"uri"`
+		URI      string `json:"uri"`
+		Position int64  `json:"position"`
 	}
 	if json.Unmarshal(st.Track, &track) == nil {
-		out.trackURI = track.URI
+		out.trackURI, out.positionMS = track.URI, track.Position
 	}
 	if st.SelectedAlias != nil {
 		if n, e := st.SelectedAlias.Int64(); e == nil {
@@ -912,6 +914,10 @@ func routeAliasOutputWithGuardOutcome(primaryOwnTone string, aliasId int, live *
 		}
 	}
 	diagnostic("prime_completed")
+	// Only a conversation in the target room ducks the speaker it moves to.
+	if att != nil {
+		att = attentionForTarget(target, att)
+	}
 	if att != nil && !att.nativeTargetForRoute(primaryOwnTone, devs[idx].ID, admitNative) {
 		return false, current()
 	}
@@ -1000,7 +1006,17 @@ func roomBridge(room *Room, tone *boolFlag, live *glLive, att *attention) {
 	capped := false          // this session's fresh-cap already handled (volume settled <= ceiling)
 	prearmNext := time.Now() // throttle for the idle "hold the HomePod output low" safety guard
 	for {
-		if !att.reconcileCustody() {
+		owners := []roomAttention{}
+		custodySettled := true
+		for _, owner := range roomAttentions(room, att) {
+			if owner.att.reconcileCustody() {
+				owners = append(owners, owner)
+			} else if route := spotifyRouteRoomID(live.Get(), loadRooms()); owner.roomID == room.ID ||
+				route == "" || route == owner.roomID {
+				custodySettled = false
+			} // else a HomePod that is gone holds only its own room; its journal is tried again next tick
+		}
+		if !custodySettled {
 			time.Sleep(200 * time.Millisecond)
 			continue
 		}
@@ -1015,10 +1031,14 @@ func roomBridge(room *Room, tone *boolFlag, live *glLive, att *attention) {
 			// Only the attention owner may retire its already-admitted lease;
 			// this path never selects, primes, or reclaims the released output.
 			if room.Idx == 0 && fileExists(releasedPath(room)) {
-				att.settleInactiveOriginal(room.OwnTone)
+				for _, owner := range owners {
+					owner.att.settleInactiveOriginal(room.OwnTone)
+				}
 			}
 			if room.Idx == 0 && gl.AliasBinding != nil && !gl.AliasBinding.valid() {
-				att.expire(time.Now()) // retain pending restore until output identity is known
+				for _, owner := range owners {
+					owner.att.expire(time.Now()) // retain pending restore until output identity is known
+				}
 				time.Sleep(200 * time.Millisecond)
 				continue // unknown bound selection cannot reclaim a positional primary
 			}
@@ -1091,26 +1111,8 @@ func roomBridge(room *Room, tone *boolFlag, live *glLive, att *attention) {
 
 			// Native attention owns effective volume only. Never write its cap or
 			// another output's saved level through the ordinary manual-volume API.
-			att.expire(time.Now())
-			attentionState := att.snapshot(time.Now())
-			selected := ""
-			if attentionState.Active || attentionState.Contract == "native_attention_v1" && attentionState.Outcome != "released" {
-				nativeRequest := live.nativeCatalogRequest()
-				if devs, ok := fetchOutputsFrom(room.OwnTone); ok {
-					live.observeNativeDevices(devs, nativeRequest)
-					for _, d := range devs {
-						if d.Selected {
-							selected = d.ID
-							break
-						}
-					}
-				}
-			}
-			// Each explicit action already retained its earlier catalog challenge.
-			// Observations made above can only authorize a subsequently NEW action.
-			manualSettled := att.nativeManualReconcile(room.OwnTone, live)
-			attentionSettled := att.nativeReconcile(room.OwnTone, selected, false)
-			if attentionState.Active || !attentionSettled || !manualSettled {
+			held, attentionSettled := reconcileRoomDucks(room, live, gl, owners)
+			if held || !attentionSettled {
 				volCanon = -1
 				prevActive = gl.Active
 				time.Sleep(200 * time.Millisecond)
@@ -1429,12 +1431,14 @@ type roomInfo struct {
 	OutputMissing bool `json:"output_missing,omitempty"`
 	// AccountSHA256 is the sha256 of the Spotify engine's logged-in canonical username, set only
 	// on the room whose source is Spotify. Never the raw username; Control compares it.
-	AccountSHA256 string            `json:"account_sha256,omitempty"`
-	Interrupted   *interruptionHint `json:"interrupted,omitempty"`
-	Released      bool              `json:"released"`
-	NowPlaying    string            `json:"now_playing"`
-	Volume        int               `json:"volume"` // 0..100, or -1 if unknown
-	Alias         bool              `json:"alias"`  // alias-mode: this room is an alias on the primary engine (no own engine)
+	AccountSHA256 string `json:"account_sha256,omitempty"`
+	// EngineAccountSHA256 is the engine's login whether or not it plays, on the primary room only.
+	EngineAccountSHA256 string            `json:"engine_account_sha256,omitempty"`
+	Interrupted         *interruptionHint `json:"interrupted,omitempty"`
+	Released            bool              `json:"released"`
+	NowPlaying          string            `json:"now_playing"`
+	Volume              int               `json:"volume"` // 0..100, or -1 if unknown
+	Alias               bool              `json:"alias"`  // alias-mode: this room is an alias on the primary engine (no own engine)
 
 	// Per-room settings (UX-1b): the EFFECTIVE values plus whether each is a per-room override (true)
 	// or inherited from the global add-on default (false), so the panel can prefill + label them.
@@ -1494,10 +1498,18 @@ func toneFor(id string) *boolFlag {
 // attentionFor returns a room's live duck state, or nil if the room isn't supervised (the bridge that
 // consumes it isn't running, so engaging would have no effect).
 func attentionFor(id string) *attention {
+	if mgr == nil {
+		return nil
+	}
 	if rt := mgr.runtime(id); rt != nil {
 		return &rt.att
 	}
-	return nil
+	// An alias room plays through the primary engine and its bridge.
+	primary := primaryRoom()
+	if primary == nil || id == primary.ID || mgr.runtime(primary.ID) == nil || roomByID(id) == nil {
+		return nil
+	}
+	return mgr.aliasAttention(id)
 }
 
 // attentionAuthed checks the optional shared-secret header. Open when no token is configured.
@@ -1540,6 +1552,7 @@ func main() {
 	for _, rm := range loadRooms() {
 		if rm.Idx != 0 {
 			log.Printf("room %s runs as an alias on the primary engine (its own engine not started)", rm.ID)
+			mgr.aliasAttention(rm.ID) // an unfinished duck from before the restart is cleaned up first
 			continue
 		}
 		mgr.ensureRunning(rm)
@@ -1549,6 +1562,7 @@ func main() {
 	// Radio is a plain stream on its own player. It never holds a speaker for Spotify.
 	radioOwner = newRadioPlayer(radioPlayerConfigFromOptions())
 	go radioOwner.run(signals)
+	go radioDucks.run(signals.Done())
 	// Session volume: the 35 % start level returns only after 15 min of silence in a room.
 	go sessionVolumeKeeper(signals.Done())
 	// Desired-state reconciler: shadow mode plans and logs, never sends.
@@ -1607,6 +1621,8 @@ func main() {
 
 	// /api/rooms — GET full multi-room status (one row per speaker); POST adds a speaker.
 	http.HandleFunc("/api/rooms", roomsStateHandler)
+	http.HandleFunc("/api/accounts", accountsHandler)
+	http.HandleFunc("/api/accounts/login", accountsHandler)
 
 	// /api/discover — live AirPlay scan (from any running OwnTone) minus HomePods already claimed by
 	// a room, so the "Add speaker" picker only offers free HomePods.
@@ -1798,7 +1814,7 @@ func attentionHandler(w http.ResponseWriter, r *http.Request) {
 		out := map[string]attSnapshot{}
 		for _, rm := range loadRooms() {
 			if a := attentionFor(rm.ID); a != nil {
-				out[rm.ID] = a.snapshot(time.Now())
+				out[rm.ID] = attentionState(rm.ID, a, time.Now())
 			}
 		}
 		writeJSON(w, map[string]any{"rooms": out})
@@ -1866,8 +1882,8 @@ func attentionHandler(w http.ResponseWriter, r *http.Request) {
 		a.engage(body.Level, -1, owner, ttl, time.Now())
 	}
 
-	log.Printf("attention [%s]: duck to %d%% (owner=%s ttl=%s)", rm.Name, clampPct(body.Level), owner, ttl)
-	writeJSON(w, a.snapshot(time.Now()))
+	log.Printf("attention [%s]: conversation asks for %d%% (owner=%s ttl=%s)", rm.Name, clampPct(body.Level), owner, ttl)
+	writeJSON(w, attentionState(rm.ID, a, time.Now()))
 }
 
 // attentionReleaseHandler serves POST /api/attention/release — end a room's duck now; the bridge
@@ -1908,6 +1924,10 @@ func attentionReleaseHandler(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if !a.releaseOwned(body.Session, body.Expected) {
+				if snap, never := a.neverAdmitted(body.Session); never {
+					writeJSON(w, snap)
+					return
+				}
 				http.Error(w, "attention owner stale", http.StatusConflict)
 				return
 			}
@@ -1922,7 +1942,7 @@ func attentionReleaseHandler(w http.ResponseWriter, r *http.Request) {
 			a.release()
 		}
 		log.Printf("attention [%s]: release requested", rm.Name)
-		writeJSON(w, a.snapshot(time.Now()))
+		writeJSON(w, attentionState(rm.ID, a, time.Now()))
 		return
 	}
 	writeJSON(w, map[string]bool{"ok": true})
@@ -2710,8 +2730,8 @@ setInterval(tick, 5000);
 
 // Direct panel volume/output actions share the bridge's cold-recovery fence.
 func custodyMutationBlocked(w http.ResponseWriter) bool {
-	if room := primaryRoom(); room != nil {
-		if a := attentionFor(room.ID); a != nil && a.custodyBlocked() {
+	for _, owner := range supervisedAttentions() {
+		if owner.att.custodyBlocked() {
 			http.Error(w, "original attention restoration pending", http.StatusConflict)
 			return true
 		}

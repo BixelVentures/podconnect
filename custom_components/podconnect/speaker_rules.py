@@ -38,6 +38,8 @@ import json
 import re
 from typing import Any
 
+from .accounts import account_id, of_the_home
+
 OPTION = "speaker_rules"
 
 # PodVoice's music action vocabulary (podview_controls._MUSIC).
@@ -293,8 +295,15 @@ def room_row(entry, room_id: str | None) -> dict | None:
     return data.get(room_id) if room_id is not None else None
 
 
+def row_account(entry, row: dict | None) -> str:
+    """``room_account`` for a row that is shown or ruled on: somebody of the home is never »other«, only not (or no
+    longer) the one who plays."""
+    account = room_account(row, account_id(entry))
+    return "unknown" if account == "other" and of_the_home(entry, row["account_sha256"]) else account
+
+
 def room_account_of(entry, room_id: str | None) -> str:
-    return room_account(room_row(entry, room_id), getattr(entry, "unique_id", None))
+    return row_account(entry, room_row(entry, room_id))
 
 
 def enforce(entry, room_id: str | None, action: str, *, percent: int | None = None):

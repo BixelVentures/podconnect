@@ -431,6 +431,7 @@ type fakeFreshEngine struct {
 	playingURI  string
 	positionMS  int64
 	bindingRoom string
+	user        string // who the engine is logged in as
 }
 
 func (f *fakeFreshEngine) handler(t *testing.T) http.Handler {
@@ -444,7 +445,11 @@ func (f *fakeFreshEngine) handler(t *testing.T) http.Handler {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
-			st := map[string]any{"username": "family", "paused": false, "stopped": f.playingURI == "",
+			user := f.user
+			if user == "" {
+				user = "family"
+			}
+			st := map[string]any{"username": user, "paused": false, "stopped": f.playingURI == "",
 				"alias_binding": map[string]any{"incarnation": "inc", "registry": "reg", "room_id": f.bindingRoom, "ready": true}}
 			if f.playingURI != "" {
 				st["track"] = map[string]any{"uri": f.playingURI, "position": f.positionMS}
@@ -598,7 +603,8 @@ func TestPlaybackSnapshotUsesEngineStateAndEventContext(t *testing.T) {
 	var live glLive
 	live.applyEvent("playing", map[string]any{"context_uri": xmasPlaylist, "uri": lastChristmas})
 	snap, ok := capturePlaybackSnapshot(server.URL, &live, "r0")
-	if !ok || snap != (playbackSnapshot{RoomID: "r0", ContextURI: xmasPlaylist, TrackURI: lastChristmas, PositionMS: 42_000}) {
+	if !ok || snap != (playbackSnapshot{RoomID: "r0", ContextURI: xmasPlaylist, TrackURI: lastChristmas, PositionMS: 42_000,
+		Account: canonicalUsernameDigest("family")}) {
 		t.Fatalf("snapshot %+v ok=%t", snap, ok)
 	}
 	live.applyEvent("playing", map[string]any{"context_uri": "spotify:webapi:1214vv6oMGPbkbKdqbEioy"})

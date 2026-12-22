@@ -14,6 +14,7 @@ from aiohttp import ClientError
 from homeassistant.core import SupportsResponse
 from homeassistant.exceptions import HomeAssistantError
 
+from .accounts import library_api, library_scope
 from .api import SpotifyApiError
 from .artwork import spotify_image_artwork, spotify_playlist_artwork
 from .const import DOMAIN
@@ -394,16 +395,15 @@ def _time_range(value):
 
 def _owner_scope(hass, library_owner, account, label):
     entry, owner = library_owner(hass, account)
-    epoch, identity = owner.coordinator.owner_epoch, entry.unique_id
-    if not _name(identity, 1024) or not _name(epoch, 1024):
+    epoch, scope = owner.coordinator.owner_epoch, library_scope(entry, owner)
+    if not all(_name(part, 1024) for part in (epoch, *scope)):
         raise HomeAssistantError(label + " account unavailable")
 
     def check_owner():
         current(hass, account, owner)
         if (
             hass.config_entries.async_get_entry(account) is not entry
-            or entry.unique_id != identity
-            or owner.coordinator.owner_epoch != epoch
+            or library_scope(entry, owner) != scope
         ):
             raise HomeAssistantError(label + " owner replaced")
 
@@ -423,7 +423,7 @@ def _provider_error(err, label):
 async def _read(owner, check_owner, before_send, label, path, params, max_bytes):
     try:
         async with asyncio.timeout(READ_TIMEOUT_S):
-            raw = await owner.api.library_read(
+            raw = await library_api(owner).library_read(
                 path, params, owner_guard=before_send, max_bytes=max_bytes
             )
     except (SpotifyApiError, ClientError, TimeoutError, ValueError) as err:
@@ -443,7 +443,7 @@ async def _resolve(owner, check_owner, before_send, candidate):
             return found
     path, params, max_bytes = _RESOLVE[kind]
     try:
-        value = await owner.api.library_read(
+        value = await library_api(owner).library_read(
             path + uri.rsplit(":", 1)[1],
             params,
             owner_guard=before_send,
