@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib
 import logging
 import unittest
+from types import MappingProxyType
 from unittest.mock import patch
 
 from aiohttp import web
@@ -233,12 +234,28 @@ class RateLimitedSetupTests(RateLimitFixture):
         result = await self.service("top_tracks")
         self.assertEqual(result["config_entry_id"], "account-alpha")
 
-    async def test_setup_error_other_than_rate_limit_still_retries(self):
+    async def restart_while_spotify_is_down(self, options):
         entry = self.entries[0]
         self.assertTrue(await self.hass.config_entries.async_unload(entry.entry_id))
+        object.__setattr__(entry, "options", MappingProxyType(options))
         self.now += 121
         self.limited = False
         self.playback_503 = True
         await self.hass.config_entries.async_setup(entry.entry_id)
         await self.hass.async_block_till_done()
+        return entry
+
+    async def test_setup_error_other_than_rate_limit_still_retries(self):
+        entry = await self.restart_while_spotify_is_down({})
         self.assertIs(entry.state, ConfigEntryState.SETUP_RETRY)
+
+    async def test_the_speakers_come_up_while_spotify_is_down(self):
+        entry = await self.restart_while_spotify_is_down(self.entries[0].options)
+        self.assertIs(entry.state, ConfigEntryState.LOADED)
+        room = er.async_get(self.hass).async_get_entity_id(
+            "media_player", "podconnect", room_player.room_unique_id("account-alpha", "room-alpha")
+        )
+        self.assertNotEqual(self.hass.states.get(room).state, "unavailable")
+        self.playback_503 = False
+        await entry.runtime_data.coordinator.async_refresh()  # the ordinary poll
+        self.assertTrue(entry.runtime_data.coordinator.last_update_success)

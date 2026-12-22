@@ -15,7 +15,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import ANY, AsyncMock
+from unittest.mock import ANY, AsyncMock, Mock
 from urllib.parse import urlsplit, urlunsplit
 
 ROOT = Path(__file__).parents[1] / "custom_components/podconnect"
@@ -917,7 +917,9 @@ class TargetTests(unittest.IsolatedAsyncioTestCase):
                     ConfigEntryNotReady=RuntimeError,
                     ConfigEntryAuthFailed=RuntimeError,
                     SPOTIFY_SCOPES=["scope-A"],
-                    SpotifyApi=lambda *a: data.api,
+                    SpotifyApi=Mock(return_value=data.api, ANSWER_BUDGET_S=8),
+                    OAuth2TokenRequestReauthError=type("Reauth", (ClientError,), {}),
+                    asyncio=asyncio,
                     Store=lambda *a: None,
                     DOMAIN="podconnect",
                     PodConnectCoordinator=lambda *a: coord,

@@ -76,6 +76,9 @@
     "spotify_unreachable": {
       "message": "PodConnect could not reach Spotify. Nothing was started or changed."
     },
+    "spotify_login_needed": {
+      "message": "Spotify needs you to log in again in Home Assistant. Nothing was started or changed."
+    },
     "spotify_refused": {
       "message": "Spotify refused."
     },
