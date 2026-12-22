@@ -38,6 +38,8 @@ import json
 import re
 from typing import Any
 
+from .accounts import account_id
+
 OPTION = "speaker_rules"
 
 # PodVoice's music action vocabulary (podview_controls._MUSIC).
@@ -294,7 +296,7 @@ def room_row(entry, room_id: str | None) -> dict | None:
 
 
 def room_account_of(entry, room_id: str | None) -> str:
-    return room_account(room_row(entry, room_id), getattr(entry, "unique_id", None))
+    return room_account(room_row(entry, room_id), account_id(entry))
 
 
 def enforce(entry, room_id: str | None, action: str, *, percent: int | None = None):

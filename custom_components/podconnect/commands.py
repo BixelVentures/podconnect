@@ -12,6 +12,8 @@ import voluptuous as vol
 from homeassistant.core import SupportsResponse
 from homeassistant.exceptions import HomeAssistantError
 
+from .accounts import other_account_chosen
+from .api import ProfileRefused
 from .const import DOMAIN, LOGGER
 from .observations import current
 from .speakers import SpeakersError
@@ -983,6 +985,8 @@ class PlaybackCommands:
             else:
                 lease = None
                 if action in {"play_track", "play_context"}:
+                    if other_account_chosen(self.data):
+                        raise CommandRejected("profile_changed")  # The room's own start logs in first.
                     if self.data.speakers is None:
                         raise CommandRejected("native_start_unavailable")
                     args = request["args"]
@@ -1096,6 +1100,8 @@ class PlaybackCommands:
                 and possible_send
                 else rejected(str(exc))
             )
+        except ProfileRefused as exc:
+            receipt = rejected(exc.code)
         except asyncio.CancelledError:
             receipt = {
                 **receipt,

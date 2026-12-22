@@ -15,13 +15,14 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from aiohttp import ClientSession, ClientTimeout
+from aiohttp import ClientError, ClientSession, ClientTimeout
 from homeassistant.const import CONF_ACCESS_TOKEN
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.config_entry_oauth2_flow import OAuth2Session
 
 from .const import LOGGER, SPOTIFY_API
+from .speakers import SpeakersError
 
 # Highest `limit` Spotify's /search accepts since the February 2026 API change.
 SEARCH_PROVIDER_MAX_LIMIT = 10
@@ -61,6 +62,18 @@ class SpotifyBudgetExceeded(SpotifyApiError):
             retry_after=retry_after,
         )
         self.local_budget = True
+
+
+class LoginNeeded(SpotifyApiError):
+    """An added person's login has ended; Home Assistant asks that person for a new one."""
+
+
+class ProfileRefused(SpotifyApiError):
+    """PodConnect stopped a start itself, before anything was sent: `code` is its reason (reasons.CODES)."""
+
+    def __init__(self, code: str, name: str = "") -> None:
+        super().__init__(code)
+        self.code, self.name = code, name
 
 
 # Who asked for a Web API call. A user's tap (play, search, Find musik) may use the
@@ -143,6 +156,9 @@ class SpotifyApi:
         # Identical GETs in flight share one request (and one token).
         self._inflight: dict[tuple, asyncio.Future] = {}
         self.coalesced_reads = 0
+        # Reads our own engine's device id; set only while the home has more than one Spotify account.
+        self.own_engine: Callable[[], Awaitable[str]] | None = None
+        self.owner_name = ""
 
     # --- Spotify's deadline across restarts ---
     async def async_restore_rate_limit(self) -> None:
@@ -275,6 +291,7 @@ class SpotifyApi:
         async_execution_guard: Callable[[], Awaitable[None]] | None = None,
         on_send: Callable[[], None] | None = None,
         priority: str | None = None,
+        starts: bool = False,
     ) -> Any:
         """Make an authenticated request; returns parsed JSON or None."""
         # During Spotify's requested backoff nothing is sent, not even a token refresh.
@@ -294,6 +311,7 @@ class SpotifyApi:
             "execution_guard": execution_guard,
             "async_execution_guard": async_execution_guard,
             "on_send": on_send,
+            "starts": starts,
         }
         if (
             inflight is None
@@ -342,6 +360,7 @@ class SpotifyApi:
         execution_guard: Callable[[], bool] | None,
         async_execution_guard: Callable[[], Awaitable[None]] | None,
         on_send: Callable[[], None] | None,
+        starts: bool = False,
     ) -> Any:
         async with asyncio.timeout(self.ANSWER_BUDGET_S):
             await self._session.async_ensure_token_valid()
@@ -352,6 +371,10 @@ class SpotifyApi:
             await async_execution_guard()
         if execution_guard is not None and not execution_guard():
             raise SpotifyApiError("Command admission expired")
+        if starts:
+            await self.refuse_elsewhere()
+            if execution_guard is not None and not execution_guard():
+                raise SpotifyApiError("Command admission expired")
         if on_send is not None:
             on_send()
         async with self._web.request(
@@ -450,6 +473,34 @@ class SpotifyApi:
         )
         if state is not None:
             raise SpotifyApiError("Spotify is in use")
+
+    async def refuse_elsewhere(self) -> None:
+        """Never take the music from someone who listens on this account somewhere else: the one place that decides.
+
+        One fresh read of this account, never a shared poll, just before sound may begin. What Spotify does not
+        say clearly is not sent. A home with one account is not asked.
+        """
+        own_engine = getattr(self, "own_engine", None)
+        if own_engine is None:
+            return
+
+        async def fresh_read() -> None:
+            return
+
+        try:
+            async with asyncio.timeout(self.ANSWER_BUDGET_S):
+                engine = await own_engine()
+                state = await self._request(
+                    "GET", "/me/player", playback_response=True, priority=USER, async_execution_guard=fresh_read
+                )
+            playing = state is not None and state["is_playing"]
+            device = state["device"]["id"] if playing else None
+        except (SpotifyApiError, SpeakersError, ClientError, TimeoutError, KeyError, TypeError) as err:
+            raise ProfileRefused("profile_unconfirmed", self.owner_name) from err
+        if type(playing) is not bool or (playing and not isinstance(device, str)):
+            raise ProfileRefused("profile_unconfirmed", self.owner_name)
+        if playing and device != engine:
+            raise ProfileRefused("profile_plays_elsewhere", self.owner_name)
 
     async def playback_state(self) -> dict[str, Any] | None:
         """GET /me/player (None when nothing is playing)."""
@@ -593,6 +644,7 @@ class SpotifyApi:
             "/me/player/play",
             params={"device_id": device_id},
             json=body or None,
+            starts=True,
             **(
                 {
                     "execution_guard": execution_guard,
@@ -728,6 +780,7 @@ class SpotifyApi:
             "PUT",
             "/me/player",
             json={"device_ids": [device_id], "play": play},
+            starts=True,
             **(
                 {
                     "execution_guard": execution_guard,

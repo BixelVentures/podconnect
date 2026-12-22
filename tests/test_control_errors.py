@@ -31,6 +31,7 @@ def load_send(name="_send"):
         SpotifyApiError=SpotifyApiError,
         HomeAssistantError=HomeAssistantError,
         select_playback_source=T["select_playback_source"],
+        library_api=lambda data: data.library_api,
     )
     exec(compile(module, str(SOURCE), 'exec'), namespace)
     return namespace[name]
@@ -74,10 +75,10 @@ class ControlErrorTests(unittest.IsolatedAsyncioTestCase):
         entity = Mock()
         entity._command_generation = 0
         entity.coordinator.poll_sequence = 0
-        entity.coordinator.api.search = AsyncMock(side_effect=SpotifyApiError('HTTP 429'))
+        search = entity.coordinator.config_entry.runtime_data.library_api.search = AsyncMock(side_effect=SpotifyApiError('HTTP 429'))
         with self.assertRaisesRegex(HomeAssistantError, '429'):
             await load_send('_search_top_uri')(entity, 'song', 'music')
-        entity.coordinator.api.search.assert_awaited_once()
+        search.assert_awaited_once()
 
     async def test_no_search_match_does_not_play(self):
         entity = Mock()

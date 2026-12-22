@@ -20,6 +20,7 @@ from homeassistant.helpers import (
     entity_registry as er,
 )
 
+from .accounts import account_id
 from .api import SpotifyApiError
 from .const import CONF_ROOM_AREAS, DOMAIN
 from .reasons import explain, may_have_acted
@@ -244,7 +245,7 @@ async def select_playback_source(
         data.coordinator.config_entry,
     )
     epoch, poll = coordinator.owner_epoch, coordinator.poll_sequence
-    account = entry.unique_id
+    account = account_id(entry)
     binding_owner = (data.session, data.observations, api._session, api._web)
 
     def owned(*, same_poll=True):
@@ -258,7 +259,7 @@ async def select_playback_source(
             or data.speakers is not speakers
             or data.commands is not commands
             or hass.config_entries.async_get_entry(entry_id) is not entry
-            or entry.unique_id != account
+            or account_id(entry) != account
             or coordinator.owner_epoch != epoch
             or (same_poll and coordinator.poll_sequence != poll)
             or any(

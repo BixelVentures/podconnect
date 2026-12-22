@@ -6,6 +6,7 @@ import re
 import time
 from datetime import datetime
 
+from .accounts import account_id
 from .artwork import validate_spotify_artwork
 from .observations import current
 from .speakers import SpeakersError
@@ -62,7 +63,7 @@ class QueueControls:
         if "next" not in observed["actions"] or data.speakers is None:
             raise CommandRejected("native_queue_unavailable")
         config = hass.config_entries.async_get_entry(entry)
-        account = config.unique_id if config is not None else None
+        account = account_id(config) if config is not None else None
         if not isinstance(account, str) or not 1 <= len(account) <= 160:
             raise CommandRejected("native_account_unproven")
         # A new read invalidates the prior UI offer even if this read fails.
@@ -120,7 +121,7 @@ class QueueControls:
         current(hass, entry, self.commands.data)
         config = hass.config_entries.async_get_entry(entry)
         if (time.monotonic() >= offer["expires"] or offer["entry"] != entry or offer["target"] != target
-            or config is None or config.unique_id != offer["account"]
+            or config is None or account_id(config) != offer["account"]
             or any(args[k] != reply[k] for k in ("room_id", "session_id", "queue_revision"))
             or not any(row["id"] == args["occurrence_id"] for row in reply["items"])):
             raise CommandRejected("native_queue_stale")

@@ -18,7 +18,8 @@
       "no_url_available": "No URL available. See the documentation for more information.",
       "oauth_error": "Received invalid token data.",
       "reauth_account_mismatch": "The authenticated Spotify account does not match the one being re-authenticated.",
-      "user_not_premium": "Spotify Premium is required to control playback."
+      "user_not_premium": "Spotify Premium is required to control playback.",
+      "user_not_registered": "Spotify does not know this person in your app yet. Add them under »User Management« in the Spotify developer dashboard, and try again."
     },
     "create_entry": {
       "default": "Successfully authenticated with Spotify."
@@ -102,6 +103,15 @@
     },
     "superseded": {
       "message": "A newer choice replaced this one."
+    },
+    "profile_plays_elsewhere": {
+      "message": "{name} is playing on another device. Nothing was started or changed."
+    },
+    "profile_unconfirmed": {
+      "message": "Spotify did not say whether somebody is listening on the account. Nothing was started or changed."
+    },
+    "profile_login_failed": {
+      "message": "The speaker could not log in as the chosen profile. Nothing was started."
     },
     "no_answer": {
       "message": "Not confirmed: no answer came. It is not sent again by itself."

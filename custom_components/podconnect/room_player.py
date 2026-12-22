@@ -29,7 +29,8 @@ from homeassistant.helpers.update_coordinator import (
     UpdateFailed,
 )
 
-from .api import SpotifyApiError
+from .accounts import account_id, library_api
+from .api import ProfileRefused, SpotifyApiError
 from .const import DOMAIN, LOGGER
 from .reasons import NOT_SENT, explain, may_have_acted
 from .speaker_rules import enforce, room_account
@@ -80,6 +81,12 @@ class _Start:
 
     def __init__(self, data, room_id: str, media_id: str, list_uri: str | None) -> None:
         self._data = data
+        # Whose login it plays with: the chosen person's; a paused song goes on as whoever it belongs to.
+        profiles = data.profiles
+        self.account = None if profiles is None else (
+            profiles.playing_account.id if media_id.startswith(RESUME_PREFIX) else profiles.chosen
+        )
+        self.logged_in = media_id.startswith(RESUME_PREFIX)  # the engine was that person's when the start needed it
         self.room_id = room_id
         self.content = media_id, list_uri
         self.sent_at: float | None = None
@@ -94,11 +101,20 @@ class _Start:
     def check(self) -> None:
         if not self.wanted:
             raise _Superseded
+        if self.lost:
+            raise ProfileRefused("profile_login_failed")
+
+    @property
+    def lost(self) -> bool:
+        """Somebody else took the speaker (a phone, a restart) before the song was sent: it is not theirs to play."""
+        profiles = self._data.profiles
+        return profiles is not None and profiles.on and self.logged_in and profiles.playing != self.account
 
     async def before_send(self) -> None:
         self.check()
 
     def mark_sent(self) -> None:
+        self.check()  # Whoever pressed pause during the last read before this wins.
         self.sent_at = asyncio.get_running_loop().time()
         rows = (self._data.rooms.data or {}).values()
         self.replaced |= {(row.get("track") or {}).get("uri") for row in rows}
@@ -176,19 +192,34 @@ class RoomStatus(DataUpdateCoordinator[dict[str, dict]]):
         return (self.revisions if counts is None else counts).get(room_id, self._commands_base)
 
     async def _async_update_data(self) -> dict[str, dict]:
-        issued = dict(self._commands)
+        issued, answers = dict(self._commands), self._login_answers
         try:
             rows, revision = await self.speakers.rooms_read()
         except SpeakersError as err:
             raise UpdateFailed(str(err)) from err
-        data = self._publish(issued, rows, revision)
+        data = self._publish(issued, rows, revision, answers)
         self._follow_events()
         return data
 
-    def _publish(self, issued: dict[str, int], rows: list[dict], revision: str | None) -> dict[str, dict]:
+    @property
+    def _login_answers(self) -> int:
+        profiles = getattr(getattr(self.config_entry, "runtime_data", None), "profiles", None)
+        return 0 if profiles is None else profiles.answers
+
+    def _publish(
+        self, issued: dict[str, int], rows: list[dict], revision: str | None, answers: int
+    ) -> dict[str, dict]:
         self.read_at = dt_util.utcnow()
         self.revisions = issued
-        self._rooms_revision = revision
+        profiles = getattr(getattr(self.config_entry, "runtime_data", None), "profiles", None)
+        if answers == self._login_answers:
+            self._rooms_revision = revision
+            if profiles is not None:
+                profiles.follow(rows)
+        elif self._rooms_revision is None or revision is None:
+            # Read while the speaker changed login, so it may still name the last one: the next read decides. With
+            # events that read waits from the revision before this one, and is answered at once.
+            self._rooms_revision = revision
         self._follow_account(rows)
         return {row["id"]: row for row in rows}
 
@@ -206,7 +237,7 @@ class RoomStatus(DataUpdateCoordinator[dict[str, dict]]):
     async def _watch_rooms(self) -> None:
         """One waiting read at a time. A change answers it at once; a quiet one ends empty and waits again."""
         while self._rooms_revision is not None and not self.hass.is_stopping:
-            issued = dict(self._commands)
+            issued, answers = dict(self._commands), self._login_answers
             published = self.revisions
             started = self.hass.loop.time()
             try:
@@ -225,7 +256,7 @@ class RoomStatus(DataUpdateCoordinator[dict[str, dict]]):
                 # or a volume change; Speakers returns any still-new change on that next read.
                 continue
             rows, revision = reply
-            self.async_set_updated_data(self._publish(issued, rows, revision))
+            self.async_set_updated_data(self._publish(issued, rows, revision, answers))
         self.update_interval = ROOM_POLL
         if not self.hass.is_stopping:
             self._schedule_refresh()
@@ -256,6 +287,8 @@ async def async_setup_rooms(hass, entry, async_add_entities) -> None:
     status = RoomStatus(hass, entry, entry.runtime_data.speakers)
     # The speaker rules read each room's account from the same observation.
     entry.runtime_data.rooms = status
+    if (profiles := entry.runtime_data.profiles) is not None:
+        entry.async_on_unload(status.async_add_listener(profiles.rooms_changed))
     await status.async_refresh()
     known: set[str] = set()
 
@@ -280,6 +313,7 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
     _attr_has_entity_name = True
     _attr_name = None
     _attr_media_content_type = MediaType.MUSIC
+    _unrecorded_attributes = frozenset({"podconnect_profiles"})  # names and pictures: never in the history
     _attr_supported_features = (
         MediaPlayerEntityFeature.PLAY
         | MediaPlayerEntityFeature.PAUSE
@@ -418,7 +452,9 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
     def extra_state_attributes(self) -> dict:
         row = self._row or {}
         attributes = {}
-        hint = _interruption(row, self._entry.unique_id)
+        owner = getattr(self._entry.runtime_data, "profiles", None)
+        profiles = None if owner is None else owner.snapshot()
+        hint = _interruption(row, account_id(self._entry))
         if hint and hint["id"] != self._claimed:
             keys = ("uri", "title", "artists", "position_ms", "duration_ms", "artwork_url")
             track = hint["track"]
@@ -426,7 +462,8 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
         return {
             **attributes,
             "podconnect_source": row.get("source") or None,
-            "podconnect_account": room_account(row, self._entry.unique_id),
+            **({"podconnect_profiles": profiles} if profiles is not None else {}),
+            "podconnect_account": room_account(row, account_id(self._entry)),
             # Grows when a read began after a command Speakers answered for this room (RoomStatus.acknowledge).
             "podconnect_revision": self.coordinator.revision_of(self.room_id),
         }
@@ -448,6 +485,12 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
 
     async def async_media_play(self) -> None:
         self._allowed("resume")
+        if (self._row or {}).get("source") not in ("spotify", "radio"):
+            # Nothing of ours is on the speaker: this takes the account's music here from where it is.
+            try:
+                await self._entry.runtime_data.api.refuse_elsewhere()
+            except ProfileRefused as err:
+                raise explain(HomeAssistantError(f"{self.name or self.room_id}: resume refused"), err) from err
         self._pressed += 1
         await self._control("resume")
 
@@ -520,7 +563,7 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
         self._allowed("resume")
         self._allowed("play_track")
         entry, row, intent = self._entry, self._row or {}, self._intent
-        hint = _interruption(row, entry.unique_id)
+        hint = _interruption(row, account_id(entry))
         if not hint or key != hint["id"] or key == self._claimed or not self.available:
             raise HomeAssistantError("The interrupted track is no longer available")
         data = entry.runtime_data
@@ -541,7 +584,7 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
         async def claim() -> None:
             nonlocal claimed
             # A genuinely fresh /me/player 204 is needed. A paused phone is also someone else's session.
-            await api.ensure_idle_account(entry.unique_id)
+            await api.ensure_idle_account(account_id(entry))
             catalog = await speakers.aliases()
             if (catalog["binding"] != {"room_id": self.room_id, "ready": True,
                                        "incarnation": hint["incarnation"], "registry": hint["registry"]}
@@ -549,7 +592,7 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
                 raise SpeakersError("Speaker changed")
             rooms = await speakers.rooms()
             fresh = next((r for r in rooms if r["id"] == self.room_id), {})
-            if (not current() or _interruption(fresh, entry.unique_id) != hint
+            if (not current() or _interruption(fresh, account_id(entry)) != hint
                     or fresh.get("homepod_id") != row["homepod_id"] or self._claimed == key):
                 raise SpeakersError("Interrupted route changed")
             self._allowed("resume")
@@ -629,12 +672,15 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
                 return
             uri = media_id if media_id.startswith("spotify:") else None
             if uri is None:
-                uri = await _search_top_uri(api, media_id, media_type)
+                uri = await _search_top_uri(library_api(data), media_id, media_type)
             kind = uri.split(":")[1] if uri.count(":") >= 2 else ""
             list_uri = start.content[1]
             async with data.start_lock:  # One room choice at a time, so the newest start also decides the room.
                 start.check()
                 api.admit()  # The song could not be sent, so the speaker stays in the room it plays in.
+                if data.profiles is not None:
+                    await data.profiles.login_for(start)
+                    api = data.api
                 catalog = await speakers.aliases()
                 start.check()
                 # Always, also when the engine is already this room's: Speakers answers only once this

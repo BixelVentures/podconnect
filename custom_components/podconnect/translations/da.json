@@ -18,7 +18,8 @@
       "no_url_available": "Loginlinket er ikke tilgængeligt. Se dokumentationen.",
       "oauth_error": "Spotify returnerede ugyldige loginoplysninger.",
       "reauth_account_mismatch": "Du har valgt en anden Spotify-konto. Log ind med den oprindelige konto.",
-      "user_not_premium": "Spotify Premium kræves for at styre afspilningen."
+      "user_not_premium": "Spotify Premium kræves for at styre afspilningen.",
+      "user_not_registered": "Spotify kender ikke denne person i jeres app endnu. Tilføj personen under »User Management« i Spotifys udviklerside, og prøv igen."
     },
     "create_entry": {
       "default": "Du er nu logget ind på Spotify."
@@ -102,6 +103,15 @@
     },
     "superseded": {
       "message": "Et nyere valg har afløst dette."
+    },
+    "profile_plays_elsewhere": {
+      "message": "{name} spiller på en anden enhed. Intet er startet eller ændret."
+    },
+    "profile_unconfirmed": {
+      "message": "Spotify svarede ikke på, om nogen lytter på kontoen. Intet er startet eller ændret."
+    },
+    "profile_login_failed": {
+      "message": "Højttaleren kunne ikke logge ind med den valgte profil. Intet er startet."
     },
     "no_answer": {
       "message": "Ikke bekræftet: der kom intet svar. Det sendes ikke igen af sig selv."
