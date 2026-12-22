@@ -55,6 +55,10 @@ room exists but isn't currently supervised.
 
 Ends the duck immediately; the bridge restores the pre-duck level on its next tick. Always `{"ok":true}`.
 
+A strict client (`session` + `expected`) whose `POST /api/attention` was refused still cleans up here.
+A session that was never admitted has nothing to restore: the answer is `200` with
+`"outcome": "released"`, and whoever holds the room keeps it.
+
 ### `GET /api/attention` — state
 
 ```jsonc

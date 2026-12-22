@@ -613,6 +613,24 @@ func (a *attention) custodyRelease(nonce string, expected attentionChallenge) (a
 	return snap, true
 }
 
+// neverAdmitted answers the cleanup of a session that never held this room (its
+// BEGIN was refused, e.g. another conversation holds it). Admission is saved to
+// the journal before BEGIN is acknowledged, and only finished sessions leave
+// it, so an unknown session has nothing to restore.
+func (a *attention) neverAdmitted(nonce string) (attSnapshot, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !validAttentionNonce(nonce) || nonce == a.sessionNonce || a.custody == nil || a.custody.fault != nil {
+		return attSnapshot{}, false
+	}
+	for _, s := range a.custody.Sessions {
+		if s.Nonce == nonce {
+			return attSnapshot{}, false
+		}
+	}
+	return attSnapshot{Challenge: attentionChallenge{attentionManagerProcess(), strconv.FormatUint(a.admissionRevision, 10)}, Contract: "native_attention_v1", Outcome: "released", NativeResults: map[string]nativeAttentionResult{}}, true
+}
+
 // Commit admission follows all catalog I/O. Cleanup may start only after already
 // admitted direct native/config owners finish; no mutex spans HTTP or disk work.
 func custodyMutationAdmission(w http.ResponseWriter) (func(), bool) {

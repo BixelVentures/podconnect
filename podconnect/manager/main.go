@@ -1912,6 +1912,10 @@ func attentionReleaseHandler(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if !a.releaseOwned(body.Session, body.Expected) {
+				if snap, never := a.neverAdmitted(body.Session); never {
+					writeJSON(w, snap)
+					return
+				}
 				http.Error(w, "attention owner stale", http.StatusConflict)
 				return
 			}
