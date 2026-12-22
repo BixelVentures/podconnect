@@ -1,10 +1,11 @@
 """Actual HA entity and shared Control owners against inert loopback backends."""
 
 import asyncio
+import hashlib
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import test_room_content as fixtures
 import test_room_move as move_fixtures
@@ -652,6 +653,42 @@ class MediaPlayerNativeOwnerTests(fixtures.RoomContentFrameworkTests):
         )
         self.assertEqual(self.data.commands.command_sequence, 2)
         self.assertEqual(self._writes(), [])
+
+    async def move_during_spotifys_pause(self, playing=True, account="account-alpha"):
+        """Spotify asked for a pause in calls (Green 29 Nov: over two hours); the music plays on our own speaker."""
+        self.source_selection_fixture = True
+        self.beta_output = "456"
+        self.playing = playing
+        rows = [
+            {"id": "room-alpha", "homepod_id": "123", "source": "spotify",
+             "state": "playing" if playing else "paused",
+             "account_sha256": hashlib.sha256(account.encode()).hexdigest()},
+            {"id": "room-beta", "homepod_id": "456", "source": "", "state": "idle"},
+        ]
+        self.data.api._note_rate_limited("8395")
+        await self.data.coordinator.async_refresh()  # the account can no longer be read
+        with patch.object(self.data.speakers, "rooms", AsyncMock(return_value=rows)):
+            return await self.hass.services.async_call(
+                "podconnect", "move_playback",
+                {"config_entry_id": "account-alpha", "kind": "configured_alias", "target_id": "room-beta"},
+                blocking=True, return_response=True,
+            )
+
+    async def test_media_native_music_moves_between_our_speakers_while_spotify_is_paused(self):
+        sent = len([c for c in self.calls if c[1].startswith("/spotify")])
+        for playing in (True, False):  # twice in a row: no account read can come in between
+            result = await self.move_during_spotifys_pause(playing)
+            self.assertEqual((result["target_id"], result["outcome"]), ("room-beta", "accepted"))
+        self.assertEqual([path for path, _ in self.source_move_posts],
+                         ["/api/room-move/prepare", "/api/room-move/commit"] * 2)
+        self.assertEqual(self.source_move_posts[0][1]["scope"]["account_user_id"], "account-alpha")
+        self.assertEqual(len([c for c in self.calls if c[1].startswith("/spotify")]), sent)
+
+    async def test_media_native_music_of_another_account_is_not_moved_during_the_pause(self):
+        with self.assertRaises(HomeAssistantError) as caught:
+            await self.move_during_spotifys_pause(account="someone-else")
+        self.assertEqual(caught.exception.translation_key, "spotify_paused")
+        self.assertEqual(self.source_move_posts, [])
 
     async def test_media_select_source_list_reads_only_cached_aliases(self):
         from custom_components.podconnect.targets import configured_alias_targets

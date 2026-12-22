@@ -23,6 +23,7 @@ from homeassistant.helpers import (
 from .api import SpotifyApiError
 from .const import CONF_ROOM_AREAS, DOMAIN
 from .reasons import explain, may_have_acted
+from .speaker_rules import room_account
 from .speakers import SpeakersError
 
 
@@ -199,6 +200,21 @@ class MoveNotReady(HomeAssistantError):
     again. Anything after a possible effect is never this."""
 
 
+async def _own_engine_playback(api, speakers, account, native_id) -> dict | None:
+    """What the account plays, as our own speaker knows it, while Spotify has asked for a pause in calls.
+
+    Only music of exactly this account on our own engine: moving it is local. Anything else (a phone, another
+    account, silence) needs Spotify's answer and waits for it.
+    """
+    if api.rate_limit_remaining() <= 0:
+        return None
+    rooms = await speakers.rooms()
+    rows = [row for row in rooms if row.get("source") == "spotify" and row.get("state") in ("playing", "paused")]
+    if len(rows) != 1 or room_account(rows[0], account) != "own":
+        return None
+    return {"is_playing": rows[0]["state"] == "playing", "device": {"id": native_id}}
+
+
 async def select_playback_source(
     hass,
     entry_id,
@@ -267,10 +283,16 @@ async def select_playback_source(
         owned()
         aliases = await configured_alias_targets(speakers)
         owned()
-        devices = spotify_devices(await api.devices())
-        owned()
-        playback = await api.playback_state()
-        owned()
+        playback = None
+        if kind == "configured_alias" or any(row["name"] == name for row in aliases):
+            playback = await _own_engine_playback(api, speakers, account, native_id)
+            owned()
+        devices = []
+        if playback is None:
+            devices = spotify_devices(await api.devices())
+            owned()
+            playback = await api.playback_state()
+            owned()
         if playback is not None and (
             not isinstance(playback, dict)
             or type(playback.get("is_playing")) is not bool

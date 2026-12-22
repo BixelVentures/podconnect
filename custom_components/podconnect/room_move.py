@@ -78,5 +78,21 @@ class RoomMove(RoomContent):
     valid_arguments = staticmethod(valid_move_arguments)
     valid_result = staticmethod(valid_move_result)
 
+    def _observed(self, entry_id):
+        """While Spotify has asked for a pause in calls the account cannot be read, for hours at worst. The move is
+        local, and Speakers offers one only for a session its own engine holds for exactly this account
+        (roomMoveStateHandler), once and for five seconds. That offer is then the proof."""
+        observed = super()._observed(entry_id)
+        data = self.commands.data
+        if observed.get("ok") or data.api.rate_limit_remaining() <= 0:
+            return observed
+        return {
+            "ok": True,
+            "local": True,
+            "owner_epoch": data.coordinator.owner_epoch,
+            "poll_sequence": data.coordinator.poll_sequence,
+            "observation": {"source": "native_move_offer"},
+        }
+
     def expected_volume(self, request):
         return request["move_offer"]["session_volume_percent"]

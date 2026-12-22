@@ -109,6 +109,7 @@ T = load_body(
         SpeakersError=S["SpeakersError"],
         explain=lambda error, cause=None, **code: error,  # tests/ha_framework/test_reasons.py
         may_have_acted=lambda err: not err.rejected,
+        room_account=lambda row, account: "unknown",
         DOMAIN="podconnect", CONF_ROOM_AREAS="room_areas",
         er=ER, dr=DR, ar=AR,
     ),
@@ -172,6 +173,7 @@ def services(api=None, speakers=None):
         )
     ]
     api._session, api._web = object(), object()
+    api.rate_limit_remaining = lambda: 0  # Spotify takes calls
     data.session, data.observations = object(), object()
     data.commands = SimpleNamespace(room_transport=SimpleNamespace(observe=AsyncMock()))
     data.coordinator = SimpleNamespace(

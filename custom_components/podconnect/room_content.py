@@ -363,13 +363,17 @@ class RoomContent:
             "homepod_id": request["homepod_id"],
         }
 
+    def _observed(self, entry_id):
+        """The account's playback, which every start and move is checked against."""
+        return self.commands.data.observations.playback(entry_id)
+
     def _fresh(self, hass, request, *, initial=False, scope=None, floor=None):
         from .commands import CommandRejected
 
         actual = self._owner(hass, request)
         if scope is not None and actual != scope:
             raise CommandRejected("native_account_unproven")
-        observed = self.commands.data.observations.playback(request["config_entry_id"])
+        observed = self._observed(request["config_entry_id"])
         if not observed.get("ok"):
             raise CommandRejected(observed.get("error_kind", "unavailable"))
         if observed["owner_epoch"] != request["owner_epoch"]:
@@ -381,7 +385,7 @@ class RoomContent:
             else sequence < request["expected_poll_sequence"]
         ):
             raise CommandRejected("stale_observation")
-        if sequence <= (self.commands.poll_floor if floor is None else floor):
+        if sequence <= (self.commands.poll_floor if floor is None else floor) and not observed.get("local"):
             raise CommandRejected("awaiting_observation")
         return actual, observed
 
@@ -432,7 +436,7 @@ class RoomContent:
             "homepod_id": homepod,
         }
         scope = self._owner(hass, request)
-        before = self.commands.data.observations.playback(entry)
+        before = self._observed(entry)
         if not before.get("ok"):
             raise CommandRejected(before.get("error_kind", "unavailable"))
         from .speakers import SpeakersError
@@ -445,7 +449,7 @@ class RoomContent:
             raise CommandRejected("native_start_unavailable") from exc
         if self._owner(hass, request) != scope:
             raise CommandRejected("native_account_unproven")
-        observed = self.commands.data.observations.playback(entry)
+        observed = self._observed(entry)
         if not observed.get("ok") or any(
             before[k] != observed[k] for k in ("owner_epoch", "poll_sequence")
         ):
@@ -472,7 +476,7 @@ class RoomContent:
         ready = (
             capacity
             and not self.commands.busy
-            and observed["poll_sequence"] > self.commands.poll_floor
+            and (observed["poll_sequence"] > self.commands.poll_floor or observed.get("local", False))
         )
         return {
             "ok": True,
