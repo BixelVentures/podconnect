@@ -885,6 +885,34 @@ class ProfileTests(World):
         await self.leave_during(self.start())
         self.assertEqual(self.sent("play"), [("play", USERS[EMIL], USERS[EMIL])])
 
+    async def restart(self, meanwhile=None):
+        await self.hass.config_entries.async_unload(HOME)
+        if meanwhile:
+            meanwhile()
+        await self.hass.config_entries.async_setup(HOME)
+        await self.settled()
+
+    async def test_somebody_who_left_while_the_speaker_was_away_is_off_it_after_a_restart(self):
+        await self.choose(NORA)
+        self.speakers_down = True
+        await self.settled()
+        await self.hass.config_entries.async_remove(NORA)
+        await self.settled()
+        self.log.clear()
+        await self.restart(lambda: setattr(self, "speakers_down", False))
+        await self.settled()
+        self.assertEqual(self.sent("login"), [("login", USERS[HOME])])
+        self.assertEqual(self.wall("chosen", "playing"), (HOME, HOME))
+        self.assertEqual(self.lists[-1]["forget"], [sha(USERS[NORA])])
+
+    async def test_a_loan_has_half_an_hour_after_a_restart(self):
+        await self.choose(NORA)
+        self.lists.clear()
+        await self.restart()
+        self.assertEqual(self.wall("chosen", "playing"), (NORA, NORA))
+        self.assertAlmostEqual(self.data.profiles._loan_timer.when() - self.hass.loop.time(), 1800, delta=5)
+        self.assertEqual(len(self.lists), 1)  # The people of the home are told once per start.
+
     async def test_somebody_who_was_turned_off_first_is_forgotten_too(self):
         await self.hass.config_entries.async_set_disabled_by(NORA, ConfigEntryDisabler.USER)
         await self.hass.config_entries.async_reload(HOME)

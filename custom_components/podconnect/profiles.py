@@ -173,7 +173,7 @@ class Profiles:
         self._loan_timer = None
         self._loan_left: float | None = None
         self._loan_until = None
-        self._speakers_ok = True
+        self._speakers_ok = False  # Until the first rooms: only then is it known whose login the speaker has.
 
     # --- who ---
     @property
@@ -561,8 +561,6 @@ class Profiles:
         stored = await self._store.async_load()
         told = stored.get("told") if isinstance(stored, dict) else None
         self._told = told if isinstance(told, list) else []
-        if self._to_tell():
-            self._name_soon()
 
     def _profile_entries(self) -> list:
         return [
