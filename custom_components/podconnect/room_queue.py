@@ -283,7 +283,7 @@ class RoomQueue:
         The room PodView asks about is bound when Speakers says Spotify plays there
         for this account; the engine is Speakers' own configured Spotify identity.
         """
-        from .speaker_rules import room_account
+        from .speaker_rules import row_account
 
         data = current(hass, entry, self.commands.data)
         config = hass.config_entries.async_get_entry(entry)
@@ -300,7 +300,7 @@ class RoomQueue:
         if len(playing) != 1:
             return {"ok": False, "error_kind": "not_playing"}
         row = playing[0]
-        if room_account(row, account_id(config)) == "other":
+        if row_account(config, row) == "other":
             return {"ok": False, "error_kind": "other_account"}
         homepod = row.get("homepod_id")
         if not isinstance(row.get("id"), str) or not _decimal(homepod, 1):

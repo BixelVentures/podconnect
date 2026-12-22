@@ -18,6 +18,7 @@ from homeassistant.exceptions import HomeAssistantError
 from custom_components.podconnect import config_flow, profiles
 from custom_components.podconnect.api import ProfileRefused, SpotifyApiError
 from custom_components.podconnect.config_flow import PodConnectFlowHandler
+from custom_components.podconnect.speaker_rules import row_account
 
 HOME, NORA, EMIL = "account-alpha", "entry-nora", "entry-emil"
 USERS = {HOME: "user-home", NORA: "user-nora", EMIL: "user-emil"}
@@ -226,6 +227,19 @@ class OneAccountTests(World):
         await self.settled()
         self.assertEqual(self.lists, [])
 
+    async def test_nobody_is_added_until_the_speaker_has_shown_that_it_knows_the_home(self):
+        self.user = "a-name-that-is-not-the-id"
+        await self.settled()
+        flow = PodConnectFlowHandler()
+        flow.hass, flow.context, flow.handler = self.hass, {"source": SOURCE_USER}, "podconnect"
+        self.assertEqual((await flow.async_step_user())["reason"], "home_not_confirmed")
+        with patch.object(config_flow, "async_get_clientsession", return_value=Me(200, {"id": USERS[NORA]})):
+            result = await flow.async_oauth_create_entry({"token": {"access_token": "x"}})
+        self.assertEqual(result["reason"], "home_not_confirmed")
+        self.user = USERS[HOME]
+        await self.settled()
+        self.assertNotEqual((await flow.async_step_user()).get("reason"), "home_not_confirmed")
+
     async def test_the_second_login_becomes_a_person_of_the_home(self):
         home = dict(self.home.data)
         for status, body, wanted in (
@@ -390,6 +404,20 @@ class ProfileTests(World):
         self.assertEqual(len(self.sent("login")), 2)
         self.assertFalse(self.data.start_lock.locked())
 
+    async def test_an_older_press_that_waited_does_not_replace_the_newer_when_music_begins(self):
+        async with self.data.start_lock:
+            first = asyncio.ensure_future(self.choose(NORA))
+            await self.until(lambda: self.wall("chosen") == (NORA,))
+            second = asyncio.ensure_future(self.choose(EMIL))
+            await self.until(lambda: self.wall("chosen") == (EMIL,))
+            self.music = "playing"
+            await self.data.rooms.async_refresh()
+        first, second = await first, await second
+        self.assertEqual((first["ok"], first["reason"]), (False, "superseded"))
+        self.assertEqual((second["ok"], second["phase"], second["chosen"]), (True, "next_start", EMIL))
+        self.assertEqual(self.wall("chosen", "playing", "phase"), (EMIL, HOME, "next_start"))
+        self.assertEqual(self.sent("login"), [])
+
     async def test_somebody_who_cannot_be_chosen_is_refused_without_a_call(self):
         self.saved.discard(USERS[NORA])
         await self.data.profiles._name()
@@ -529,17 +557,50 @@ class ProfileTests(World):
         self.assertEqual(self.sent("login", "play"), [("login", USERS[HOME]), ("play", USERS[HOME], USERS[HOME])])
 
     async def test_a_rooms_answer_from_before_the_login_does_not_undo_it(self):
-        self.rooms_gate = asyncio.Event()
-        old = asyncio.ensure_future(self.data.speakers.rooms_read())
+        self.rooms_gate = gate = asyncio.Event()
+        old = asyncio.ensure_future(self.data.rooms.async_refresh())
         await asyncio.sleep(0.05)
-        self.rooms_gate, gate = None, self.rooms_gate
-        status = self.data.rooms
-        answers = status._login_answers
+        self.rooms_gate = None
         await self.choose(NORA)
         gate.set()
-        rows, _ = await old
-        status.async_set_updated_data(status._publish({}, rows, None, answers))
+        await old
         self.assertEqual(self.wall("playing"), (NORA,))
+
+    async def test_the_song_a_login_ends_is_never_shown_as_a_strangers(self):
+        seen = []
+
+        def note(event):
+            state = event.data["new_state"]
+            if state.entity_id == self.entity_id("room-alpha"):
+                seen.append((state.attributes["podconnect_account"], state.attributes.get("media_content_id")))
+
+        self.music = "playing"
+        await self.settled()
+        await self.choose(NORA)
+        stop = self.hass.bus.async_listen("state_changed", note)
+        await self.start("spotify:track:" + "B" * 22)
+        await self.settled()
+        stop()
+        self.assertEqual(self.sent("play"), [("play", USERS[NORA], USERS[NORA])])
+        self.assertTrue(seen)
+        self.assertNotIn("other", [account for account, _ in seen])
+        self.assertEqual(seen[-1], ("unknown", None))
+        # A row read before the engine's account changed: one of us, never a stranger.
+        row = {"source": "spotify", "account_sha256": sha(USERS[HOME])}
+        self.assertEqual(row_account(self.home, row), "unknown")
+        self.assertEqual(row_account(self.home, {**row, "account_sha256": sha("somebody")}), "other")
+
+    async def test_the_same_song_as_somebody_else_is_a_new_start(self):
+        self.player_gate = asyncio.Event()
+        first = asyncio.ensure_future(self.start())
+        await self.until(lambda: self.sent("read"))
+        await self.choose(NORA)
+        second = asyncio.ensure_future(self.start())
+        await asyncio.sleep(0.05)
+        self.player_gate.set()
+        await first
+        await second
+        self.assertEqual(self.sent("play"), [("play", USERS[NORA], USERS[NORA])])
 
     async def test_a_read_of_the_last_account_is_never_shown_as_the_next(self):
         coordinator = self.data.coordinator

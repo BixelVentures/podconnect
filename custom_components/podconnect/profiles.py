@@ -59,6 +59,12 @@ _REFUSED = {
 }
 
 
+def home_confirmed(home) -> bool:
+    """Whether another person can be added: the speaker must first have shown that it knows the home's own account."""
+    profiles = getattr(getattr(home, "runtime_data", None), "profiles", None)
+    return profiles is not None and profiles.home_confirmed
+
+
 def is_profile(entry) -> bool:
     return PROFILE_OF in entry.data
 
@@ -192,7 +198,16 @@ class Profiles:
     def account(self, profile_id: str) -> Account:
         return self._accounts.get(profile_id, self._home)
 
-    def _of_ours(self, digest: str) -> str:
+    def knows(self, digest: str | None) -> bool:
+        return self._of_ours(digest) != GUEST
+
+    @property
+    def home_confirmed(self) -> bool:
+        """The engine has said it is logged in as one of us. An account whose user name there is not its id would be
+        taken for a guest in its own home."""
+        return self.knows(self._digest)
+
+    def _of_ours(self, digest: str | None) -> str:
         return next((a.id for a in self._accounts.values() if _hash(a.entry) == digest), GUEST)
 
     def state(self, account: Account) -> str:
@@ -381,10 +396,9 @@ class Profiles:
                     self._open = None
                 else:
                     self._fail(account.id, reason)
-                self.publish()
         if self._press != mine:
             return SUPERSEDED
-        await self._data.rooms.async_refresh()
+        await self._data.rooms.async_refresh()  # The rows from before the login are over; this also shows the rest.
         return reason
 
     @asynccontextmanager
@@ -457,7 +471,8 @@ class Profiles:
             )
         start.logged_in = True
         self._open = None
-        self.publish()
+        await self._data.rooms.async_refresh()  # The song the login ended is not shown as somebody else's.
+        start.check()
 
     async def login_for_chosen(self) -> None:
         """The same, for a start that does not go through a room (the hidden engine entity)."""

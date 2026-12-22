@@ -18,6 +18,12 @@ def account_id(entry) -> str | None:
     return getattr(entry, "unique_id", None) if profiles is None else profiles.playing_account.entry.unique_id
 
 
+def of_the_home(entry, digest: str) -> bool:
+    """Whether a Spotify user (sha256) is one of the home's people."""
+    profiles = _profiles(getattr(entry, "runtime_data", None))
+    return profiles is not None and profiles.knows(digest)
+
+
 def library_api(data):
     """The login the wall's lists and searches are read with: the chosen person's."""
     profiles = _profiles(data)
