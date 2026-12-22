@@ -2,9 +2,13 @@
 
 import asyncio
 import unittest
+from unittest.mock import patch
 
 import test_room_player as rooms
 from aiohttp import web
+from homeassistant.exceptions import HomeAssistantError
+
+from custom_components.podconnect.api import SpotifyApi
 
 OLD, SONG, OTHER = ("spotify:track:" + letter * 22 for letter in "ABC")
 
@@ -20,6 +24,8 @@ class RoomStartTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         self.play_status = 204
+        self.hung_read = None
+        self.arrivals = []
         self.held = {}  # request path -> event it waits for
         self.reached = {}  # request path -> set when a held request arrived
         await rooms.RoomPlayerFrameworkTests.asyncSetUp(self)
@@ -31,9 +37,14 @@ class RoomStartTests(unittest.IsolatedAsyncioTestCase):
         return self.reached[path], self.held[path]
 
     async def _backend(self, request):
+        self.arrivals.append(request.path)
         if request.method != "GET" and request.path in self.held:
             self.reached[request.path].set()
             await self.held[request.path].wait()
+        if request.path == "/spotify/me/player" and request.method == "GET" and self.hung_read:
+            reached, release = self.hung_read
+            reached.set()
+            await release.wait()
         if request.path == "/api/room-control":
             body = await request.json()
             playing = self.room_rows[body["room_id"]].get("playing") is True
@@ -147,6 +158,41 @@ class RoomStartTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(status=status):
                 self.play_status = status
                 await self.start(SONG)
+
+    async def test_a_start_without_an_answer_is_unknown_and_never_sent_again(self):
+        self.hold("/spotify/me/player/play")
+        with patch.object(SpotifyApi, "ANSWER_BUDGET_S", 0.3):
+            with self.assertLogs("custom_components.podconnect.room_player", "WARNING") as logs:
+                with self.assertRaisesRegex(HomeAssistantError, "outcome unknown"):
+                    await asyncio.wait_for(self.start(SONG), 3)
+        self.assertIn("event=unconfirmed", logs.output[0])
+        self.held["/spotify/me/player/play"].set()
+        await asyncio.sleep(0.1)
+        self.assertEqual(self.arrivals.count("/spotify/me/player/play"), 1)
+
+    async def test_a_hung_login_never_sent_the_song(self):
+        async def hang():
+            await asyncio.Event().wait()
+
+        with (
+            patch.object(SpotifyApi, "ANSWER_BUDGET_S", 0.3),
+            patch.object(self.data.session, "async_ensure_token_valid", hang),
+        ):
+            with self.assertRaisesRegex(HomeAssistantError, "start failed"):
+                await asyncio.wait_for(self.start(SONG), 3)
+        self.assertEqual(self.plays(), [])
+
+    async def test_one_hung_read_does_not_hold_the_next(self):
+        reached, release = asyncio.Event(), asyncio.Event()
+        self.holds.append(release)
+        self.hung_read = (reached, release)
+        with patch.object(SpotifyApi, "ANSWER_BUDGET_S", 0.3):
+            first = asyncio.create_task(self.data.api.playback_state())
+            await asyncio.wait_for(reached.wait(), 3)
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(first, 2)
+            self.hung_read = None
+            self.assertIsNotNone(await asyncio.wait_for(self.data.api.playback_state(), 2))
 
 
 if __name__ == "__main__":

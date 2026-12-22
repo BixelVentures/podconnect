@@ -15,7 +15,7 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from aiohttp import ClientSession
+from aiohttp import ClientSession, ClientTimeout
 from homeassistant.const import CONF_ACCESS_TOKEN
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -125,6 +125,10 @@ class SpotifyApi:
     RATE_LIMIT_FALLBACK_S = 30
     RATE_LIMIT_FALLBACK_MAX_S = 900
     RATE_LIMIT_MAX_S = 86400
+    # The longest the login refresh, and then the request itself, may take. Without an answer in that time a
+    # command's outcome is unknown (TimeoutError reaches the caller); it is never sent again.
+    ANSWER_BUDGET_S = 8
+    CONNECT_BUDGET_S = 5
 
     def __init__(
         self, hass: HomeAssistant, session: OAuth2Session, store: Any = None
@@ -338,7 +342,8 @@ class SpotifyApi:
         async_execution_guard: Callable[[], Awaitable[None]] | None,
         on_send: Callable[[], None] | None,
     ) -> Any:
-        await self._session.async_ensure_token_valid()
+        async with asyncio.timeout(self.ANSWER_BUDGET_S):
+            await self._session.async_ensure_token_valid()
         token = self._session.token[CONF_ACCESS_TOKEN]
         if execution_guard is not None and not execution_guard():
             raise SpotifyApiError("Command admission expired")
@@ -354,6 +359,7 @@ class SpotifyApi:
             headers={"Authorization": f"Bearer {token}"},
             params=params or None,
             json=json,
+            timeout=ClientTimeout(total=self.ANSWER_BUDGET_S, connect=self.CONNECT_BUDGET_S),
             **(
                 {"allow_redirects": False}
                 if execution_guard is not None or async_execution_guard is not None

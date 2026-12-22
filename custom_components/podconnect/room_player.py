@@ -12,6 +12,7 @@ import re
 import time
 from datetime import datetime, timedelta
 
+from aiohttp import ClientConnectorError, ClientError, ConnectionTimeoutError
 from homeassistant.components.media_player import (
     MediaPlayerEntity,
     MediaPlayerEntityFeature,
@@ -623,17 +624,24 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
             self.coordinator.acknowledge(self.room_id)
         except _Superseded:
             return
-        except (SpeakersError, SpotifyApiError) as err:
+        except (SpeakersError, SpotifyApiError, ClientError, TimeoutError) as err:
+            if isinstance(err, (ClientConnectorError, ConnectionTimeoutError)):
+                start.sent_at = None  # no connection to Spotify: the song never left the house
             if not start.wanted and start.sent_at is None:
                 return
             # Green 10 Dec 11:38: refused starts left no line in HA's log either.
+            status = getattr(err, "status", None)
+            # Sent, but without an answer that says what happened: the song may still begin. Never sent again.
+            unconfirmed = start.sent_at is not None and (status is None or status >= 500)
             _LOGGER.warning(
-                "room_start event=failed room=%s kind=%s status=%s",
+                "room_start event=%s room=%s kind=%s status=%s",
+                "unconfirmed" if unconfirmed else "failed",
                 self.room_id,
                 type(err).__name__,
-                getattr(err, "status", None),
+                status,
             )
-            raise HomeAssistantError(f"{self.name or self.room_id}: start failed") from err
+            outcome = "start outcome unknown" if unconfirmed else "start failed"
+            raise HomeAssistantError(f"{self.name or self.room_id}: {outcome}") from err
 
 
 async def _search_top_uri(api, query: str, media_type: str | None) -> str:
