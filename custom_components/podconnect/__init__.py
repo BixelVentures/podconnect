@@ -21,6 +21,7 @@ from homeassistant.exceptions import (
     ConfigEntryAuthFailed,
     ConfigEntryNotReady,
     HomeAssistantError,
+    OAuth2TokenRequestReauthError,
 )
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.config_entry_oauth2_flow import (
@@ -310,8 +311,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: PodConnectConfigEntry) -
         raise ConfigEntryNotReady("OAuth2 implementation not available yet") from err
 
     session = OAuth2Session(hass, entry, implementation)
+    base = entry.options.get(CONF_SPEAKERS_URL)
     try:
         await session.async_ensure_token_valid()
+    except OAuth2TokenRequestReauthError as err:
+        # Spotify refuses the saved login (it lasts six months). The family's speakers do not need it, so they stay;
+        # without them there is nothing to load.
+        if not base:
+            raise ConfigEntryAuthFailed("Spotify asks for a new login") from err
+        entry.async_start_reauth(hass)
     except aiohttp.ClientError as err:
         raise ConfigEntryNotReady from err
 
@@ -328,6 +336,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: PodConnectConfigEntry) -
     coordinator = PodConnectCoordinator(hass, entry, api)
     try:
         await coordinator.async_config_entry_first_refresh()
+    except ConfigEntryAuthFailed:
+        if not base:
+            raise
+        entry.async_start_reauth(hass)
     except ConfigEntryNotReady:
         # A Spotify rate limit is not a broken setup: load anyway so services and
         # local Speakers control keep working; the poll resumes after Retry-After.
@@ -338,7 +350,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: PodConnectConfigEntry) -
             "Spotify state follows when the limit ends"
         )
 
-    base = entry.options.get(CONF_SPEAKERS_URL)
     speakers = SpeakersClient(async_get_clientsession(hass), base) if base else None
     if configuration_identity != _configuration_identity(entry):
         raise ConfigEntryNotReady("PodConnect configuration changed during setup")
