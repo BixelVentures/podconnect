@@ -473,11 +473,13 @@ class Profiles:
         await self._data.rooms.async_refresh()  # The song the login ended is not shown as somebody else's.
         start.check()
 
-    async def login_for_chosen(self) -> None:
-        """The same, for a start that does not go through a room (the hidden engine entity)."""
-        if self.on and self.supported and self.playing != self.chosen:
-            async with self._data.start_lock:
-                await self.login_for(_EngineStart(self.chosen))
+    async def login_for_chosen(self) -> bool:
+        """The same, for a start that does not go through a room (the hidden engine entity). Whether it logged in."""
+        if not self.on or not self.supported or self.playing == self.chosen:
+            return False
+        async with self._data.start_lock:
+            await self.login_for(_EngineStart(self.chosen))
+        return True
 
     # --- the engine's login ---
     async def _login(self, account: Account, wanted) -> str | None:

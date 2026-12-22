@@ -6,7 +6,7 @@ import logging
 import pathlib
 import re
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import test_room_player as rooms
 import test_targets as fixture
@@ -14,8 +14,9 @@ from aiohttp import web
 from homeassistant.config_entries import SOURCE_REAUTH, SOURCE_USER, ConfigEntry, ConfigEntryDisabler, ConfigEntryState
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry
 
-from custom_components.podconnect import config_flow, profiles
+from custom_components.podconnect import config_flow, media_player, profiles
 from custom_components.podconnect.api import ProfileRefused, SpotifyApiError
 from custom_components.podconnect.config_flow import PodConnectFlowHandler
 from custom_components.podconnect.speaker_rules import row_account
@@ -179,7 +180,8 @@ class World(unittest.IsolatedAsyncioTestCase):
             self.log.append(("play", user, self.user))
             return web.Response(status=204)
         if path == "/spotify/me/player/devices":
-            return web.json_response({"devices": []})
+            return web.json_response({"devices": [
+                {"id": ENGINE, "name": "x", "is_active": True, "is_restricted": False, "volume_percent": 5}]})
         self.log.append(("list", user))
         return web.json_response({"items": []})
 
@@ -288,7 +290,8 @@ class ProfileTests(World):
         self.assertIs(nora.state, ConfigEntryState.LOADED)
         self.assertFalse(nora.runtime_data.active)
         self.assertEqual([s for s in self.hass.states.async_entity_ids() if "nora" in s], [])
-        self.assertEqual(self.wall("chosen", "playing", "phase", "reason", "loan_until"), (HOME, HOME, "ready", None, None))
+        self.assertEqual(self.wall("chosen", "playing", "phase", "reason", "loan_until"),
+                         (HOME, HOME, "ready", None, None))
         self.assertEqual([(p["id"], p["home"], p["name"], p["state"]) for p in self.wall()["profiles"]], [
             (HOME, True, "Account Alpha", "ready"), (NORA, False, "Nora", "ready"), (EMIL, False, "Emil", "ready")])
         self.assertEqual(self.lists[-1], {"accounts": [sha(USERS[p]) for p in (HOME, NORA, EMIL)]})
@@ -525,6 +528,39 @@ class ProfileTests(World):
         self.player_gate.set()
         await start
         self.assertEqual(self.sent("play"), [])
+
+    async def test_the_engine_entity_logs_in_only_for_a_song_it_can_play(self):
+        engine = entity_registry.async_get(self.hass).async_get_entity_id(
+            "media_player", "podconnect", f"{HOME}_{ENGINE}")
+
+        async def play(what):
+            await self.hass.services.async_call("media_player", "play_media", {
+                "entity_id": engine, "media_content_type": "music", "media_content_id": what}, blocking=True)
+
+        self.music = "paused"
+        await self.settled()
+        await self.choose(NORA)
+        self.log.clear()
+        with self.assertRaises(HomeAssistantError):
+            await play("no such song")
+        self.assertEqual(self.sent("login"), [])
+        self.assertEqual((self.music, self.sent("list")), ("paused", [("list", USERS[NORA])]))
+        # What Speakers does with the start itself is test_media_player_native_owner's.
+        ready = patch.object(media_player, "start_guards", return_value=(lambda: True, AsyncMock()))
+        owners = []
+
+        async def native(_uri, source):
+            coordinator = self.data.coordinator
+            owners.append((source[2] is self.data.profiles.account(NORA).api,
+                           source[7:9] == (coordinator.owner_epoch, coordinator.poll_sequence),
+                           self.data.observations.playback(HOME)["ok"]))
+            return False
+
+        with ready, patch.object(media_player.PodConnectMediaPlayer, "_native_selected_content", side_effect=native):
+            await play(SONG)
+        self.assertEqual(self.sent("login"), [("login", USERS[NORA])])
+        self.assertEqual(owners, [(True, True, True)])  # offered with Nora's login and a fresh look at her account
+        self.assertEqual(self.sent("play"), [("play", USERS[NORA], USERS[NORA])])
 
     # --- the engine is the truth ---
     async def test_a_start_whose_login_fails_leaves_the_old_music(self):
