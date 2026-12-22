@@ -438,6 +438,7 @@ func TestLocalAliasRetiredDuringNativeObservationCannotDuck(t *testing.T) {
 				var live glLive
 				live.set(glStatus{SelAlias: 2, AliasBinding: binding})
 				att := &attention{}
+				mgr.aliasDucks = map[string]*attention{"r1": att} // the conversation is in the room the alias routes to
 				if !att.engageOwned(testConversationA, att.challenge(), true, 5, "voice", maxAttentionTTL, time.Now()) {
 					t.Fatal("attention admission")
 				}

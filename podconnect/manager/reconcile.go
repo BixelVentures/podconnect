@@ -801,7 +801,8 @@ func desiredFromEngineEvent(typ string, st glStatus, engineRoomID string) {
 	if rc == nil {
 		return
 	}
-	applyEngineEvent(rc.desired, bridgeRoomID(st, engineRoomID), typ, st, typ == "volume" && duckActive())
+	roomID := bridgeRoomID(st, engineRoomID)
+	applyEngineEvent(rc.desired, roomID, typ, st, typ == "volume" && roomDucked(roomID, time.Now()))
 }
 
 // applyEngineEvent records one engine event for roomID (the engine's room).
@@ -825,22 +826,11 @@ func applyEngineEvent(s *desiredStore, roomID, typ string, st glStatus, duck boo
 			s.command(roomID, sourceSpotify, false, "spotify")
 		}
 	case "volume":
+		// A voice duck is a temporary ceiling, never a wish.
 		if st.HasVol && !duck && s.get(roomID).Source != sourceRadio {
 			s.volume(roomID, st.VolPct, "spotify")
 		}
 	}
-}
-
-// duckActive: a voice duck is a temporary ceiling, never a wish.
-func duckActive() bool {
-	primary := primaryRoom()
-	if primary == nil || mgr == nil {
-		return false
-	}
-	if rt := mgr.runtime(primary.ID); rt != nil {
-		return rt.att.snapshot(time.Now()).Active
-	}
-	return false
 }
 
 // desiredFromRoomControl records a /api/room-control command.

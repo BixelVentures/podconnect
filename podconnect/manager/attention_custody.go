@@ -616,23 +616,28 @@ func (a *attention) custodyRelease(nonce string, expected attentionChallenge) (a
 // Commit admission follows all catalog I/O. Cleanup may start only after already
 // admitted direct native/config owners finish; no mutex spans HTTP or disk work.
 func custodyMutationAdmission(w http.ResponseWriter) (func(), bool) {
-	room := primaryRoom()
-	if room == nil {
-		return func() {}, true
+	admitted := []*attention{}
+	done := func() {
+		for _, a := range admitted {
+			a.mu.Lock()
+			a.directEffects--
+			a.mu.Unlock()
+		}
 	}
-	a := attentionFor(room.ID)
-	if a == nil {
-		return func() {}, true
-	}
-	a.mu.Lock()
-	if a.custodyBlockedLocked() || a.settlingOriginal {
+	for _, owner := range supervisedAttentions() {
+		a := owner.att
+		a.mu.Lock()
+		if a.custodyBlockedLocked() || a.settlingOriginal {
+			a.mu.Unlock()
+			done()
+			http.Error(w, "original attention restoration pending", http.StatusConflict)
+			return nil, false
+		}
+		a.directEffects++
 		a.mu.Unlock()
-		http.Error(w, "original attention restoration pending", http.StatusConflict)
-		return nil, false
+		admitted = append(admitted, a)
 	}
-	a.directEffects++
-	a.mu.Unlock()
-	return func() { a.mu.Lock(); a.directEffects--; a.mu.Unlock() }, true
+	return done, true
 }
 func (a *attention) nativeReleaseAccepted(r nativeAttentionResult) bool {
 	a.mu.Lock()
@@ -642,9 +647,13 @@ func (a *attention) nativeReleaseAccepted(r nativeAttentionResult) bool {
 }
 
 func custodyDeleteAdmission(w http.ResponseWriter, id string) (func(), bool) {
+	done, admitted := custodyMutationAdmission(w)
+	if !admitted {
+		return nil, false
+	}
 	a := attentionFor(id)
 	if a == nil {
-		return custodyMutationAdmission(w)
+		return done, true
 	}
 	a.mu.Lock()
 	pending := a.custodyBlockedLocked() || a.nativeBusy
@@ -658,11 +667,11 @@ func custodyDeleteAdmission(w http.ResponseWriter, id string) (func(), bool) {
 	}
 	if pending {
 		a.mu.Unlock()
+		done()
 		http.Error(w, "original attention cleanup pending", http.StatusConflict)
 		return nil, false
 	}
 	a.deleting = true
-	a.directEffects++
 	a.mu.Unlock()
-	return func() { a.mu.Lock(); a.directEffects--; a.deleting = false; a.mu.Unlock() }, true
+	return func() { a.mu.Lock(); a.deleting = false; a.mu.Unlock(); done() }, true
 }

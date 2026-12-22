@@ -165,12 +165,15 @@ func tryExplicitConnectRecoveryOutcome(room *Room, live *glLive, att *attention)
 	}
 	// Do not cross local attention's pending/unknown owner at any awaited boundary.
 	attentionBlocked := func() bool {
-		if att == nil {
-			return false
+		for _, owner := range roomAttentions(room, att) {
+			owner.att.mu.Lock()
+			blocks := owner.blocksConnectRecoveryLocked(credit)
+			owner.att.mu.Unlock()
+			if blocks {
+				return true
+			}
 		}
-		att.mu.Lock()
-		defer att.mu.Unlock()
-		return att.active || att.nativeBusy || att.nativePending || att.pendingRelease || att.custodyBlockedLocked() || len(att.nativeGrants) > 0
+		return false
 	}
 	if attentionBlocked() {
 		log.Printf("connect-recovery manager reason=attention_owner")
@@ -223,13 +226,22 @@ func tryExplicitConnectRecoveryOutcome(room *Room, live *glLive, att *attention)
 	return true, nil
 }
 
+// A conversation blocks a transfer into its own room; anywhere, an unfinished
+// native duck does. The caller holds the attention's mutex.
+func (o roomAttention) blocksConnectRecoveryLocked(credit *connectRecoveryIntent) bool {
+	a := o.att
+	here := credit.binding == nil || credit.binding.RoomID == o.roomID
+	return a.active && here || a.nativeBusy || a.nativePending || a.pendingRelease || a.custodyBlockedLocked() ||
+		len(a.nativeGrants) > 0
+}
+
 // Only the captured source/credit may commit bookkeeping after awaited route reads.
 // This point performs no network action and cannot consume a successor's marker.
 func commitConnectRecoveryReceipt(room *Room, live *glLive, att *attention, credit *connectRecoveryIntent, released bool) bool {
-	if att != nil {
-		att.mu.Lock()
-		defer att.mu.Unlock()
-		if att.active || att.nativeBusy || att.nativePending || att.pendingRelease || att.custodyBlockedLocked() || len(att.nativeGrants) > 0 {
+	for _, owner := range roomAttentions(room, att) {
+		owner.att.mu.Lock()
+		defer owner.att.mu.Unlock()
+		if owner.blocksConnectRecoveryLocked(credit) {
 			return false
 		}
 	}

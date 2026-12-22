@@ -912,6 +912,10 @@ func routeAliasOutputWithGuardOutcome(primaryOwnTone string, aliasId int, live *
 		}
 	}
 	diagnostic("prime_completed")
+	// Only a conversation in the target room ducks the speaker it moves to.
+	if att != nil {
+		att = attentionForTarget(target, att)
+	}
 	if att != nil && !att.nativeTargetForRoute(primaryOwnTone, devs[idx].ID, admitNative) {
 		return false, current()
 	}
@@ -1000,7 +1004,12 @@ func roomBridge(room *Room, tone *boolFlag, live *glLive, att *attention) {
 	capped := false          // this session's fresh-cap already handled (volume settled <= ceiling)
 	prearmNext := time.Now() // throttle for the idle "hold the HomePod output low" safety guard
 	for {
-		if !att.reconcileCustody() {
+		owners := roomAttentions(room, att)
+		custodySettled := true
+		for _, owner := range owners {
+			custodySettled = owner.att.reconcileCustody() && custodySettled
+		}
+		if !custodySettled {
 			time.Sleep(200 * time.Millisecond)
 			continue
 		}
@@ -1015,10 +1024,14 @@ func roomBridge(room *Room, tone *boolFlag, live *glLive, att *attention) {
 			// Only the attention owner may retire its already-admitted lease;
 			// this path never selects, primes, or reclaims the released output.
 			if room.Idx == 0 && fileExists(releasedPath(room)) {
-				att.settleInactiveOriginal(room.OwnTone)
+				for _, owner := range owners {
+					owner.att.settleInactiveOriginal(room.OwnTone)
+				}
 			}
 			if room.Idx == 0 && gl.AliasBinding != nil && !gl.AliasBinding.valid() {
-				att.expire(time.Now()) // retain pending restore until output identity is known
+				for _, owner := range owners {
+					owner.att.expire(time.Now()) // retain pending restore until output identity is known
+				}
 				time.Sleep(200 * time.Millisecond)
 				continue // unknown bound selection cannot reclaim a positional primary
 			}
@@ -1091,26 +1104,8 @@ func roomBridge(room *Room, tone *boolFlag, live *glLive, att *attention) {
 
 			// Native attention owns effective volume only. Never write its cap or
 			// another output's saved level through the ordinary manual-volume API.
-			att.expire(time.Now())
-			attentionState := att.snapshot(time.Now())
-			selected := ""
-			if attentionState.Active || attentionState.Contract == "native_attention_v1" && attentionState.Outcome != "released" {
-				nativeRequest := live.nativeCatalogRequest()
-				if devs, ok := fetchOutputsFrom(room.OwnTone); ok {
-					live.observeNativeDevices(devs, nativeRequest)
-					for _, d := range devs {
-						if d.Selected {
-							selected = d.ID
-							break
-						}
-					}
-				}
-			}
-			// Each explicit action already retained its earlier catalog challenge.
-			// Observations made above can only authorize a subsequently NEW action.
-			manualSettled := att.nativeManualReconcile(room.OwnTone, live)
-			attentionSettled := att.nativeReconcile(room.OwnTone, selected, false)
-			if attentionState.Active || !attentionSettled || !manualSettled {
+			held, attentionSettled := reconcileRoomDucks(room, live, gl, owners)
+			if held || !attentionSettled {
 				volCanon = -1
 				prevActive = gl.Active
 				time.Sleep(200 * time.Millisecond)
@@ -1494,10 +1489,18 @@ func toneFor(id string) *boolFlag {
 // attentionFor returns a room's live duck state, or nil if the room isn't supervised (the bridge that
 // consumes it isn't running, so engaging would have no effect).
 func attentionFor(id string) *attention {
+	if mgr == nil {
+		return nil
+	}
 	if rt := mgr.runtime(id); rt != nil {
 		return &rt.att
 	}
-	return nil
+	// An alias room plays through the primary engine and its bridge.
+	primary := primaryRoom()
+	if primary == nil || id == primary.ID || mgr.runtime(primary.ID) == nil || roomByID(id) == nil {
+		return nil
+	}
+	return mgr.aliasAttention(id)
 }
 
 // attentionAuthed checks the optional shared-secret header. Open when no token is configured.
@@ -1540,6 +1543,7 @@ func main() {
 	for _, rm := range loadRooms() {
 		if rm.Idx != 0 {
 			log.Printf("room %s runs as an alias on the primary engine (its own engine not started)", rm.ID)
+			mgr.aliasAttention(rm.ID) // an unfinished duck from before the restart is cleaned up first
 			continue
 		}
 		mgr.ensureRunning(rm)
@@ -2710,8 +2714,8 @@ setInterval(tick, 5000);
 
 // Direct panel volume/output actions share the bridge's cold-recovery fence.
 func custodyMutationBlocked(w http.ResponseWriter) bool {
-	if room := primaryRoom(); room != nil {
-		if a := attentionFor(room.ID); a != nil && a.custodyBlocked() {
+	for _, owner := range supervisedAttentions() {
+		if owner.att.custodyBlocked() {
 			http.Error(w, "original attention restoration pending", http.StatusConflict)
 			return true
 		}

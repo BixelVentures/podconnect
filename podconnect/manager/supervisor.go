@@ -58,6 +58,8 @@ type roomManager struct {
 	runtimes map[string]*roomRuntime
 	store    *roomStore
 	stopping bool
+
+	aliasDucks map[string]*attention // duck state of the rooms that play through the primary engine
 }
 
 func newRoomManager(store *roomStore) *roomManager {
@@ -104,6 +106,7 @@ func (m *roomManager) removeRoom(id string) error {
 	if err != nil {
 		return err
 	}
+	m.forgetAliasAttention(id)
 	// Existing runtime teardown owns retirement; never send an unbound output PUT.
 
 	m.mu.Lock()

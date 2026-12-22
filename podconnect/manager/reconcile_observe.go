@@ -206,8 +206,6 @@ func (o *reconcileObserver) observe(now time.Time, desired map[string]desiredRoo
 				hold = "released"
 			case rt.tonePlaying.Load():
 				hold = "tone"
-			case rt.att.snapshot(now).Active:
-				hold = "duck"
 			}
 		}
 	}
@@ -235,6 +233,9 @@ func (o *reconcileObserver) observe(now time.Time, desired map[string]desiredRoo
 
 	for _, room := range rooms {
 		h := reconcileHave{Known: spot.read, Hold: hold, SpotifyVolume: -1, RadioVolume: -1}
+		if h.Hold == "" && roomDucked(room.ID, now) {
+			h.Hold = "duck"
+		}
 		h.EngineActive, h.EnginePlaying = gl.Active && !gl.Stopped, enginePlaying
 		h.EngineHere = engineRoom == room.ID
 		h.SpotifyState = spot.state
@@ -266,16 +267,14 @@ func (o *reconcileObserver) observe(now time.Time, desired map[string]desiredRoo
 
 	// The HomePod's own volume (its buttons, the Home app) is a command too;
 	// a voice duck is only a temporary ceiling.
-	if hold != "duck" {
-		for _, d := range spotChanged {
-			if id := roomForOutput(rooms, d); id != "" && desiredSource(id) != sourceRadio {
-				desiredVolume(id, d.volume, "homepod")
-			}
+	for _, d := range spotChanged {
+		if id := roomForOutput(rooms, d); id != "" && desiredSource(id) != sourceRadio && !roomDucked(id, now) {
+			desiredVolume(id, d.volume, "homepod")
 		}
-		for _, d := range radChanged {
-			if id := roomForOutput(rooms, d); id != "" && desiredSource(id) == sourceRadio {
-				desiredVolume(id, d.volume, "homepod")
-			}
+	}
+	for _, d := range radChanged {
+		if id := roomForOutput(rooms, d); id != "" && desiredSource(id) == sourceRadio && !roomDucked(id, now) {
+			desiredVolume(id, d.volume, "homepod")
 		}
 	}
 	return out

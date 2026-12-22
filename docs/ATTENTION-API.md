@@ -104,5 +104,7 @@ hang self-heal within ~2 s.
 - **Never-loud survives a duck.** If a *fresh* Spotify session starts while a room is ducked (e.g.
   another account grabs the HomePod mid-conversation), it's still capped on release — it can't escape
   to a remembered 100%.
-- **Per room.** Target one room per call. (A future "all rooms" selector could be added.)
+- **Only the room itself.** A duck touches the HomePod of the room it names and never another one:
+  if the music plays in another room, nothing changes there. Every room has its own duck, also the
+  rooms that play through the primary engine, so two rooms can be in a conversation at once.
 - **Transport is untouched.** Attention only moves volume; the music keeps playing.
