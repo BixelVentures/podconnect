@@ -18,7 +18,7 @@ SONG = starts.SONG
 
 class ReasonTests(unittest.IsolatedAsyncioTestCase):
     for _name in ("engine_identity", "_cleanup", "_task", "_writes", "entity_id", "call", "controls", "hold", "plays",
-                  "start"):
+                  "start", "moves"):
         locals()[_name] = getattr(starts.RoomStartTests, _name)
     del _name
 
@@ -48,6 +48,7 @@ class ReasonTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((message, code), ("room-beta: start failed", "spotify_paused"))
         self.assertEqual(details["outcome"], "nothing_happened")
         self.assertRegex(details["until"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00$")
+        self.assertEqual(self.moves(), [])  # nothing happened: the speaker stays in the room it plays in
 
     async def test_a_refused_start_names_the_cause(self):
         for reply, code in (

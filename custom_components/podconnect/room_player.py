@@ -623,6 +623,7 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
                 self._allowed("play_context")
             async with data.start_lock:  # One room choice at a time, so the newest start also decides the room.
                 start.check()
+                api.admit()  # The song could not be sent, so the speaker stays in the room it plays in.
                 catalog = await speakers.aliases()
                 start.check()
                 # Always, also when the engine is already this room's: Speakers answers only once this

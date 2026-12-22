@@ -251,7 +251,8 @@ class SpotifyApi:
         self._persist_rate_limit()
         LOGGER.warning("spotify_rate_limit event=ended")
 
-    def _admit(self) -> None:
+    def admit(self) -> None:
+        """Raise while Spotify has asked for a pause in calls: a request now would never be sent."""
         remaining = self.rate_limit_remaining()
         if remaining > 0:
             retry_after = max(1, int(remaining + 0.999))
@@ -277,7 +278,7 @@ class SpotifyApi:
     ) -> Any:
         """Make an authenticated request; returns parsed JSON or None."""
         # During Spotify's requested backoff nothing is sent, not even a token refresh.
-        self._admit()
+        self.admit()
         # Drop None-valued query params (Spotify rejects empty device_id).
         if params:
             params = {k: v for k, v in params.items() if v is not None}
