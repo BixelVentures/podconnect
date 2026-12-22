@@ -598,7 +598,8 @@ func TestPlaybackSnapshotUsesEngineStateAndEventContext(t *testing.T) {
 	var live glLive
 	live.applyEvent("playing", map[string]any{"context_uri": xmasPlaylist, "uri": lastChristmas})
 	snap, ok := capturePlaybackSnapshot(server.URL, &live, "r0")
-	if !ok || snap != (playbackSnapshot{RoomID: "r0", ContextURI: xmasPlaylist, TrackURI: lastChristmas, PositionMS: 42_000}) {
+	if !ok || snap != (playbackSnapshot{RoomID: "r0", ContextURI: xmasPlaylist, TrackURI: lastChristmas, PositionMS: 42_000,
+		Account: canonicalUsernameDigest("family")}) {
 		t.Fatalf("snapshot %+v ok=%t", snap, ok)
 	}
 	live.applyEvent("playing", map[string]any{"context_uri": "spotify:webapi:1214vv6oMGPbkbKdqbEioy"})
