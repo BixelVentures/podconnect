@@ -469,8 +469,7 @@ class Profiles:
                 code="profile_login_failed",
                 unknown=reason == UNKNOWN,
             )
-        start.logged_in = True
-        self._open = None
+        start.logged_in = True  # `_resolve` has closed the choice this login answers; one made meanwhile stands.
         await self._data.rooms.async_refresh()  # The song the login ended is not shown as somebody else's.
         start.check()
 

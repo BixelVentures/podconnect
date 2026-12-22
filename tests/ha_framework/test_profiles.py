@@ -364,8 +364,9 @@ class ProfileTests(World):
                 await self.choose(HOME)
 
     async def test_a_change_that_fails_says_why_and_nothing_else_happens(self):
-        for error, reason in (("login_rejected", "needs_phone"), ("login_timeout", "timeout"), ("login_failed", "failed"),
-                              ("talk_in_progress", "talk_in_progress"), ("login_superseded", "superseded")):
+        for error, reason in (("login_rejected", "needs_phone"), ("login_timeout", "timeout"),
+                              ("login_failed", "failed"), ("talk_in_progress", "talk_in_progress"),
+                              ("login_superseded", "superseded")):
             with self.subTest(error=error):
                 self.log.clear()
                 self.saved = set(USERS.values())
@@ -417,6 +418,23 @@ class ProfileTests(World):
         self.assertEqual((second["ok"], second["phase"], second["chosen"]), (True, "next_start", EMIL))
         self.assertEqual(self.wall("chosen", "playing", "phase"), (EMIL, HOME, "next_start"))
         self.assertEqual(self.sent("login"), [])
+
+    async def test_a_choice_made_while_a_start_logs_in_somebody_else_stands(self):
+        await self.choose(EMIL)
+        self.music = "paused"
+        await self.settled()
+        await self.choose(HOME)
+        self.login_gate = asyncio.Event()
+        start = asyncio.ensure_future(self.start())
+        await self.until(lambda: ("login", USERS[HOME]) in self.log)
+        self.assertEqual((await self.choose(NORA))["chosen"], NORA)
+        self.login_gate.set()
+        await start
+        await self.settled()
+        self.assertEqual(self.sent("play"), [("play", USERS[HOME], USERS[HOME])])
+        self.assertEqual(self.wall("chosen", "playing"), (NORA, HOME))
+        await self.start("spotify:track:" + "B" * 22)
+        self.assertEqual(self.sent("play")[-1], ("play", USERS[NORA], USERS[NORA]))
 
     async def test_somebody_who_cannot_be_chosen_is_refused_without_a_call(self):
         self.saved.discard(USERS[NORA])
