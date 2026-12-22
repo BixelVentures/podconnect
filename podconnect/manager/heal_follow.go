@@ -141,7 +141,7 @@ func healEngineEcho(roomID, typ string, now time.Time) bool {
 // room's current desired state still wants exactly snap: the user gave no
 // command since gen, desired[room] (when the reconciler runs) is Spotify
 // playing, radio does not hold the speaker, and the engine is not already
-// playing something else. The reason names why not.
+// playing something else or logged in as somebody else. The reason names why not.
 func healStillWanted(snap playbackSnapshot, gen uint64, engine func() (engineStatus, bool)) (bool, string) {
 	if userCommandGen(snap.RoomID) != gen {
 		return false, "user_command"
@@ -161,7 +161,11 @@ func healStillWanted(snap playbackSnapshot, gen uint64, engine func() (engineSta
 		return false, "radio_took_speaker"
 	}
 	if engine != nil {
-		if st, ok := engine(); ok && st.Track != nil && !st.Stopped && st.Track.URI != "" && st.Track.URI != snap.TrackURI {
+		st, ok := engine()
+		if now := canonicalUsernameDigest(st.Username); ok && snap.Account != "" && now != "" && now != snap.Account {
+			return false, "account_changed"
+		}
+		if ok && st.Track != nil && !st.Stopped && st.Track.URI != "" && st.Track.URI != snap.TrackURI {
 			return false, "new_content"
 		}
 	}
