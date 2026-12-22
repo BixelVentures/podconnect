@@ -2,6 +2,7 @@
 
 import asyncio
 import unittest
+from types import MappingProxyType
 from unittest.mock import patch
 
 import test_room_player as rooms
@@ -114,6 +115,23 @@ class RoomStartTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(first, second)
         self.assertEqual(self.plays(), [SONG])
 
+    async def test_a_refused_press_leaves_a_start_alone(self):
+        """Dad's song is on its way; a child presses where music may not start, or on something that is nothing."""
+        entry = self.entries[0]
+        rules = {"rooms": {"room-alpha": {"actions": ["pause"], "max_volume": 40}}, "other_account_guard": True,
+                 "unlisted_rooms": "allow"}
+        object.__setattr__(entry, "options", MappingProxyType({**entry.options, "speaker_rules": rules}))
+        for room, content in (("room-alpha", OTHER), ("room-alpha", "a song to search for"), ("room-beta", "spotify:")):
+            with self.subTest(room=room, content=content):
+                self.calls.clear()
+                self.held.clear()
+                start, release = await self.begin(SONG)
+                with self.assertRaises(HomeAssistantError):
+                    await self.start(content, room)
+                release.set()
+                await start
+                self.assertEqual(self.plays(), [SONG])
+
     async def test_volume_and_another_rooms_pause_leave_a_start_alone(self):
         start, release = await self.begin(SONG)
         await self.call("volume_set", "room-beta", volume_level=0.2)
@@ -141,6 +159,18 @@ class RoomStartTests(unittest.IsolatedAsyncioTestCase):
         await self.data.rooms.async_refresh()
         await asyncio.sleep(0.1)
         self.assertEqual(len(self.controls()), 2)
+
+    async def test_a_pause_that_hit_the_song_is_not_repeated(self):
+        """The song already sounded when the pause came, though Home Assistant had not heard it yet."""
+        start, release = await self.begin(SONG, until="/spotify/me/player/play")
+        self.sounds("room-beta", SONG)
+        await self.call("media_pause", "room-beta")
+        release.set()
+        await start
+        self.sounds("room-beta", SONG)  # somebody presses play on the phone
+        await self.data.rooms.async_refresh()
+        await asyncio.sleep(0.2)
+        self.assertEqual(self.controls(), [{"room_id": "room-beta", "action": "pause"}])
 
     async def test_play_after_pause_is_the_newest_press(self):
         start, release = await self.begin(SONG, until="/spotify/me/player/play")
@@ -173,6 +203,15 @@ class RoomStartTests(unittest.IsolatedAsyncioTestCase):
                 await self.call("play_media", "room-beta", media_content_type="music", media_content_id=SONG,
                                 extra={"context_uri": context})
         self.assertEqual((self.plays(), self.moves()), ([], []))
+
+    async def test_a_start_on_its_way_is_not_sent_after_a_restart_of_podconnect(self):
+        start, release = await self.begin(SONG)
+        entry = self.hass.config_entries.async_get_entry("account-alpha")
+        reload = asyncio.create_task(self.hass.config_entries.async_reload(entry.entry_id))
+        await asyncio.sleep(0.2)
+        release.set()
+        await asyncio.gather(start, reload, return_exceptions=True)
+        self.assertEqual(self.plays(), [])
 
     async def test_a_start_without_an_answer_is_unknown_and_never_sent_again(self):
         self.hold("/spotify/me/player/play")

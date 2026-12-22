@@ -1,16 +1,18 @@
-"""A Spotify login that has expired: Home Assistant asks for a new one, and the house keeps its speakers."""
+"""The house keeps its speakers when Spotify does not answer or asks for a new login."""
 
+import asyncio
 import time
 import unittest
 from types import MappingProxyType
 from unittest.mock import AsyncMock, patch
 
 import test_room_player as rooms
-from aiohttp import RequestInfo
+from aiohttp import ClientConnectionError, RequestInfo
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.exceptions import HomeAssistantError, OAuth2TokenRequestReauthError
 from yarl import URL
 
+from custom_components.podconnect.api import SpotifyApi
 from custom_components.podconnect.const import CONF_SPEAKERS_URL
 
 
@@ -22,16 +24,17 @@ class DeadLoginTests(unittest.IsolatedAsyncioTestCase):
 
     async def restart_with_a_dead_login(self):
         """Spotify answers invalid_grant to the renewal, as it does once a login is six months old."""
+        url = URL("http://inert.invalid/token")
+        return await self.restart(AsyncMock(side_effect=OAuth2TokenRequestReauthError(
+            domain="podconnect", status=400, request_info=RequestInfo(url, "POST", {}, url)
+        )))
+
+    async def restart(self, renew):
+        """Home Assistant restarts when the hourly token has run out; renew answers for Spotify's login."""
         entry = self.hass.config_entries.async_get_entry("account-alpha")
         expired = {**entry.data["token"], "expires_at": time.time() - 1}
         object.__setattr__(entry, "data", MappingProxyType({**entry.data, "token": expired}))
-        url = URL("http://inert.invalid/token")
-        refused = OAuth2TokenRequestReauthError(
-            domain="podconnect", status=400, request_info=RequestInfo(url, "POST", {}, url)
-        )
-        renewal = patch.object(
-            type(entry.runtime_data.session.implementation), "async_refresh_token", AsyncMock(side_effect=refused)
-        )
+        renewal = patch.object(type(entry.runtime_data.session.implementation), "async_refresh_token", renew)
         renewal.start()
         self.addCleanup(renewal.stop)
         await self.hass.config_entries.async_reload(entry.entry_id)
@@ -54,9 +57,32 @@ class DeadLoginTests(unittest.IsolatedAsyncioTestCase):
         await self.call("media_pause", "room-alpha")
         self.assertEqual([(body["room_id"], body["action"]) for body in self.controls()],
                          [("room-alpha", "volume"), ("room-alpha", "pause")])
-        with self.assertRaises(HomeAssistantError):  # a song needs Spotify, and says so
+        with self.assertRaises(HomeAssistantError) as caught:  # a song needs Spotify, and says so
             await self.call("play_media", "room-alpha", media_content_type="music",
                             media_content_id="spotify:track:" + "B" * 22)
+        self.assertEqual((caught.exception.translation_key, caught.exception.translation_placeholders),
+                         ("spotify_login_needed", {"outcome": "nothing_happened"}))
+
+    async def test_the_rooms_come_up_while_the_internet_is_still_away(self):
+        async def silent(*_):
+            await asyncio.Event().wait()
+
+        for name, renew in (("no connection", AsyncMock(side_effect=ClientConnectionError())),
+                            ("no answer", AsyncMock(side_effect=silent))):
+            with self.subTest(name), patch.object(SpotifyApi, "ANSWER_BUDGET_S", 0.05):
+                entry = await asyncio.wait_for(self.restart(renew), 10)
+                self.assertIs(entry.state, ConfigEntryState.LOADED)
+                self.assertNotEqual(self.hass.states.get(self.entity_id("room-alpha")).state, "unavailable")
+                self.assertEqual(self.asked_for_a_login(), [])
+
+    async def test_a_login_without_the_needed_rights_keeps_the_rooms(self):
+        entry = self.hass.config_entries.async_get_entry("account-alpha")
+        token = {**entry.data["token"], "scope": "streaming"}
+        object.__setattr__(entry, "data", MappingProxyType({**entry.data, "token": token}))
+        await self.hass.config_entries.async_reload(entry.entry_id)
+        await self.hass.async_block_till_done()
+        self.assertEqual(self.asked_for_a_login(), [("podconnect", "reauth", "reauth_confirm")])
+        self.assertIs(entry.state, ConfigEntryState.LOADED)
 
     async def test_without_speakers_the_entry_only_asks_for_a_login(self):
         entry = self.hass.config_entries.async_get_entry("account-alpha")

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"testing"
 	"time"
@@ -36,6 +37,9 @@ func TestANewStationTakesOverAtOnce(t *testing.T) {
 	if !slices.Contains(p.snapshot().Actions, "start") {
 		t.Fatal("another station is not offered while the first one starts")
 	}
+	if slices.Contains(p.snapshot().Actions, "stop") { // PodVoice throws such an answer away: nothing plays yet
+		t.Fatal("stop is offered before the radio plays")
+	}
 	pressed := time.Now()
 	if err := radioStart(t, p, "new", "p1", "r7", nil); err != nil {
 		t.Fatal(err)
@@ -50,7 +54,7 @@ func TestANewStationTakesOverAtOnce(t *testing.T) {
 	if s.State != "playing" || s.StationID != "p1" || s.TargetID != "r7" || fake.queue[0] != radioStreamURLs["p1"] {
 		t.Fatalf("not on the newest station: %+v %v", s, fake.queue)
 	}
-	if result := p.results["slow"]; result.Outcome != "superseded" || !result.Terminal {
+	if result := p.results["slow"]; result.Outcome != "preempted" || !result.Terminal {
 		t.Fatalf("the replaced start reads %+v", result)
 	}
 }
@@ -102,5 +106,19 @@ func TestStopDuringARadioStartStopsIt(t *testing.T) {
 				t.Fatalf("the station still holds the speaker: %+v %v", s, fake.selected)
 			}
 		})
+	}
+}
+
+// Spotify is chosen in a room while the radio's first station there still starts: Spotify is the newer choice.
+func TestSpotifyWithdrawsAStationThatStillStarts(t *testing.T) {
+	p, fake, _ := newTestRadio(t)
+	first := slowStation(t, p, fake, "p3", "r0")
+	spotifyTakesOver(func(http.ResponseWriter, *http.Request) {})(httptest.NewRecorder(),
+		httptest.NewRequest(http.MethodPost, "/api/room-switch?room=r0", nil))
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	if s := p.snapshot(); s.State == "playing" || len(fake.selected) != 0 || len(fake.queue) != 0 {
+		t.Fatalf("the station still takes the speaker: %s %v %v", s.State, fake.selected, fake.queue)
 	}
 }

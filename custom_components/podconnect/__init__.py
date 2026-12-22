@@ -311,21 +311,27 @@ async def async_setup_entry(hass: HomeAssistant, entry: PodConnectConfigEntry) -
         raise ConfigEntryNotReady("OAuth2 implementation not available yet") from err
 
     session = OAuth2Session(hass, entry, implementation)
+    # The family's speakers do not need Spotify's answer: their rooms, volume, pause and next come up whatever
+    # Spotify says, and the poll finds Spotify again by itself. Without Speakers there is nothing to load yet.
     base = entry.options.get(CONF_SPEAKERS_URL)
-    try:
-        await session.async_ensure_token_valid()
-    except OAuth2TokenRequestReauthError as err:
-        # Spotify refuses the saved login (it lasts six months). The family's speakers do not need it, so they stay;
-        # without them there is nothing to load.
+
+    def ask_for_login(reason: str, err: Exception | None = None) -> None:
         if not base:
-            raise ConfigEntryAuthFailed("Spotify asks for a new login") from err
+            raise ConfigEntryAuthFailed(reason) from err
         entry.async_start_reauth(hass)
-    except aiohttp.ClientError as err:
-        raise ConfigEntryNotReady from err
+
+    try:
+        async with asyncio.timeout(SpotifyApi.ANSWER_BUDGET_S):
+            await session.async_ensure_token_valid()
+    except OAuth2TokenRequestReauthError as err:  # a login lasts six months; also an aiohttp.ClientError
+        ask_for_login("Spotify asks for a new login", err)
+    except (aiohttp.ClientError, TimeoutError) as err:
+        if not base:
+            raise ConfigEntryNotReady from err
 
     # Spotify returns granted scopes space-separated in the token.
     if not set(session.token["scope"].split(" ")).issuperset(SPOTIFY_SCOPES):
-        raise ConfigEntryAuthFailed("Spotify scopes changed; please re-authenticate")
+        ask_for_login("Spotify scopes changed; please re-authenticate")
 
     # Spotify's Retry-After survives a restart: no call before its deadline (Green
     # 29 Nov: a restart during an 8395 s backoff called again and got 7229 s more).
@@ -336,19 +342,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: PodConnectConfigEntry) -
     coordinator = PodConnectCoordinator(hass, entry, api)
     try:
         await coordinator.async_config_entry_first_refresh()
-    except ConfigEntryAuthFailed:
-        if not base:
-            raise
-        entry.async_start_reauth(hass)
+    except ConfigEntryAuthFailed as err:
+        ask_for_login("Spotify asks for a new login", err)
     except ConfigEntryNotReady:
-        # A Spotify rate limit is not a broken setup: load anyway so services and
-        # local Speakers control keep working; the poll resumes after Retry-After.
-        if api.rate_limit_remaining() <= 0:
+        # A Spotify rate limit is not a broken setup either; the poll resumes after Retry-After.
+        if not base and api.rate_limit_remaining() <= 0:
             raise
-        LOGGER.warning(
-            "PodConnect loaded while Spotify is rate limited; "
-            "Spotify state follows when the limit ends"
-        )
+        LOGGER.warning("PodConnect loaded without Spotify's answer; Spotify state follows when it answers")
 
     speakers = SpeakersClient(async_get_clientsession(hass), base) if base else None
     if configuration_identity != _configuration_identity(entry):
@@ -382,6 +382,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: PodConnectConfigEntry) 
     data = entry.runtime_data
     previously_active = data.active
     data.active = False  # Retire new admission before the platform unload can yield.
+    data.start = None  # A song that is not sent yet is never sent by an owner that is gone.
     await data.coordinator.async_stop_native_playback()
     unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if not unloaded:

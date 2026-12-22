@@ -462,9 +462,10 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
             return
         # The room has a start on its way: the pause withdraws it, and an unsent song is never sent.
         data.start = None
-        begun = self.state == MediaPlayerState.PLAYING and self._track.get("uri") not in start.replaced
+        begun = False
         try:
             await self._control("pause")
+            begun = self._track.get("uri") not in start.replaced  # read after the pause: it hit the new song
         except HomeAssistantError as err:
             # Nothing sounded in the room yet, which is what the pause asked for.
             if err.translation_key != "room_not_playing":
@@ -577,6 +578,20 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
             and media_id.startswith("spotify:track:")
         ):
             raise HomeAssistantError("context_uri must be the playlist or album of the chosen song")
+        if media_id == "spotify:":
+            raise HomeAssistantError("No Spotify content was chosen")
+        # Before the press counts: a refused one leaves the start that is on its way alone.
+        if media_id.startswith(RESUME_PREFIX):
+            self._allowed("resume")
+            song = True
+        elif media_id.startswith("spotify:"):
+            song = media_id.startswith(("spotify:track:", "spotify:episode:"))
+        else:
+            song = _search_type(media_type) in ("track", "episode")
+        if song:
+            self._allowed("play_track")
+        if not song or list_uri:
+            self._allowed("play_context")
         data = self._entry.runtime_data
         running = data.start
         if running is not None and (running.room_id, running.content) == (self.room_id, (media_id, list_uri)):
@@ -617,10 +632,6 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
                 uri = await _search_top_uri(api, media_id, media_type)
             kind = uri.split(":")[1] if uri.count(":") >= 2 else ""
             list_uri = start.content[1]
-            if kind in ("track", "episode"):
-                self._allowed("play_track")
-            if kind not in ("track", "episode") or list_uri:
-                self._allowed("play_context")
             async with data.start_lock:  # One room choice at a time, so the newest start also decides the room.
                 start.check()
                 api.admit()  # The song could not be sent, so the speaker stays in the room it plays in.
@@ -666,9 +677,13 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
             raise explain(failed, err, unknown=unconfirmed) from err
 
 
+def _search_type(media_type: str | None) -> str:
+    return _SEARCH_TYPES.get((media_type or "").lower(), "track")
+
+
 async def _search_top_uri(api, query: str, media_type: str | None) -> str:
     """The first playable Spotify search result for a spoken or typed request."""
-    want = _SEARCH_TYPES.get((media_type or "").lower(), "track")
+    want = _search_type(media_type)
     data = await api.search(query, want)
     for item in (data.get(want + "s") or {}).get("items", []):
         if item and isinstance(item.get("uri"), str):

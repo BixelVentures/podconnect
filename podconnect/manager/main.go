@@ -398,6 +398,7 @@ type glStatus struct {
 	SelAlias     int           // device-aliases: currently selected alias id (0 = none), from the fork's /status
 	AliasBinding *aliasBinding // nil preserves the old engine protocol; nonnil must be current
 	trackURI     string        // private item anchor for revision hints
+	positionMS   int64         // where in that item, at this read
 	accountSHA   string        // sha256 of the engine's logged-in canonical username, "" if unread
 }
 
@@ -450,10 +451,11 @@ func librespotSnapshot(ctx context.Context, base string) (glStatus, json.RawMess
 	out := glStatus{Active: st.Username != "" || st.Volume != nil, Paused: st.Paused, Stopped: st.Stopped, AliasBinding: st.AliasBinding}
 	out.accountSHA = canonicalUsernameDigest(st.Username)
 	var track struct {
-		URI string `json:"uri"`
+		URI      string `json:"uri"`
+		Position int64  `json:"position"`
 	}
 	if json.Unmarshal(st.Track, &track) == nil {
-		out.trackURI = track.URI
+		out.trackURI, out.positionMS = track.URI, track.Position
 	}
 	if st.SelectedAlias != nil {
 		if n, e := st.SelectedAlias.Int64(); e == nil {
@@ -1004,10 +1006,15 @@ func roomBridge(room *Room, tone *boolFlag, live *glLive, att *attention) {
 	capped := false          // this session's fresh-cap already handled (volume settled <= ceiling)
 	prearmNext := time.Now() // throttle for the idle "hold the HomePod output low" safety guard
 	for {
-		owners := roomAttentions(room, att)
+		owners := []roomAttention{}
 		custodySettled := true
-		for _, owner := range owners {
-			custodySettled = owner.att.reconcileCustody() && custodySettled
+		for _, owner := range roomAttentions(room, att) {
+			if owner.att.reconcileCustody() {
+				owners = append(owners, owner)
+			} else if route := spotifyRouteRoomID(live.Get(), loadRooms()); owner.roomID == room.ID ||
+				route == "" || route == owner.roomID {
+				custodySettled = false
+			} // else a HomePod that is gone holds only its own room; its journal is tried again next tick
 		}
 		if !custodySettled {
 			time.Sleep(200 * time.Millisecond)

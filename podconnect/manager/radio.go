@@ -162,6 +162,9 @@ var radioStartWait = 8 * time.Second
 // radioPlayPoll is how often a start reads whether the stream plays yet.
 const radioPlayPoll = 100 * time.Millisecond
 
+// radioUnansweredMax is how many reads in a row (one each 5 s) may go unanswered before the radio counts as gone.
+const radioUnansweredMax = 3
+
 type radioPlayer struct {
 	cfg     radioPlayerConfig
 	base    string
@@ -181,6 +184,8 @@ type radioPlayer struct {
 	results  map[string]radioActionResult
 	order    []string
 	up       bool
+
+	unanswered int // reads in a row without an answer while the radio plays; only watch's loop
 }
 
 var radioOwner = newRadioPlayer(radioPlayerConfig{})
@@ -290,14 +295,18 @@ func (p *radioPlayer) watch(ctx context.Context) {
 	p.mu.Lock()
 	playing := p.state.State == "playing" && p.state.SourceKind == "radio" && !p.pending
 	p.mu.Unlock()
-	up := p.reachable(ctx)
-	if !playing {
-		return
+	status, err := p.player(ctx)
+	p.mu.Lock()
+	p.up = err == nil
+	p.mu.Unlock()
+	if err == nil || !playing {
+		p.unanswered = 0
+	} else {
+		p.unanswered++
 	}
-	if up {
-		if status, err := p.player(ctx); err == nil && status.State == "play" {
-			return
-		}
+	// No answer says nothing about the sound: only a player that stays silent is gone.
+	if !playing || err == nil && status.State == "play" || err != nil && p.unanswered < radioUnansweredMax {
+		return
 	}
 	if !p.op.TryLock() {
 		return
@@ -591,11 +600,11 @@ func replaced(newer <-chan struct{}) bool {
 	}
 }
 
-// startingOn reports whether a start is taking roomID right now.
+// startingOn reports whether a start is taking roomID ("" = any room) right now.
 func (p *radioPlayer) startingOn(roomID string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return roomID != "" && p.starting == roomID
+	return p.starting != "" && (roomID == "" || p.starting == roomID)
 }
 
 func (p *radioPlayer) actionsLocked() []string {
@@ -616,7 +625,7 @@ func (p *radioPlayer) actionsLocked() []string {
 	if selectable {
 		actions = append(actions, "start")
 	}
-	if playing || p.pending {
+	if playing {
 		actions = append(actions, "stop")
 	}
 	if playing && !p.pending {
@@ -763,7 +772,7 @@ func (p *radioPlayer) execute(ctx context.Context, q radioCommand) (radioState, 
 	p.stampLocked()
 	result := radioActionResult{Schema: "podconnect.radio-result.v1", ProcessID: p.state.ProcessID, ActionID: q.ActionID, Generation: generation, Terminal: true, Outcome: "committed"}
 	if errors.Is(err, errRadioSuperseded) {
-		result.Outcome, err = "superseded", nil // the newer choice decides; nothing went wrong
+		result.Outcome, err = "preempted", nil // the newer choice decides; nothing went wrong
 	} else if err != nil {
 		result.Outcome, result.err = "rejected", err
 	}
@@ -917,17 +926,18 @@ func (p *radioPlayer) setStoppedLocked() {
 // yield stops the radio when it plays on roomID ("" = any speaker). Spotify
 // commands call it before they act; it never fails a Spotify command.
 func (p *radioPlayer) yield(ctx context.Context, roomID string) bool {
-	if !p.playingOn(roomID) {
+	starting := p.startingOn(roomID)
+	if !starting && !p.playingOn(roomID) {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(ctx, radioYieldTimeout)
 	defer cancel()
-	if p.startingOn(roomID) {
+	if starting {
 		p.takeOver() // Spotify is the newer choice for this speaker
 	}
 	p.op.Lock()
 	defer p.op.Unlock()
-	if !p.playingOn(roomID) {
+	if !starting && !p.playingOn(roomID) {
 		return false
 	}
 	if err := p.release(ctx); err != nil {
@@ -1165,7 +1175,7 @@ func spotifyTakesOver(next http.HandlerFunc) http.HandlerFunc {
 
 func radioYieldForCommand(r *http.Request) {
 	owner := radioOwner
-	if owner == nil || !owner.playingOn("") {
+	if owner == nil || !owner.playingOn("") && !owner.startingOn("") {
 		return
 	}
 	rooms := spotifyCommandRooms(r)

@@ -19,6 +19,7 @@ from __future__ import annotations
 from datetime import timedelta
 
 from aiohttp import ClientConnectorError, ClientError, ConnectionTimeoutError
+from homeassistant.exceptions import OAuth2TokenRequestReauthError
 from homeassistant.util import dt as dt_util
 
 from .api import SpotifyApiError
@@ -28,6 +29,7 @@ from .speakers import SpeakersError
 CODES = {
     "spotify_paused": "Spotify has asked for a pause in calls, or PodConnect's own budget is spent; see until",
     "spotify_unreachable": "no connection to Spotify, or its login did not answer",
+    "spotify_login_needed": "Spotify's login has run out; Home Assistant asks for a new one",
     "spotify_refused": "Spotify answered no",
     "speaker_not_on_spotify": "Spotify does not see the speaker",
     "speaker_unreachable": "PodConnect Speakers, or its player, does not answer",
@@ -76,6 +78,8 @@ def code_of(cause: BaseException | None, *, unknown: bool = False) -> str:
         if status >= 500:
             return "no_answer" if unknown else "spotify_unreachable"
         return "spotify_refused"
+    if isinstance(cause, OAuth2TokenRequestReauthError):
+        return "spotify_login_needed"
     if isinstance(cause, (ClientError, TimeoutError)):
         return "no_answer" if unknown else "spotify_unreachable"
     return other

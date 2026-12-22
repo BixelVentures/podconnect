@@ -353,8 +353,11 @@ func TestRadioActionHTTPContract(t *testing.T) {
 	if code != 409 || out["status"] != "rejected" {
 		t.Fatalf("invalid %d %v", code, out)
 	}
-	if out["error"] != "invalid" {
-		t.Fatalf("a rejected station carries no reason: %v", out)
+	// PodVoice takes exactly these four fields; one more and it throws the whole answer away.
+	for _, key := range []string{"schema", "action_id", "status", "retry_allowed"} {
+		if _, ok := out[key]; !ok || len(out) != 4 {
+			t.Fatalf("PodVoice cannot read %v", out)
+		}
 	}
 	s := p.snapshot()
 	rec := httptest.NewRecorder()
