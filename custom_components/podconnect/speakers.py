@@ -32,7 +32,7 @@ class SpeakersError(Exception):
 
     def __init__(self, message, *, room_read_reason=None):
         super().__init__(message)
-        # Set for a room command (_send_control): why it failed, and whether Speakers said that nothing happened.
+        # For a room command or a room choice: Speakers' own reason code, and whether it refused (nothing happened).
         self.reason: str | None = None
         self.rejected = False
         self.room_read_reason = (
@@ -41,6 +41,16 @@ class SpeakersError(Exception):
             and room_read_reason in ROOM_READ_REASONS
             else None
         )
+
+
+def _refusal(raw: bytes) -> str | None:
+    """The fixed reason code in a refused room choice; None from an older Speakers, which sends no body."""
+    try:
+        reason = json.loads(raw)["error"]
+    except (ValueError, TypeError, KeyError):
+        return None
+    known = ("other_room_busy", "room_output_unavailable", "speaker_unavailable")
+    return reason if reason in known else None
 
 
 class _ControlAttempt:
@@ -167,7 +177,11 @@ class SpeakersClient:
                     )
                     control_failure = control is not None and response.status in {400, 404, 409, 502, 503}
                     if response.status != 200 and not diagnostic and not control_failure:
-                        raise SpeakersError(f"Speakers returned HTTP {response.status}")
+                        refused = SpeakersError(f"Speakers returned HTTP {response.status}")
+                        if (method, path) == ("POST", "/api/room-switch"):
+                            refused.reason = _refusal(await anext(response.content.iter_chunked(512), b""))
+                            refused.rejected = response.status == 409
+                        raise refused
                     raw = bytearray()
                     max_bytes = 512 if playback_cursor is not None or control_failure else 65536
                     async for chunk in response.content.iter_chunked(8192):

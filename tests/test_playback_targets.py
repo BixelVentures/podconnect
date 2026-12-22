@@ -107,6 +107,8 @@ T = load_body(
         HomeAssistantError=HAError,
         SpotifyApiError=SpotifyError,
         SpeakersError=S["SpeakersError"],
+        explain=lambda error, cause=None, **code: error,  # tests/ha_framework/test_reasons.py
+        may_have_acted=lambda err: not err.rejected,
         DOMAIN="podconnect", CONF_ROOM_AREAS="room_areas",
         er=ER, dr=DR, ar=AR,
     ),

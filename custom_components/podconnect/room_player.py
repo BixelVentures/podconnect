@@ -12,7 +12,7 @@ import re
 import time
 from datetime import datetime, timedelta
 
-from aiohttp import ClientConnectorError, ClientError, ConnectionTimeoutError
+from aiohttp import ClientError
 from homeassistant.components.media_player import (
     MediaPlayerEntity,
     MediaPlayerEntityFeature,
@@ -31,6 +31,7 @@ from homeassistant.helpers.update_coordinator import (
 
 from .api import SpotifyApiError
 from .const import DOMAIN, LOGGER
+from .reasons import NOT_SENT, explain, may_have_acted
 from .speaker_rules import enforce, room_account
 from .speakers import SpeakersError
 
@@ -434,7 +435,8 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
             await self.coordinator.speakers.room_control(self.room_id, action, **arguments)
             self.coordinator.acknowledge(self.room_id)
         except SpeakersError as err:
-            raise HomeAssistantError(f"{self.name or self.room_id}: {action} failed") from err
+            failed = HomeAssistantError(f"{self.name or self.room_id}: {action} failed")
+            raise explain(failed, err, unknown=may_have_acted(err)) from err
         finally:
             await self.coordinator.async_refresh()
 
@@ -463,7 +465,7 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
             await self._control("pause")
         except HomeAssistantError as err:
             # Nothing sounded in the room yet, which is what the pause asked for.
-            if getattr(err.__cause__, "reason", None) != "room_not_playing":
+            if err.translation_key != "room_not_playing":
                 raise
         if start.sent_at is not None and not begun and self._pressed == pressed:
             self._entry.async_create_background_task(
@@ -625,7 +627,7 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
         except _Superseded:
             return
         except (SpeakersError, SpotifyApiError, ClientError, TimeoutError) as err:
-            if isinstance(err, (ClientConnectorError, ConnectionTimeoutError)):
+            if isinstance(err, NOT_SENT):
                 start.sent_at = None  # no connection to Spotify: the song never left the house
             if not start.wanted and start.sent_at is None:
                 return
@@ -641,7 +643,8 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
                 status,
             )
             outcome = "start outcome unknown" if unconfirmed else "start failed"
-            raise HomeAssistantError(f"{self.name or self.room_id}: {outcome}") from err
+            failed = HomeAssistantError(f"{self.name or self.room_id}: {outcome}")
+            raise explain(failed, err, unknown=unconfirmed) from err
 
 
 async def _search_top_uri(api, query: str, media_type: str | None) -> str:

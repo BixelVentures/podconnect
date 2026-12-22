@@ -69,6 +69,39 @@
     },
     "unknown_account": {
       "message": "Ingen PodConnect-konto med det config entry id."
+    },
+    "spotify_paused": {
+      "message": "Spotify tager ikke imod kald lige nu. Intet er startet eller ændret."
+    },
+    "spotify_unreachable": {
+      "message": "PodConnect kunne ikke nå Spotify. Intet er startet eller ændret."
+    },
+    "spotify_refused": {
+      "message": "Spotify sagde nej."
+    },
+    "speaker_not_on_spotify": {
+      "message": "Spotify kan ikke se højttaleren lige nu."
+    },
+    "speaker_unreachable": {
+      "message": "PodConnect Speakers svarer ikke."
+    },
+    "speaker_not_ready": {
+      "message": "Højttaleren kunne ikke gøres klar."
+    },
+    "other_room_busy": {
+      "message": "Musikken spiller i et andet rum."
+    },
+    "room_not_playing": {
+      "message": "Der spiller ikke noget i rummet."
+    },
+    "not_for_radio": {
+      "message": "Det kan radioen ikke."
+    },
+    "superseded": {
+      "message": "Et nyere valg har afløst dette."
+    },
+    "no_answer": {
+      "message": "Ikke bekræftet: der kom intet svar. Det sendes ikke igen af sig selv."
     }
   }
 }

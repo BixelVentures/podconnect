@@ -353,6 +353,9 @@ func TestRadioActionHTTPContract(t *testing.T) {
 	if code != 409 || out["status"] != "rejected" {
 		t.Fatalf("invalid %d %v", code, out)
 	}
+	if out["error"] != "invalid" {
+		t.Fatalf("a rejected station carries no reason: %v", out)
+	}
 	s := p.snapshot()
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/api/radio/result?process_id="+s.ProcessID+"&action_id=x1&generation=1", nil)

@@ -69,6 +69,39 @@
     },
     "unknown_account": {
       "message": "No PodConnect account with that config entry id."
+    },
+    "spotify_paused": {
+      "message": "Spotify is not taking calls right now. Nothing was started or changed."
+    },
+    "spotify_unreachable": {
+      "message": "PodConnect could not reach Spotify. Nothing was started or changed."
+    },
+    "spotify_refused": {
+      "message": "Spotify refused."
+    },
+    "speaker_not_on_spotify": {
+      "message": "Spotify does not see the speaker right now."
+    },
+    "speaker_unreachable": {
+      "message": "PodConnect Speakers does not answer."
+    },
+    "speaker_not_ready": {
+      "message": "The speaker could not be made ready."
+    },
+    "other_room_busy": {
+      "message": "The music is playing in another room."
+    },
+    "room_not_playing": {
+      "message": "Nothing is playing in the room."
+    },
+    "not_for_radio": {
+      "message": "Radio cannot do that."
+    },
+    "superseded": {
+      "message": "A newer choice replaced this one."
+    },
+    "no_answer": {
+      "message": "Not confirmed: no answer came. It is not sent again by itself."
     }
   }
 }

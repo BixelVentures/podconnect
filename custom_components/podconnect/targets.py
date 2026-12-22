@@ -22,6 +22,7 @@ from homeassistant.helpers import (
 
 from .api import SpotifyApiError
 from .const import CONF_ROOM_AREAS, DOMAIN
+from .reasons import explain, may_have_acted
 from .speakers import SpeakersError
 
 
@@ -325,15 +326,19 @@ async def select_playback_source(
                 raise HomeAssistantError("Configured output unavailable")
             if not native_playback:
                 effect = True
-                result = await speakers.move(
-                    selected["target_id"],
-                    {
-                        "binding": selected["binding"],
-                        "aliases": [{"room_id": row["target_id"]} for row in aliases],
-                    },
-                    idle_only=True,
-                    execution_guard=owned,
-                )
+                try:
+                    result = await speakers.move(
+                        selected["target_id"],
+                        {
+                            "binding": selected["binding"],
+                            "aliases": [{"room_id": row["target_id"]} for row in aliases],
+                        },
+                        idle_only=True,
+                        execution_guard=owned,
+                    )
+                except SpeakersError as err:
+                    effect = may_have_acted(err)  # refused: the music plays on where it was
+                    raise
                 owned()
                 if isinstance(playback, dict) and playback["is_playing"] is True:
                     # The account plays on another device (e.g. a phone): the room
@@ -400,7 +405,10 @@ async def select_playback_source(
                 result = await move.start(hass, request)
                 owned(same_poll=False)
                 if result.get("ok") is not True or result.get("outcome") != "accepted":
-                    raise HomeAssistantError("Native move rejected or outcome unknown")
+                    raise explain(
+                        HomeAssistantError("Native move rejected or outcome unknown"),
+                        unknown=result.get("outcome") != "rejected",
+                    )
                 return {
                     "kind": "configured_alias",
                     "target_id": selected["target_id"],
@@ -489,23 +497,24 @@ async def select_playback_source(
             "provider_request_accepted": True,
             "play": playback["is_playing"],
         }
-    except MoveNotReady:
-        raise
+    except MoveNotReady as err:
+        raise explain(err)
     except CommandRejected as err:
         # An admission (a command or preparation in flight) refused before anything was sent.
         if not effect:
-            raise MoveNotReady("Source selection not ready") from err
-        raise HomeAssistantError("Source selection unavailable") from err
+            raise explain(MoveNotReady("Source selection not ready")) from err
+        raise explain(HomeAssistantError("Source selection unavailable"), unknown=True) from err
     except (
         SpeakersError,
         SpotifyApiError,
         ClientError,
         TimeoutError,
     ) as err:
-        raise HomeAssistantError("Source selection unavailable") from err
+        raise explain(HomeAssistantError("Source selection unavailable"), err, unknown=effect) from err
     except HomeAssistantError as err:
         if not effect and str(err) == "PodConnect selection owner changed":
-            raise MoveNotReady(str(err)) from err
+            raise explain(MoveNotReady(str(err))) from err
+        explain(err, unknown=effect)
         raise
 
 
@@ -711,7 +720,7 @@ def register_target_services(hass) -> None:
                     ):
                         raise
                 if moves["latest"] != wish:
-                    raise HomeAssistantError("Superseded by a newer room choice")
+                    raise explain(HomeAssistantError("Superseded by a newer room choice"), code="superseded")
         finally:
             moves["waiting"].discard(events)
             events.close()
