@@ -13,6 +13,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"math"
 	"sync"
@@ -28,7 +29,9 @@ type glLive struct {
 	st                   glStatus
 	roomID               string // the room whose engine this is (reconciler fallback)
 	trackURI             string
-	contextURI           string // the playing context, from the engine's own playback events
+	contextURI           string   // the playing context, from the engine's own playback events
+	answered             glStatus // the engine's last answer to /status, kept when it stops answering
+	answeredAt           time.Time
 	trackChangeSeq       uint64 // bumped whenever metadata.uri changes
 	playbackRevisionWake chan struct{}
 	playbackRevision     uint64
@@ -315,10 +318,13 @@ func (l *glLive) refreshStatus(source glSource, base string) bool {
 	if !ok {
 		return false
 	}
-	st := librespotStatus(base) // No mutex is held during HTTP or parsing.
+	st, answered := librespotStatusContext(context.Background(), base) // No mutex is held during HTTP or parsing.
 	l.acceptStatus(request, st)
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if answered && l.sourceCurrent(source) {
+		l.answered, l.answeredAt = st, time.Now()
+	}
 	return l.sourceCurrent(source)
 }
 

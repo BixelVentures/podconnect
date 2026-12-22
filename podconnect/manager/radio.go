@@ -162,6 +162,9 @@ var radioStartWait = 8 * time.Second
 // radioPlayPoll is how often a start reads whether the stream plays yet.
 const radioPlayPoll = 100 * time.Millisecond
 
+// radioUnansweredMax is how many reads in a row (one each 5 s) may go unanswered before the radio counts as gone.
+const radioUnansweredMax = 3
+
 type radioPlayer struct {
 	cfg     radioPlayerConfig
 	base    string
@@ -181,6 +184,8 @@ type radioPlayer struct {
 	results  map[string]radioActionResult
 	order    []string
 	up       bool
+
+	unanswered int // reads in a row without an answer while the radio plays; only watch's loop
 }
 
 var radioOwner = newRadioPlayer(radioPlayerConfig{})
@@ -290,14 +295,18 @@ func (p *radioPlayer) watch(ctx context.Context) {
 	p.mu.Lock()
 	playing := p.state.State == "playing" && p.state.SourceKind == "radio" && !p.pending
 	p.mu.Unlock()
-	up := p.reachable(ctx)
-	if !playing {
-		return
+	status, err := p.player(ctx)
+	p.mu.Lock()
+	p.up = err == nil
+	p.mu.Unlock()
+	if err == nil || !playing {
+		p.unanswered = 0
+	} else {
+		p.unanswered++
 	}
-	if up {
-		if status, err := p.player(ctx); err == nil && status.State == "play" {
-			return
-		}
+	// No answer says nothing about the sound: only a player that stays silent is gone.
+	if !playing || err == nil && status.State == "play" || err != nil && p.unanswered < radioUnansweredMax {
+		return
 	}
 	if !p.op.TryLock() {
 		return

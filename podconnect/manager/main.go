@@ -398,6 +398,7 @@ type glStatus struct {
 	SelAlias     int           // device-aliases: currently selected alias id (0 = none), from the fork's /status
 	AliasBinding *aliasBinding // nil preserves the old engine protocol; nonnil must be current
 	trackURI     string        // private item anchor for revision hints
+	positionMS   int64         // where in that item, at this read
 	accountSHA   string        // sha256 of the engine's logged-in canonical username, "" if unread
 }
 
@@ -450,10 +451,11 @@ func librespotSnapshot(ctx context.Context, base string) (glStatus, json.RawMess
 	out := glStatus{Active: st.Username != "" || st.Volume != nil, Paused: st.Paused, Stopped: st.Stopped, AliasBinding: st.AliasBinding}
 	out.accountSHA = canonicalUsernameDigest(st.Username)
 	var track struct {
-		URI string `json:"uri"`
+		URI      string `json:"uri"`
+		Position int64  `json:"position"`
 	}
 	if json.Unmarshal(st.Track, &track) == nil {
-		out.trackURI = track.URI
+		out.trackURI, out.positionMS = track.URI, track.Position
 	}
 	if st.SelectedAlias != nil {
 		if n, e := st.SelectedAlias.Int64(); e == nil {
