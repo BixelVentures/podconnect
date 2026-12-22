@@ -240,12 +240,27 @@ func (a *attention) custodySessionLocked() *custodySession {
 	}
 	return nil
 }
+
+// custodyKeepFinished finished conversations stay in the journal for troubleshooting.
+const custodyKeepFinished = 32
+
+// withoutFinished drops older finished conversations: their volume is proven restored, so nothing is owed for them.
+// It is part of the admission's one atomic write, and an unfinished conversation always stays.
+func (c *attentionCustody) withoutFinished() []*custodySession {
+	kept := make([]*custodySession, 0, custodyKeepFinished+1)
+	for i, s := range c.Sessions {
+		if !s.Retired || i >= len(c.Sessions)-custodyKeepFinished {
+			kept = append(kept, s)
+		}
+	}
+	return kept
+}
 func (a *attention) custodyAdmitLocked(nonce string) bool {
 	if a.custody == nil {
 		return true
 	}
 	s := &custodySession{Process: attentionManagerProcess(), Revision: strconv.FormatUint(a.admissionRevision+1, 10), Nonce: nonce, Outputs: map[string]*custodyOutput{}}
-	a.custody.Sessions = append(a.custody.Sessions, s)
+	a.custody.Sessions = append(a.custody.withoutFinished(), s)
 	return a.custody.save() == nil
 }
 func (a *attention) custodyBeginLocked(base, id string, g *nativeAttentionGrant) bool {
