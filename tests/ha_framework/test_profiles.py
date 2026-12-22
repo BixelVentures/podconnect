@@ -243,6 +243,48 @@ class OneAccountTests(World):
         await self.settled()
         self.assertNotEqual((await flow.async_step_user()).get("reason"), "home_not_confirmed")
 
+    async def add_login(self, user):
+        flow = PodConnectFlowHandler()
+        flow.hass, flow.context, flow.handler = self.hass, {"source": SOURCE_USER}, "podconnect"
+        flow.flow_id = "flow"
+        with patch.object(config_flow, "async_get_clientsession", return_value=Me(200, {"id": user})):
+            return await flow.async_oauth_create_entry(
+                {"auth_implementation": "podconnect", "token": {"access_token": "x"}})
+
+    async def test_a_name_the_speaker_may_spell_otherwise_is_not_added(self):
+        for user in ("Nora", "nør", "nora%20x", "nora x", "nora\n", ""):
+            with self.subTest(user=user):
+                result = await self.add_login(user)
+                self.assertEqual((result["type"], result.get("reason")),
+                                 (FlowResultType.ABORT, "user_name_unsupported"))
+        for user in ("31k7x9q2m4v8z6b1c5n3", "1123456789", "first.last_1-x"):
+            with self.subTest(user=user):
+                result = await self.add_login(user)
+                self.assertEqual((result["type"], result["data"]["home_entry_id"]), (FlowResultType.CREATE_ENTRY, HOME))
+
+    async def test_only_an_added_person_needs_such_a_name(self):
+        self.hass.config_entries.async_update_entry(self.home, options={})  # No speakers here: an account of its own.
+        await self.hass.async_block_till_done()
+        result = await self.add_login("Nora")
+        self.assertEqual((result["type"], result["version"]), (FlowResultType.CREATE_ENTRY, 1))
+        self.assertNotIn("home_entry_id", result["data"])
+
+    async def test_somebody_who_is_here_can_log_in_again_whatever_the_name(self):
+        await self.add(NORA)
+        for entry_id in (HOME, NORA):
+            entry = self.hass.config_entries.async_get_entry(entry_id)
+            self.hass.config_entries.async_update_entry(entry, unique_id="Nør-" + entry_id)
+            entry.async_start_reauth(self.hass)
+            await self.hass.async_block_till_done()
+            flow_id = next(iter(entry.async_get_active_flows(self.hass, {SOURCE_REAUTH})))["flow_id"]
+            flow = self.hass.config_entries.flow._progress[flow_id]
+            me = Me(200, {"id": "Nør-" + entry_id})
+            with patch.object(config_flow, "async_get_clientsession", return_value=me):
+                result = await flow.async_oauth_create_entry(
+                    {"auth_implementation": "podconnect", "token": dict(entry.data["token"])})
+            self.assertEqual(result["reason"], "reauth_successful")
+            await self.hass.async_block_till_done()
+
     async def test_the_second_login_becomes_a_person_of_the_home(self):
         home = dict(self.home.data)
         for status, body, wanted in (
