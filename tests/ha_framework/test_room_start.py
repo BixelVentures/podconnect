@@ -160,6 +160,18 @@ class RoomStartTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.1)
         self.assertEqual(len(self.controls()), 2)
 
+    async def test_a_pause_that_hit_the_song_is_not_repeated(self):
+        """The song already sounded when the pause came, though Home Assistant had not heard it yet."""
+        start, release = await self.begin(SONG, until="/spotify/me/player/play")
+        self.sounds("room-beta", SONG)
+        await self.call("media_pause", "room-beta")
+        release.set()
+        await start
+        self.sounds("room-beta", SONG)  # somebody presses play on the phone
+        await self.data.rooms.async_refresh()
+        await asyncio.sleep(0.2)
+        self.assertEqual(self.controls(), [{"room_id": "room-beta", "action": "pause"}])
+
     async def test_play_after_pause_is_the_newest_press(self):
         start, release = await self.begin(SONG, until="/spotify/me/player/play")
         await self.call("media_pause", "room-beta")

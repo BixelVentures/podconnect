@@ -462,9 +462,10 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
             return
         # The room has a start on its way: the pause withdraws it, and an unsent song is never sent.
         data.start = None
-        begun = self.state == MediaPlayerState.PLAYING and self._track.get("uri") not in start.replaced
+        begun = False
         try:
             await self._control("pause")
+            begun = self._track.get("uri") not in start.replaced  # read after the pause: it hit the new song
         except HomeAssistantError as err:
             # Nothing sounded in the room yet, which is what the pause asked for.
             if err.translation_key != "room_not_playing":
