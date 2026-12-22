@@ -613,21 +613,19 @@ class Profiles:
     async def remove(self, entry_id: str) -> None:
         """A person left the home: Huset is back on the speaker, and their login is deleted there."""
         account = self._accounts.pop(entry_id, None)
-        if account is None:
+        if account is None:  # Turned off before the home was loaded: only the speaker still knows them.
+            if self._to_tell():
+                await self._name()
             return
         if self._trying is not None and self._trying[0] == entry_id:
             self._press += 1
             self._trying = None
         if self._open == entry_id:
             self._open = None
-        on_the_speaker = self._digest == _hash(account.entry)
         account.api.own_engine = None
         self._guard()
         self._resolve()
         self.publish()
-        if on_the_speaker:
-            async with self._turn():
-                await self._login(self._home, lambda: True)
         await self._name()
 
     def _name_soon(self) -> None:
@@ -645,6 +643,9 @@ class Profiles:
         """Tell Speakers who belongs to the home, and whose saved login to delete: those it knew who have left."""
         async with self._telling:
             family = self._family()
+            if self._digest in self._told and self._digest not in family:
+                async with self._turn():  # Somebody who has left is on the speaker, perhaps since it was away.
+                    await self._login(self._home, lambda: True)
             try:
                 reply = await self._data.speakers.name_accounts(family, [h for h in self._told if h not in family])
             except SpeakersError as err:

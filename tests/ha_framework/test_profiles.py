@@ -788,6 +788,30 @@ class ProfileTests(World):
         await self.settled()
         self.assertEqual(len(self.lists), 1)
 
+    async def test_somebody_who_leaves_while_the_speaker_is_away_is_off_it_when_it_is_back(self):
+        await self.choose(NORA)
+        self.speakers_down = True
+        await self.settled()
+        await self.hass.config_entries.async_remove(NORA)
+        await self.settled()
+        self.assertEqual(self.sent("login"), [("login", USERS[NORA])])
+        self.speakers_down = False
+        await self.settled()
+        await self.settled()
+        self.assertEqual(self.sent("login")[1:], [("login", USERS[HOME])])
+        self.assertEqual(self.wall("chosen", "playing"), (HOME, HOME))
+        self.assertEqual(self.lists[-1]["forget"], [sha(USERS[NORA])])
+
+    async def test_somebody_who_was_turned_off_first_is_forgotten_too(self):
+        await self.hass.config_entries.async_set_disabled_by(NORA, ConfigEntryDisabler.USER)
+        await self.hass.config_entries.async_reload(HOME)
+        await self.settled()
+        self.lists.clear()
+        await self.hass.config_entries.async_remove(NORA)
+        await self.settled()
+        self.assertEqual(self.lists, [{"accounts": [sha(USERS[HOME]), sha(USERS[EMIL])],
+                                       "forget": [sha(USERS[NORA])]}])
+
     async def test_somebody_who_is_turned_off_keeps_the_login(self):
         await self.hass.config_entries.async_set_disabled_by(NORA, ConfigEntryDisabler.USER)
         await self.hass.config_entries.async_reload(HOME)
