@@ -635,6 +635,11 @@ class Profiles:
         """Everybody who belongs to the home, Huset first; also a person whose entry is disabled for now."""
         return list(dict.fromkeys(_hash(entry) for entry in (self._entry, *self._profile_entries())))
 
+    def _gone(self) -> list[str]:
+        """Those Speakers was told of who have left the home."""
+        family = self._family()
+        return [digest for digest in self._told if digest not in family]
+
     def _to_tell(self) -> bool:
         """A home that never had more than one account has nothing to say."""
         return len(family := self._family()) > 1 or self._told not in ([], family)
@@ -642,12 +647,13 @@ class Profiles:
     async def _name(self) -> None:
         """Tell Speakers who belongs to the home, and whose saved login to delete: those it knew who have left."""
         async with self._telling:
+            if self._gone():
+                async with self._data.start_lock:  # A press or a start on its way decides first who is on the speaker.
+                    if self._digest in self._gone():
+                        await self._login(self._home, lambda: True)
             family = self._family()
-            if self._digest in self._told and self._digest not in family:
-                async with self._turn():  # Somebody who has left is on the speaker, perhaps since it was away.
-                    await self._login(self._home, lambda: True)
             try:
-                reply = await self._data.speakers.name_accounts(family, [h for h in self._told if h not in family])
+                reply = await self._data.speakers.name_accounts(family, self._gone())
             except SpeakersError as err:
                 if err.reason != "unsupported":
                     return  # Told again when Speakers is back, or at the next start.

@@ -197,8 +197,10 @@ class World(unittest.IsolatedAsyncioTestCase):
                 "saved": sorted(sha(user) for user in self.saved)}
 
     async def engine_login(self, digest):
-        user = next(user for user in USERS.values() if sha(user) == digest)
+        user = next((user for user in USERS.values() if sha(user) == digest), None)
         self.log.append(("login", user))
+        if user is None:
+            return web.json_response({"error": "login_missing"}, status=409)
         if self.login_gate is not None:
             await self.login_gate.wait()
         if self.login == "lost":
@@ -855,6 +857,33 @@ class ProfileTests(World):
         self.assertEqual(self.sent("login")[1:], [("login", USERS[HOME])])
         self.assertEqual(self.wall("chosen", "playing"), (HOME, HOME))
         self.assertEqual(self.lists[-1]["forget"], [sha(USERS[NORA])])
+
+    async def leave_during(self, change):
+        self.log.clear()
+        self.login_gate = asyncio.Event()
+        change = asyncio.ensure_future(change)
+        await self.until(lambda: self.sent("login"))
+        await self.hass.config_entries.async_remove(NORA)
+        await asyncio.sleep(0.1)
+        self.login_gate.set()
+        answer = await change
+        await self.settled()
+        self.assertEqual(self.sent("login"), [("login", USERS[EMIL])])
+        self.assertEqual(self.wall("chosen", "playing"), (EMIL, EMIL))
+        self.assertEqual(self.lists[-1]["forget"], [sha(USERS[NORA])])
+        return answer
+
+    async def test_somebody_who_leaves_does_not_undo_a_press_on_its_way(self):
+        await self.choose(NORA)
+        self.assertTrue((await self.leave_during(self.choose(EMIL)))["ok"])
+
+    async def test_somebody_who_leaves_does_not_undo_a_start_on_its_way(self):
+        await self.choose(NORA)
+        self.music = "paused"
+        await self.settled()
+        await self.choose(EMIL)
+        await self.leave_during(self.start())
+        self.assertEqual(self.sent("play"), [("play", USERS[EMIL], USERS[EMIL])])
 
     async def test_somebody_who_was_turned_off_first_is_forgotten_too(self):
         await self.hass.config_entries.async_set_disabled_by(NORA, ConfigEntryDisabler.USER)
