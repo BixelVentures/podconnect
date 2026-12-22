@@ -3,12 +3,13 @@ package main
 import (
 	"net/http/httptest"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
 )
 
 // crashingEngine is a room whose Spotify engine dies on its own the moment die is called. The next engine is fresh.
-func crashingEngine(t *testing.T, engine *fakeFreshEngine) (rt *roomRuntime, die func(login int)) {
+func crashingEngine(t *testing.T, engine *fakeFreshEngine) (rt *roomRuntime, die func(login int, before func(*roomRuntime))) {
 	t.Helper()
 	fastResume(t)
 	server := httptest.NewServer(engine.handler(t))
@@ -39,7 +40,7 @@ func crashingEngine(t *testing.T, engine *fakeFreshEngine) (rt *roomRuntime, die
 		}
 		<-ended
 	})
-	return rt, func(login int) {
+	return rt, func(login int, before func(*roomRuntime)) {
 		t.Helper()
 		cmd := <-started
 		for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(time.Millisecond) {
@@ -53,7 +54,10 @@ func crashingEngine(t *testing.T, engine *fakeFreshEngine) (rt *roomRuntime, die
 				t.Fatal("the engine did not start")
 			}
 		}
-		rt.live.refreshStatus(source, primary.Librespot) // the manager's own one-second read
+		rt.live.refreshStatus(source, primary.Librespot) // the manager's own regular read
+		if before != nil {
+			before(rt)
+		}
 		engine.mu.Lock()
 		engine.playingURI, engine.positionMS, engine.reads, engine.loginAfter = "", 0, 0, login
 		engine.mu.Unlock()
@@ -74,7 +78,7 @@ func TestTheMusicGoesOnAfterTheEngineCrashed(t *testing.T) {
 	engine := &fakeFreshEngine{bindingRoom: "r0", playingURI: lastChristmas, positionMS: 31_000}
 	rt, die := crashingEngine(t, engine)
 	rt.live.applyEvent("playing", map[string]any{"context_uri": xmasPlaylist, "uri": lastChristmas})
-	die(2)
+	die(2, nil)
 	if got := recoveryWithin(5 * time.Second); got == nil || got.State != recoveryResumed {
 		t.Fatalf("the music is gone: %+v", got)
 	}
@@ -89,7 +93,7 @@ func TestTheMusicGoesOnAfterTheEngineCrashed(t *testing.T) {
 	roomRecoveries.Lock()
 	roomRecoveries.byRoom = nil
 	roomRecoveries.Unlock()
-	die(2)
+	die(2, nil)
 	if got := recoveryWithin(5 * time.Second); got == nil || got.State != recoveryStopped || got.Reason != "engine_crashed" {
 		t.Fatalf("second crash: %+v", got)
 	}
@@ -101,12 +105,18 @@ func TestTheMusicGoesOnAfterTheEngineCrashed(t *testing.T) {
 }
 
 func TestACrashStartsNothingThatIsNotWanted(t *testing.T) {
+	event := func(typ string, data map[string]any) func(*roomRuntime) {
+		return func(rt *roomRuntime) { rt.live.applyEvent(typ, data) }
+	}
 	for name, tc := range map[string]struct {
 		playing string
-		then    func()
+		before  func(*roomRuntime) // between the engine's last answer and the crash
+		after   func()
 	}{
-		"nothing played": {"", func() {}},
-		"the family pressed something meanwhile": {lastChristmas, func() {
+		"nothing played":      {"", nil, nil},
+		"paused just before":  {lastChristmas, event("paused", nil), nil},
+		"another song chosen": {lastChristmas, event("will_play", map[string]any{"uri": "spotify:track:" + strings.Repeat("B", 22)}), nil},
+		"the family pressed something meanwhile": {lastChristmas, nil, func() {
 			time.Sleep(50 * time.Millisecond)
 			noteUserCommand("r0")
 		}},
@@ -114,8 +124,10 @@ func TestACrashStartsNothingThatIsNotWanted(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			engine := &fakeFreshEngine{bindingRoom: "r0", playingURI: tc.playing}
 			_, die := crashingEngine(t, engine)
-			die(40)
-			tc.then()
+			die(40, tc.before)
+			if tc.after != nil {
+				tc.after()
+			}
 			time.Sleep(500 * time.Millisecond)
 			engine.mu.Lock()
 			defer engine.mu.Unlock()

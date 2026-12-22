@@ -30,7 +30,7 @@ type glLive struct {
 	roomID               string // the room whose engine this is (reconciler fallback)
 	trackURI             string
 	contextURI           string   // the playing context, from the engine's own playback events
-	answered             glStatus // the engine's last answer to /status, kept when it stops answering
+	answered             glStatus // the engine's last answer to /status while nothing changed since; kept when it dies
 	answeredAt           time.Time
 	trackChangeSeq       uint64 // bumped whenever metadata.uri changes
 	playbackRevisionWake chan struct{}
@@ -322,7 +322,8 @@ func (l *glLive) refreshStatus(source glSource, base string) bool {
 	l.acceptStatus(request, st)
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if answered && l.sourceCurrent(source) {
+	unchanged := request.wire == l.wireRevision && request.playbackRevision == l.playbackRevision
+	if answered && unchanged && l.sourceCurrent(source) {
 		l.answered, l.answeredAt = st, time.Now()
 	}
 	return l.sourceCurrent(source)
@@ -355,6 +356,9 @@ func (l *glLive) applySourceEvent(source glSource, typ string, data map[string]a
 }
 
 func (l *glLive) applyEventLocked(typ string, data map[string]any) {
+	if typ != "volume" && typ != "volume_action" {
+		l.answered = glStatus{} // Something else plays, or nothing: the last answer is history.
+	}
 	switch typ {
 	case "playing", "will_play", "paused", "seek", "metadata", "selected_alias":
 		cancelInterruption()
