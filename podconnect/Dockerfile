@@ -161,6 +161,8 @@ RUN git clone --depth 1 --branch "${GO_LIBRESPOT_VERSION}" https://github.com/de
   && git apply /patches/start-predecessor-native.patch \
   && git apply --check /patches/player-state-limit-native.patch \
   && git apply /patches/player-state-limit-native.patch \
+  && git apply --check /patches/family-accounts-native.patch \
+  && git apply /patches/family-accounts-native.patch \
   && go test ./ap ./daemon ./player ./output ./tracks ./audio ./session ./zeroconf ./spclient ./vorbis \
   && go build -trimpath -ldflags="-s -w" -o /go-librespot ./cmd/daemon
 
