@@ -34,6 +34,7 @@ type playbackSnapshot struct {
 	ContextURI string
 	TrackURI   string
 	PositionMS int64
+	Account    string // whose login played it (sha256), "" if unread
 }
 
 var (
@@ -80,7 +81,8 @@ func capturePlaybackSnapshot(base string, live *glLive, roomID string) (playback
 	if !ok || st.Track == nil || !resumeTrackURI.MatchString(st.Track.URI) || st.Stopped {
 		return playbackSnapshot{}, false
 	}
-	snap := playbackSnapshot{RoomID: roomID, TrackURI: st.Track.URI, PositionMS: st.Track.Position}
+	snap := playbackSnapshot{RoomID: roomID, TrackURI: st.Track.URI, PositionMS: st.Track.Position,
+		Account: canonicalUsernameDigest(st.Username)}
 	if snap.PositionMS < 0 {
 		snap.PositionMS = 0
 	}
