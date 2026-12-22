@@ -94,5 +94,8 @@ class RoomMove(RoomContent):
             "observation": {"source": "native_move_offer"},
         }
 
+    async def _may_sound(self) -> None:
+        """Music that already plays on our engine only changes room."""
+
     def expected_volume(self, request):
         return request["move_offer"]["session_volume_percent"]

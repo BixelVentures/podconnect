@@ -117,7 +117,7 @@ class PlaybackResponseTruth(unittest.IsolatedAsyncioTestCase):
 
     async def poll(self, response):
         coordinator = self.rig(response)
-        data = await COORD["PodConnectCoordinator"]._async_update_data(coordinator)
+        data = await COORD["PodConnectCoordinator"]._read_account(coordinator)
         coordinator.data, coordinator.last_update_success = data, True
         return coordinator, OBS["ObservationReader"](coordinator, None).playback(
             "account"
@@ -140,7 +140,7 @@ class PlaybackResponseTruth(unittest.IsolatedAsyncioTestCase):
             ):
                 coordinator = self.rig(response)
                 with self.assertRaises(RuntimeError):
-                    await COORD["PodConnectCoordinator"]._async_update_data(coordinator)
+                    await COORD["PodConnectCoordinator"]._read_account(coordinator)
                 self.assertEqual(coordinator.poll_sequence, 5)
                 coordinator.last_update_success = False
                 coordinator.data = {"poll_sequence": 4, "playback": None}
@@ -167,17 +167,17 @@ class PlaybackResponseTruth(unittest.IsolatedAsyncioTestCase):
     async def test_existing_error_and_cancellation_propagate(self):
         for status in (429, 500):
             with self.subTest(status=status), self.assertRaises(RuntimeError):
-                await COORD["PodConnectCoordinator"]._async_update_data(
+                await COORD["PodConnectCoordinator"]._read_account(
                     self.rig(Response(status))
                 )
         response = Response(200, body={})
         response.json = AsyncMock(side_effect=ValueError("bad JSON"))
         with self.assertRaises(RuntimeError):
-            await COORD["PodConnectCoordinator"]._async_update_data(self.rig(response))
+            await COORD["PodConnectCoordinator"]._read_account(self.rig(response))
         response = Response(200, body={})
         response.json = AsyncMock(side_effect=asyncio.CancelledError())
         with self.assertRaises(asyncio.CancelledError):
-            await COORD["PodConnectCoordinator"]._async_update_data(self.rig(response))
+            await COORD["PodConnectCoordinator"]._read_account(self.rig(response))
 
     async def test_existing_non_playback_contracts_remain_unchanged(self):
         coordinator = self.rig(Response(200, "text/html"))

@@ -347,17 +347,18 @@ class RoomContent:
             raise CommandRejected("invalid_arguments")
 
     def _owner(self, hass, request):
+        from .accounts import account_id
         from .commands import CommandRejected
 
         if not self.commands._refresh_owner_current(hass, request["config_entry_id"]):
             raise CommandRejected("owner_replaced")
         config = hass.config_entries.async_get_entry(request["config_entry_id"])
-        if config is None or not _text(config.unique_id):
+        if config is None or not _text(account_id(config)):
             raise CommandRejected("native_account_unproven")
         if self.commands.data.speakers is None:
             raise CommandRejected("native_start_unavailable")
         return {
-            "account_user_id": config.unique_id,
+            "account_user_id": account_id(config),
             "target_id": request["target_id"],
             "room_id": request["room_id"],
             "homepod_id": request["homepod_id"],
@@ -607,6 +608,20 @@ class RoomContent:
             record["done"].set()
         return copy.deepcopy(record["preparation"])
 
+    async def _may_sound(self) -> None:
+        """Our engine starts this itself, so the never-steal rule is asked here (SpotifyApi asks before its own)."""
+        from .accounts import other_account_chosen
+        from .api import ProfileRefused
+        from .commands import CommandRejected
+
+        data = self.commands.data
+        if other_account_chosen(data):
+            raise CommandRejected("profile_changed")
+        try:
+            await data.api.refuse_elsewhere()
+        except ProfileRefused as err:
+            raise CommandRejected(err.code) from err
+
     async def start(self, hass, request):
         from .commands import CommandRejected
         from .speakers import SpeakersError
@@ -658,6 +673,8 @@ class RoomContent:
                 if str(exc) not in {"stale", "unavailable", "awaiting_observation"}:
                     raise
                 await self.commands.binding[1].async_refresh_after_command()
+            self._fresh(hass, request, scope=record["scope"], floor=record["floor"])
+            await self._may_sound()
             self._fresh(hass, request, scope=record["scope"], floor=record["floor"])
             if record["state"] != "committing":
                 raise CommandRejected("content_not_prepared")

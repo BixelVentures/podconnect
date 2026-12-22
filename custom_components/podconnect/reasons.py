@@ -22,7 +22,7 @@ from aiohttp import ClientConnectorError, ClientError, ConnectionTimeoutError
 from homeassistant.exceptions import OAuth2TokenRequestReauthError
 from homeassistant.util import dt as dt_util
 
-from .api import SpotifyApiError
+from .api import LoginNeeded, ProfileRefused, SpotifyApiError
 from .const import DOMAIN
 from .speakers import SpeakersError
 
@@ -38,6 +38,9 @@ CODES = {
     "room_not_playing": "nothing plays in the room",
     "not_for_radio": "radio has no such command",
     "superseded": "a newer press replaced this one",
+    "profile_plays_elsewhere": "the account plays on somebody's own device; name says whose (Huset for the home's)",
+    "profile_unconfirmed": "Spotify did not say whether somebody listens on the account, so nothing was sent",
+    "profile_login_failed": "the speaker could not log in as the chosen profile",
     "no_answer": "sent, but no answer came; the outcome is unknown",
 }
 NOTHING_HAPPENED, UNKNOWN = "nothing_happened", "unknown"
@@ -67,6 +70,10 @@ def code_of(cause: BaseException | None, *, unknown: bool = False) -> str:
         if isinstance(cause.__cause__, (ClientError, TimeoutError)):
             return "speaker_unreachable"
         return _SPEAKERS.get(cause.reason, other)
+    if isinstance(cause, ProfileRefused):
+        return cause.code
+    if isinstance(cause, LoginNeeded):
+        return "spotify_login_needed"
     if isinstance(cause, SpotifyApiError):
         status = cause.status
         if status == 429:
@@ -88,8 +95,12 @@ def code_of(cause: BaseException | None, *, unknown: bool = False) -> str:
 def explain(error, cause: BaseException | None = None, *, code: str | None = None, unknown: bool = False):
     """Put the code on a HomeAssistantError (never over one it already has) and return it."""
     if error.translation_key is None:
+        refused = isinstance(cause, ProfileRefused)
+        unknown = unknown and not refused
         placeholders = {"outcome": UNKNOWN if unknown else NOTHING_HAPPENED}
         code = code or code_of(cause, unknown=unknown)
+        if refused:
+            placeholders["name"] = cause.name
         wait = getattr(cause, "retry_after", None)
         if code == "spotify_paused" and wait is not None:
             placeholders["until"] = (dt_util.utcnow() + timedelta(seconds=wait)).isoformat(timespec="seconds")

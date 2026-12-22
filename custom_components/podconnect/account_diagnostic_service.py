@@ -10,6 +10,7 @@ from homeassistant.core import SupportsResponse
 from homeassistant.exceptions import HomeAssistantError
 
 from .account_diagnostic import compare_fresh_profile_identifiers
+from .accounts import account_id
 from .const import DOMAIN
 
 
@@ -36,7 +37,7 @@ def register_account_diagnostic_service(hass):
                     or data.api is not expected[2]
                     or data.coordinator is not expected[3]
                     or data.speakers is not expected[4]
-                    or entry.unique_id != expected[5]
+                    or account_id(entry) != expected[5]
                     or data.coordinator.owner_epoch != expected[6]
                 )
             )
@@ -47,7 +48,7 @@ def register_account_diagnostic_service(hass):
     async def diagnostic(call):
         entry_id = call.data["config_entry_id"]
         entry, data = current(entry_id)
-        stored_id = entry.unique_id
+        stored_id = account_id(entry)
         owner = (
             entry,
             data,

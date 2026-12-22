@@ -110,6 +110,7 @@ T = load_body(
         explain=lambda error, cause=None, **code: error,  # tests/ha_framework/test_reasons.py
         may_have_acted=lambda err: not err.rejected,
         room_account=lambda row, account: "unknown",
+        account_id=lambda entry: entry.unique_id,  # tests/ha_framework/test_profiles.py
         DOMAIN="podconnect", CONF_ROOM_AREAS="room_areas",
         er=ER, dr=DR, ar=AR,
     ),
@@ -844,6 +845,7 @@ class TargetTests(unittest.IsolatedAsyncioTestCase):
                 json=json,
                 CONF_TOKEN="token",
                 SPEAKER_RULES="speaker_rules",
+                is_profile=lambda entry: False,
             ),
             names={"async_unload_entry", "_options_updated", "_configuration_identity"},
         )
@@ -940,6 +942,9 @@ class TargetTests(unittest.IsolatedAsyncioTestCase):
                     register_target_services=lambda h: None,
                     register_observation_services=lambda h: None,
                     register_speaker_rules_services=lambda h: None,
+                    register_profile_service=lambda h: None,
+                    is_profile=lambda entry: False,
+                    Profiles=lambda *args: SimpleNamespace(load=AsyncMock()),
                     SPEAKER_RULES="speaker_rules",
                     _options_updated=object(),
                     PLATFORMS=["media_player"],

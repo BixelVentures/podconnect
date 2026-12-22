@@ -10,6 +10,7 @@ from aiohttp import ClientError
 from homeassistant.core import SupportsResponse
 from homeassistant.exceptions import HomeAssistantError
 
+from .accounts import library_api, library_scope
 from .api import SpotifyApiError
 from .artwork import spotify_playlist_artwork
 from .const import DOMAIN
@@ -69,10 +70,10 @@ def register_playlist_search(hass, library_owner, query_validator, limit_validat
         )
         include_artwork = call.data["include_artwork"]
         entry, owner = library_owner(hass, account)
-        epoch = owner.coordinator.owner_epoch
-        raw = await owner.api.search(query, types="playlist", limit=limit)
+        epoch, scope = owner.coordinator.owner_epoch, library_scope(entry, owner)
+        raw = await library_api(owner).search(query, types="playlist", limit=limit)
         current(hass, entry.entry_id, owner)
-        if owner.coordinator.owner_epoch != epoch:
+        if library_scope(entry, owner) != scope:
             raise HomeAssistantError("Playlist owner replaced")
         return project_playlists(
             raw, account, epoch, query, limit, include_artwork=include_artwork
@@ -187,12 +188,11 @@ def register_user_playlists(hass, library_owner):
     async def user_playlists(call):
         account, limit = (call.data[key] for key in ("config_entry_id", "limit"))
         entry, owner = library_owner(hass, account)
-        epoch, identity = owner.coordinator.owner_epoch, entry.unique_id
+        epoch, scope = owner.coordinator.owner_epoch, library_scope(entry, owner)
         if (
-            not isinstance(identity, str)
-            or not identity
-            or not isinstance(epoch, str)
+            not isinstance(epoch, str)
             or not epoch
+            or not all(isinstance(part, str) and part for part in scope)
         ):
             raise HomeAssistantError("Playlist account unavailable")
 
@@ -200,8 +200,7 @@ def register_user_playlists(hass, library_owner):
             current(hass, account, owner)
             if (
                 hass.config_entries.async_get_entry(account) is not entry
-                or entry.unique_id != identity
-                or owner.coordinator.owner_epoch != epoch
+                or library_scope(entry, owner) != scope
             ):
                 raise HomeAssistantError("Playlist owner replaced")
 
@@ -211,7 +210,7 @@ def register_user_playlists(hass, library_owner):
         check_owner()
         try:
             async with asyncio.timeout(8):
-                raw = await owner.api.user_playlists(limit, owner_guard=before_send)
+                raw = await library_api(owner).user_playlists(limit, owner_guard=before_send)
         except (SpotifyApiError, ClientError, TimeoutError, ValueError) as err:
             check_owner()
             raise HomeAssistantError("Spotify user playlists unavailable") from err

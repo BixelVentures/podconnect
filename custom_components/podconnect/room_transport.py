@@ -12,6 +12,7 @@ import uuid
 
 from homeassistant.exceptions import HomeAssistantError
 
+from .accounts import account_id
 from .observations import PLAYBACK_MAX_AGE_S, _bounded, current
 from .speakers import ROOM_READ_REASONS, SpeakersError
 
@@ -165,7 +166,7 @@ class RoomTransport:
 
         current(hass, entry, self.commands.data)
         config = hass.config_entries.async_get_entry(entry)
-        account = config.unique_id if config is not None else None
+        account = account_id(config) if config is not None else None
         if not _text(account):
             raise CommandRejected("native_account_unproven")
         if self.commands.data.speakers is None:
@@ -189,7 +190,7 @@ class RoomTransport:
         raw = data.coordinator.data
         config = hass.config_entries.async_get_entry(entry)
         return (
-            config.unique_id,
+            account_id(config),
             observed["owner_epoch"],
             observed["poll_sequence"],
             raw["playback_observed_at"],
