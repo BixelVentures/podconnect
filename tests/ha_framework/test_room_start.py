@@ -159,6 +159,21 @@ class RoomStartTests(unittest.IsolatedAsyncioTestCase):
                 self.play_status = status
                 await self.start(SONG)
 
+    async def test_a_song_from_a_playlist_continues_the_list(self):
+        playlist = "spotify:playlist:" + "L" * 22
+        await self.call("play_media", "room-beta", media_content_type="music", media_content_id=SONG,
+                        extra={"context_uri": playlist})
+        bodies = [body for method, path, body, _ in self.calls if path == "/spotify/me/player/play"]
+        self.assertEqual(bodies, [{"query": {"device_id": self.engine_identity}, "context_uri": playlist,
+                                   "offset": {"uri": SONG}}])
+
+    async def test_a_song_never_starts_from_something_that_is_not_a_list(self):
+        for context in ("spotify:artist:" + "L" * 22, "https://open.spotify.com/x", 7):
+            with self.subTest(context=context), self.assertRaises(HomeAssistantError):
+                await self.call("play_media", "room-beta", media_content_type="music", media_content_id=SONG,
+                                extra={"context_uri": context})
+        self.assertEqual((self.plays(), self.moves()), ([], []))
+
     async def test_a_start_without_an_answer_is_unknown_and_never_sent_again(self):
         self.hold("/spotify/me/player/play")
         with patch.object(SpotifyApi, "ANSWER_BUDGET_S", 0.3):

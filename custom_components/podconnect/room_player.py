@@ -63,6 +63,8 @@ _SEARCH_TYPES = {
 
 
 RESUME_PREFIX = "podconnect:resume:"
+# The lists Spotify can start from one of their songs.
+_LIST_URI = re.compile(r"spotify:(?:album|playlist):[A-Za-z0-9]{22}")
 # From Spotify's acceptance until the speaker plays the song. A pause in that time also applies to the song that is
 # still on its way.
 START_SOUND_S = 10
@@ -76,10 +78,10 @@ class _Start:
     """One chosen song or list on its way to the speaker. The newest press decides: a newer start in any of the
     account's rooms, or a pause in this room, withdraws it, and a withdrawn start is never sent."""
 
-    def __init__(self, data, room_id: str, media_id: str) -> None:
+    def __init__(self, data, room_id: str, media_id: str, list_uri: str | None) -> None:
         self._data = data
         self.room_id = room_id
-        self.media_id = media_id
+        self.content = media_id, list_uri
         self.sent_at: float | None = None
         self.replaced: set = {None}  # what the account's rooms played when it was sent
         self.done = asyncio.Event()
@@ -563,17 +565,28 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
         self.coordinator.acknowledge(self.room_id)
 
     async def async_play_media(self, media_type: str, media_id: str, **kwargs) -> None:
-        """Start Spotify content in this room: select the room, then play on the speaker."""
+        """Start Spotify content in this room: select the room, then play on the speaker.
+
+        ``extra: {"context_uri": "spotify:playlist:…"}`` (or an album) with a song as the content starts the list at
+        that song, so it goes on to the next ones. Without it only the song plays, as before.
+        """
+        list_uri = (kwargs.get("extra") or {}).get("context_uri")
+        if list_uri is not None and not (
+            isinstance(list_uri, str)
+            and _LIST_URI.fullmatch(list_uri)
+            and media_id.startswith("spotify:track:")
+        ):
+            raise HomeAssistantError("context_uri must be the playlist or album of the chosen song")
         data = self._entry.runtime_data
         running = data.start
-        if running is not None and (running.room_id, running.media_id) == (self.room_id, media_id):
+        if running is not None and (running.room_id, running.content) == (self.room_id, (media_id, list_uri)):
             if not running.done.is_set():
                 # A double tap: the same song is already on its way here. One start, one answer.
                 await running.done.wait()
                 if running.error is not None:
                     raise running.error
                 return
-        data.start = start = _Start(data, self.room_id, media_id)
+        data.start = start = _Start(data, self.room_id, media_id, list_uri)
         self._intent += 1
         self._pressed += 1
         try:
@@ -603,9 +616,11 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
             if uri is None:
                 uri = await _search_top_uri(api, media_id, media_type)
             kind = uri.split(":")[1] if uri.count(":") >= 2 else ""
-            self._allowed(
-                "play_track" if kind in ("track", "episode") else "play_context"
-            )
+            list_uri = start.content[1]
+            if kind in ("track", "episode"):
+                self._allowed("play_track")
+            if kind not in ("track", "episode") or list_uri:
+                self._allowed("play_context")
             async with data.start_lock:  # One room choice at a time, so the newest start also decides the room.
                 start.check()
                 catalog = await speakers.aliases()
@@ -616,7 +631,10 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
                 await speakers.move(self.room_id, catalog)
             engine = await speakers.start_identity()
             start.check()
-            content = {"uris": [uri]} if kind in ("track", "episode") else {"context_uri": uri}
+            if list_uri:
+                content = {"context_uri": list_uri, "offset_uri": uri}
+            else:
+                content = {"uris": [uri]} if kind in ("track", "episode") else {"context_uri": uri}
             await api.play(
                 engine,
                 **content,

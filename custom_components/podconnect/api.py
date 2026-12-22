@@ -571,17 +571,20 @@ class SpotifyApi:
         *,
         context_uri: str | None = None,
         uris: list[str] | None = None,
+        offset_uri: str | None = None,
         position_ms: int | None = None,
         execution_guard: Callable[[], bool] | None = None,
         async_execution_guard: Callable[[], Awaitable[None]] | None = None,
         on_send: Callable[[], None] | None = None,
     ) -> None:
-        """PUT /me/player/play (resume, or start a context/uris)."""
+        """PUT /me/player/play (resume, or start a context/uris; offset_uri is the context's first song)."""
         body: dict[str, Any] = {}
         if context_uri:
             body["context_uri"] = context_uri
         if uris:
             body["uris"] = uris
+        if offset_uri:
+            body["offset"] = {"uri": offset_uri}
         if position_ms is not None:
             body["position_ms"] = position_ms
         await self._request(
