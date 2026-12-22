@@ -614,8 +614,12 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
 
         ``extra: {"context_uri": "spotify:playlist:…"}`` (or an album) with a song as the content starts the list at
         that song, so it goes on to the next ones. Without it only the song plays, as before.
+
+        ``extra: {"tell_withdrawn": true}``: a start that a newer press took back ends with the error ``superseded``,
+        for a caller that reports what happened. Everybody else gets no error for what the family did itself.
         """
-        list_uri = (kwargs.get("extra") or {}).get("context_uri")
+        extra = kwargs.get("extra") or {}
+        list_uri = extra.get("context_uri")
         if list_uri is not None and not (
             isinstance(list_uri, str)
             and _LIST_URI.fullmatch(list_uri)
@@ -644,6 +648,7 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
                 await running.done.wait()
                 if running.error is not None:
                     raise running.error
+                self._tell_withdrawn(running, extra)
                 return
         data.start = start
         self._intent += 1
@@ -651,10 +656,10 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
         try:
             await self._start_media(start, media_type, media_id)
         except Exception as err:
-            if not start.wanted and start.sent_at is None:
-                return  # The family changed its mind meanwhile, and nothing was sent.
-            start.error = err
-            raise
+            if start.wanted or start.sent_at is not None:
+                start.error = err
+                raise
+            # The family changed its mind meanwhile, and nothing was sent.
         finally:
             start.done.set()
             if start.wanted and start.sent_at is None:
@@ -663,6 +668,12 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
             # The account observation follows the start soon, not at its next 10 s poll (transport, moves).
             if data.coordinator is not None:
                 data.coordinator.async_request_account_read()
+        self._tell_withdrawn(start, extra)
+
+    def _tell_withdrawn(self, start: _Start, extra: dict) -> None:
+        if extra.get("tell_withdrawn") is True and not start.wanted:
+            withdrawn = HomeAssistantError(f"{self.name or self.room_id}: a newer press took the start back")
+            raise explain(withdrawn, code="superseded", unknown=start.sent_at is not None)
 
     async def _start_media(self, start: _Start, media_type: str, media_id: str) -> None:
         data = self._entry.runtime_data

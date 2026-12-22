@@ -484,6 +484,27 @@ class ProfileTests(World):
         await self.start("spotify:track:" + "B" * 22)
         self.assertEqual(self.sent("play")[-1], ("play", USERS[NORA], USERS[NORA]))
 
+    async def test_a_start_taken_back_during_the_login_says_so_to_who_asks(self):
+        for newer in ("pause", "song"):
+            with self.subTest(newer=newer):
+                self.user, self.music, self.login_gate = USERS[HOME], "playing", asyncio.Event()
+                await self.settled()
+                await self.choose(NORA)
+                self.log.clear()
+                start = asyncio.ensure_future(self.call(
+                    "play_media", "room-alpha", media_content_type="music", media_content_id=SONG,
+                    extra={"tell_withdrawn": True}))
+                await self.until(lambda: self.sent("login"))
+                other = "spotify:track:" + "B" * 22
+                press = asyncio.ensure_future(
+                    self.call("media_pause", "room-alpha") if newer == "pause" else self.start(other))
+                await asyncio.sleep(0.05)
+                self.login_gate.set()
+                self.assertEqual(await self.refused(start), ("superseded", {"outcome": "nothing_happened"}))
+                await press
+                self.assertEqual(self.sent("login", "play"), [("login", USERS[NORA])] + (
+                    [] if newer == "pause" else [("play", USERS[NORA], USERS[NORA])]))
+
     async def test_somebody_who_cannot_be_chosen_is_refused_without_a_call(self):
         self.saved.discard(USERS[NORA])
         await self.data.profiles._name()

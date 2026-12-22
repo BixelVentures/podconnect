@@ -12,6 +12,7 @@ from homeassistant.exceptions import HomeAssistantError
 from custom_components.podconnect.api import SpotifyApi
 
 OLD, SONG, OTHER = ("spotify:track:" + letter * 22 for letter in "ABC")
+TELL = {"tell_withdrawn": True}
 
 
 class RoomStartTests(unittest.IsolatedAsyncioTestCase):
@@ -68,15 +69,15 @@ class RoomStartTests(unittest.IsolatedAsyncioTestCase):
         return [body["room_id"] for method, path, body, _ in self.calls
                 if path == "/api/room-switch" and method == "POST"]
 
-    def start(self, uri, room="room-beta"):
+    def start(self, uri, room="room-beta", **more):
         return asyncio.create_task(
-            self.call("play_media", room, media_content_type="music", media_content_id=uri)
+            self.call("play_media", room, media_content_type="music", media_content_id=uri, **more)
         )
 
-    async def begin(self, uri, room="room-beta", *, until="/api/room-switch"):
+    async def begin(self, uri, room="room-beta", *, until="/api/room-switch", **more):
         """A start that has come as far as ``until``; returns it and what lets it go on."""
         reached, release = self.hold(until)
-        task = self.start(uri, room)
+        task = self.start(uri, room, **more)
         await asyncio.wait_for(reached.wait(), 3)
         return task, release
 
@@ -106,6 +107,47 @@ class RoomStartTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(first, second)
         self.assertEqual(self.plays(), [OTHER])
         self.assertEqual(self.moves()[-1], "room-alpha")
+
+    async def told(self, start):
+        """What a caller who asked to be told hears about a start that somebody took back."""
+        with self.assertRaises(HomeAssistantError) as caught:
+            await start
+        self.assertEqual(caught.exception.translation_domain, "podconnect")
+        return caught.exception.translation_key, caught.exception.translation_placeholders["outcome"]
+
+    async def test_who_asks_is_told_that_the_start_was_taken_back(self):
+        """Chad said that the song had started, though somebody had pressed pause or chosen another."""
+        for newer in ("pause", "song", "another room"):
+            for until, outcome in (("/api/room-switch", "nothing_happened"), ("/spotify/me/player/play", "unknown")):
+                with self.subTest(newer=newer, until=until):
+                    self.calls.clear()
+                    self.held.clear()
+                    start, release = await self.begin(SONG, until=until, extra=TELL)
+                    if newer == "pause":
+                        await self.call("media_pause", "room-beta")
+                        other = None
+                    else:
+                        other = self.start(OTHER, "room-beta" if newer == "song" else "room-alpha")
+                        await asyncio.sleep(0.05)
+                    release.set()
+                    self.assertEqual(await self.told(start), ("superseded", outcome))
+                    if other is not None:
+                        await other
+                    self.assertEqual(self.plays(), ([SONG] if outcome == "unknown" else [])
+                                     + ([OTHER] if other is not None else []))
+
+    async def test_who_asks_is_not_told_about_a_start_that_stood(self):
+        await self.start(SONG, extra=TELL)
+        self.assertEqual(self.plays(), [SONG])
+
+    async def test_two_who_chose_the_same_song_each_hear_what_they_asked_for(self):
+        wall, release = await self.begin(SONG)
+        chad = self.start(SONG, extra=TELL)
+        await asyncio.sleep(0.05)
+        await self.call("media_pause", "room-beta")
+        release.set()
+        await wall  # the person did it themselves: no error
+        self.assertEqual(await self.told(chad), ("superseded", "nothing_happened"))
 
     async def test_a_double_tap_is_one_start(self):
         first, release = await self.begin(SONG, until="/spotify/me/player/play")
