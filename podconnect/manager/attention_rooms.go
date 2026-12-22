@@ -169,8 +169,9 @@ func reconcileRoomDucks(primary *Room, live *glLive, gl glStatus, owners []roomA
 	// Observations made above can only authorize a subsequently NEW action.
 	settled = len(owners) == 0 || owners[0].att.nativeManualReconcile(primary.OwnTone, live)
 	for i, owner := range owners {
-		if !owner.att.nativeReconcile(primary.OwnTone, targets[i], false) {
-			settled = false
+		if !owner.att.nativeReconcile(primary.OwnTone, targets[i], false) &&
+			(owner.roomID == primary.ID || routed == "" || routed == owner.roomID || targets[i] != "") {
+			settled = false // a quiet room whose HomePod is gone holds only itself
 		}
 	}
 	return held, settled

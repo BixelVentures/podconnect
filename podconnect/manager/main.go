@@ -1006,10 +1006,15 @@ func roomBridge(room *Room, tone *boolFlag, live *glLive, att *attention) {
 	capped := false          // this session's fresh-cap already handled (volume settled <= ceiling)
 	prearmNext := time.Now() // throttle for the idle "hold the HomePod output low" safety guard
 	for {
-		owners := roomAttentions(room, att)
+		owners := []roomAttention{}
 		custodySettled := true
-		for _, owner := range owners {
-			custodySettled = owner.att.reconcileCustody() && custodySettled
+		for _, owner := range roomAttentions(room, att) {
+			if owner.att.reconcileCustody() {
+				owners = append(owners, owner)
+			} else if route := spotifyRouteRoomID(live.Get(), loadRooms()); owner.roomID == room.ID ||
+				route == "" || route == owner.roomID {
+				custodySettled = false
+			} // else a HomePod that is gone holds only its own room; its journal is tried again next tick
 		}
 		if !custodySettled {
 			time.Sleep(200 * time.Millisecond)
