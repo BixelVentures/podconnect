@@ -6,7 +6,7 @@ import logging
 import pathlib
 import re
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import test_room_player as rooms
 import test_targets as fixture
@@ -14,10 +14,12 @@ from aiohttp import web
 from homeassistant.config_entries import SOURCE_REAUTH, SOURCE_USER, ConfigEntry, ConfigEntryDisabler, ConfigEntryState
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry
 
-from custom_components.podconnect import config_flow, profiles
+from custom_components.podconnect import config_flow, media_player, profiles
 from custom_components.podconnect.api import ProfileRefused, SpotifyApiError
 from custom_components.podconnect.config_flow import PodConnectFlowHandler
+from custom_components.podconnect.speaker_rules import row_account
 
 HOME, NORA, EMIL = "account-alpha", "entry-nora", "entry-emil"
 USERS = {HOME: "user-home", NORA: "user-nora", EMIL: "user-emil"}
@@ -154,7 +156,8 @@ class World(unittest.IsolatedAsyncioTestCase):
             return web.json_response({"ok": True, "source": "spotify"})
         if path == "/api/room-switch" and method == "POST":
             self.log.append(("room", body["room_id"]))
-            return web.json_response({"accepted_local": True, "binding": {
+            idle = {"idle_only": True} if body.get("idle_only") else {}
+            return web.json_response({"accepted_local": True, **idle, "binding": {
                 "ready": True, "incarnation": "fixture-incarnation", "registry": "fixture-registry",
                 "room_id": body["room_id"]}})
         if path.startswith("/spotify/"):
@@ -178,7 +181,8 @@ class World(unittest.IsolatedAsyncioTestCase):
             self.log.append(("play", user, self.user))
             return web.Response(status=204)
         if path == "/spotify/me/player/devices":
-            return web.json_response({"devices": []})
+            return web.json_response({"devices": [
+                {"id": ENGINE, "name": "x", "is_active": True, "is_restricted": False, "volume_percent": 5}]})
         self.log.append(("list", user))
         return web.json_response({"items": []})
 
@@ -193,8 +197,10 @@ class World(unittest.IsolatedAsyncioTestCase):
                 "saved": sorted(sha(user) for user in self.saved)}
 
     async def engine_login(self, digest):
-        user = next(user for user in USERS.values() if sha(user) == digest)
+        user = next((user for user in USERS.values() if sha(user) == digest), None)
         self.log.append(("login", user))
+        if user is None:
+            return web.json_response({"error": "login_missing"}, status=409)
         if self.login_gate is not None:
             await self.login_gate.wait()
         if self.login == "lost":
@@ -225,6 +231,61 @@ class OneAccountTests(World):
         self.speakers_down = False
         await self.settled()
         self.assertEqual(self.lists, [])
+
+    async def test_nobody_is_added_until_the_speaker_has_shown_that_it_knows_the_home(self):
+        self.user = "a-name-that-is-not-the-id"
+        await self.settled()
+        flow = PodConnectFlowHandler()
+        flow.hass, flow.context, flow.handler = self.hass, {"source": SOURCE_USER}, "podconnect"
+        self.assertEqual((await flow.async_step_user())["reason"], "home_not_confirmed")
+        with patch.object(config_flow, "async_get_clientsession", return_value=Me(200, {"id": USERS[NORA]})):
+            result = await flow.async_oauth_create_entry({"token": {"access_token": "x"}})
+        self.assertEqual(result["reason"], "home_not_confirmed")
+        self.user = USERS[HOME]
+        await self.settled()
+        self.assertNotEqual((await flow.async_step_user()).get("reason"), "home_not_confirmed")
+
+    async def add_login(self, user):
+        flow = PodConnectFlowHandler()
+        flow.hass, flow.context, flow.handler = self.hass, {"source": SOURCE_USER}, "podconnect"
+        flow.flow_id = "flow"
+        with patch.object(config_flow, "async_get_clientsession", return_value=Me(200, {"id": user})):
+            return await flow.async_oauth_create_entry(
+                {"auth_implementation": "podconnect", "token": {"access_token": "x"}})
+
+    async def test_a_name_the_speaker_may_spell_otherwise_is_not_added(self):
+        for user in ("Nora", "nør", "nora%20x", "nora x", "nora\n", ""):
+            with self.subTest(user=user):
+                result = await self.add_login(user)
+                self.assertEqual((result["type"], result.get("reason")),
+                                 (FlowResultType.ABORT, "user_name_unsupported"))
+        for user in ("31k7x9q2m4v8z6b1c5n3", "1123456789", "first.last_1-x"):
+            with self.subTest(user=user):
+                result = await self.add_login(user)
+                self.assertEqual((result["type"], result["data"]["home_entry_id"]), (FlowResultType.CREATE_ENTRY, HOME))
+
+    async def test_only_an_added_person_needs_such_a_name(self):
+        self.hass.config_entries.async_update_entry(self.home, options={})  # No speakers here: an account of its own.
+        await self.hass.async_block_till_done()
+        result = await self.add_login("Nora")
+        self.assertEqual((result["type"], result["version"]), (FlowResultType.CREATE_ENTRY, 1))
+        self.assertNotIn("home_entry_id", result["data"])
+
+    async def test_somebody_who_is_here_can_log_in_again_whatever_the_name(self):
+        await self.add(NORA)
+        for entry_id in (HOME, NORA):
+            entry = self.hass.config_entries.async_get_entry(entry_id)
+            self.hass.config_entries.async_update_entry(entry, unique_id="Nør-" + entry_id)
+            entry.async_start_reauth(self.hass)
+            await self.hass.async_block_till_done()
+            flow_id = next(iter(entry.async_get_active_flows(self.hass, {SOURCE_REAUTH})))["flow_id"]
+            flow = self.hass.config_entries.flow._progress[flow_id]
+            me = Me(200, {"id": "Nør-" + entry_id})
+            with patch.object(config_flow, "async_get_clientsession", return_value=me):
+                result = await flow.async_oauth_create_entry(
+                    {"auth_implementation": "podconnect", "token": dict(entry.data["token"])})
+            self.assertEqual(result["reason"], "reauth_successful")
+            await self.hass.async_block_till_done()
 
     async def test_the_second_login_becomes_a_person_of_the_home(self):
         home = dict(self.home.data)
@@ -274,7 +335,8 @@ class ProfileTests(World):
         self.assertIs(nora.state, ConfigEntryState.LOADED)
         self.assertFalse(nora.runtime_data.active)
         self.assertEqual([s for s in self.hass.states.async_entity_ids() if "nora" in s], [])
-        self.assertEqual(self.wall("chosen", "playing", "phase", "reason", "loan_until"), (HOME, HOME, "ready", None, None))
+        self.assertEqual(self.wall("chosen", "playing", "phase", "reason", "loan_until"),
+                         (HOME, HOME, "ready", None, None))
         self.assertEqual([(p["id"], p["home"], p["name"], p["state"]) for p in self.wall()["profiles"]], [
             (HOME, True, "Account Alpha", "ready"), (NORA, False, "Nora", "ready"), (EMIL, False, "Emil", "ready")])
         self.assertEqual(self.lists[-1], {"accounts": [sha(USERS[p]) for p in (HOME, NORA, EMIL)]})
@@ -350,8 +412,9 @@ class ProfileTests(World):
                 await self.choose(HOME)
 
     async def test_a_change_that_fails_says_why_and_nothing_else_happens(self):
-        for error, reason in (("login_rejected", "needs_phone"), ("login_timeout", "timeout"), ("login_failed", "failed"),
-                              ("talk_in_progress", "talk_in_progress"), ("login_superseded", "superseded")):
+        for error, reason in (("login_rejected", "needs_phone"), ("login_timeout", "timeout"),
+                              ("login_failed", "failed"), ("talk_in_progress", "talk_in_progress"),
+                              ("login_superseded", "superseded")):
             with self.subTest(error=error):
                 self.log.clear()
                 self.saved = set(USERS.values())
@@ -389,6 +452,37 @@ class ProfileTests(World):
         self.assertEqual((second["ok"], again["ok"], second["playing"]), (True, True, EMIL))
         self.assertEqual(len(self.sent("login")), 2)
         self.assertFalse(self.data.start_lock.locked())
+
+    async def test_an_older_press_that_waited_does_not_replace_the_newer_when_music_begins(self):
+        async with self.data.start_lock:
+            first = asyncio.ensure_future(self.choose(NORA))
+            await self.until(lambda: self.wall("chosen") == (NORA,))
+            second = asyncio.ensure_future(self.choose(EMIL))
+            await self.until(lambda: self.wall("chosen") == (EMIL,))
+            self.music = "playing"
+            await self.data.rooms.async_refresh()
+        first, second = await first, await second
+        self.assertEqual((first["ok"], first["reason"]), (False, "superseded"))
+        self.assertEqual((second["ok"], second["phase"], second["chosen"]), (True, "next_start", EMIL))
+        self.assertEqual(self.wall("chosen", "playing", "phase"), (EMIL, HOME, "next_start"))
+        self.assertEqual(self.sent("login"), [])
+
+    async def test_a_choice_made_while_a_start_logs_in_somebody_else_stands(self):
+        await self.choose(EMIL)
+        self.music = "paused"
+        await self.settled()
+        await self.choose(HOME)
+        self.login_gate = asyncio.Event()
+        start = asyncio.ensure_future(self.start())
+        await self.until(lambda: ("login", USERS[HOME]) in self.log)
+        self.assertEqual((await self.choose(NORA))["chosen"], NORA)
+        self.login_gate.set()
+        await start
+        await self.settled()
+        self.assertEqual(self.sent("play"), [("play", USERS[HOME], USERS[HOME])])
+        self.assertEqual(self.wall("chosen", "playing"), (NORA, HOME))
+        await self.start("spotify:track:" + "B" * 22)
+        self.assertEqual(self.sent("play")[-1], ("play", USERS[NORA], USERS[NORA]))
 
     async def test_somebody_who_cannot_be_chosen_is_refused_without_a_call(self):
         self.saved.discard(USERS[NORA])
@@ -471,6 +565,17 @@ class ProfileTests(World):
         self.assertEqual((await self.refused(self.call("media_play", "room-alpha")))[0], "profile_plays_elsewhere")
         self.assertEqual(self.sent("control"), [])
 
+    async def test_moving_a_phones_music_here_asks_before_the_room_is_changed(self):
+        self.phones[USERS[HOME]] = self.player("phone")
+        await self.data.coordinator.async_refresh()
+        await self.settled()
+        self.log.clear()
+        move = {"config_entry_id": HOME, "kind": "configured_alias", "target_id": "room-beta"}
+        code, details = await self.refused(self.hass.services.async_call(
+            "podconnect", "move_playback", move, blocking=True, return_response=True))
+        self.assertEqual((code, details["outcome"]), ("profile_plays_elsewhere", "nothing_happened"))
+        self.assertEqual(self.sent("room", "play"), [])
+
     async def test_a_pause_during_the_last_look_wins(self):
         self.player_gate = asyncio.Event()
         start = asyncio.ensure_future(self.start())
@@ -479,6 +584,39 @@ class ProfileTests(World):
         self.player_gate.set()
         await start
         self.assertEqual(self.sent("play"), [])
+
+    async def test_the_engine_entity_logs_in_only_for_a_song_it_can_play(self):
+        engine = entity_registry.async_get(self.hass).async_get_entity_id(
+            "media_player", "podconnect", f"{HOME}_{ENGINE}")
+
+        async def play(what):
+            await self.hass.services.async_call("media_player", "play_media", {
+                "entity_id": engine, "media_content_type": "music", "media_content_id": what}, blocking=True)
+
+        self.music = "paused"
+        await self.settled()
+        await self.choose(NORA)
+        self.log.clear()
+        with self.assertRaises(HomeAssistantError):
+            await play("no such song")
+        self.assertEqual(self.sent("login"), [])
+        self.assertEqual((self.music, self.sent("list")), ("paused", [("list", USERS[NORA])]))
+        # What Speakers does with the start itself is test_media_player_native_owner's.
+        ready = patch.object(media_player, "start_guards", return_value=(lambda: True, AsyncMock()))
+        owners = []
+
+        async def native(_uri, source):
+            coordinator = self.data.coordinator
+            owners.append((source[2] is self.data.profiles.account(NORA).api,
+                           source[7:9] == (coordinator.owner_epoch, coordinator.poll_sequence),
+                           self.data.observations.playback(HOME)["ok"]))
+            return False
+
+        with ready, patch.object(media_player.PodConnectMediaPlayer, "_native_selected_content", side_effect=native):
+            await play(SONG)
+        self.assertEqual(self.sent("login"), [("login", USERS[NORA])])
+        self.assertEqual(owners, [(True, True, True)])  # offered with Nora's login and a fresh look at her account
+        self.assertEqual(self.sent("play"), [("play", USERS[NORA], USERS[NORA])])
 
     # --- the engine is the truth ---
     async def test_a_start_whose_login_fails_leaves_the_old_music(self):
@@ -529,17 +667,50 @@ class ProfileTests(World):
         self.assertEqual(self.sent("login", "play"), [("login", USERS[HOME]), ("play", USERS[HOME], USERS[HOME])])
 
     async def test_a_rooms_answer_from_before_the_login_does_not_undo_it(self):
-        self.rooms_gate = asyncio.Event()
-        old = asyncio.ensure_future(self.data.speakers.rooms_read())
+        self.rooms_gate = gate = asyncio.Event()
+        old = asyncio.ensure_future(self.data.rooms.async_refresh())
         await asyncio.sleep(0.05)
-        self.rooms_gate, gate = None, self.rooms_gate
-        status = self.data.rooms
-        answers = status._login_answers
+        self.rooms_gate = None
         await self.choose(NORA)
         gate.set()
-        rows, _ = await old
-        status.async_set_updated_data(status._publish({}, rows, None, answers))
+        await old
         self.assertEqual(self.wall("playing"), (NORA,))
+
+    async def test_the_song_a_login_ends_is_never_shown_as_a_strangers(self):
+        seen = []
+
+        def note(event):
+            state = event.data["new_state"]
+            if state.entity_id == self.entity_id("room-alpha"):
+                seen.append((state.attributes["podconnect_account"], state.attributes.get("media_content_id")))
+
+        self.music = "playing"
+        await self.settled()
+        await self.choose(NORA)
+        stop = self.hass.bus.async_listen("state_changed", note)
+        await self.start("spotify:track:" + "B" * 22)
+        await self.settled()
+        stop()
+        self.assertEqual(self.sent("play"), [("play", USERS[NORA], USERS[NORA])])
+        self.assertTrue(seen)
+        self.assertNotIn("other", [account for account, _ in seen])
+        self.assertEqual(seen[-1], ("unknown", None))
+        # A row read before the engine's account changed: one of us, never a stranger.
+        row = {"source": "spotify", "account_sha256": sha(USERS[HOME])}
+        self.assertEqual(row_account(self.home, row), "unknown")
+        self.assertEqual(row_account(self.home, {**row, "account_sha256": sha("somebody")}), "other")
+
+    async def test_the_same_song_as_somebody_else_is_a_new_start(self):
+        self.player_gate = asyncio.Event()
+        first = asyncio.ensure_future(self.start())
+        await self.until(lambda: self.sent("read"))
+        await self.choose(NORA)
+        second = asyncio.ensure_future(self.start())
+        await asyncio.sleep(0.05)
+        self.player_gate.set()
+        await first
+        await second
+        self.assertEqual(self.sent("play"), [("play", USERS[NORA], USERS[NORA])])
 
     async def test_a_read_of_the_last_account_is_never_shown_as_the_next(self):
         coordinator = self.data.coordinator
@@ -672,6 +843,85 @@ class ProfileTests(World):
         await self.hass.config_entries.async_reload(HOME)
         await self.settled()
         self.assertEqual(len(self.lists), 1)
+
+    async def test_somebody_who_leaves_while_the_speaker_is_away_is_off_it_when_it_is_back(self):
+        await self.choose(NORA)
+        self.speakers_down = True
+        await self.settled()
+        await self.hass.config_entries.async_remove(NORA)
+        await self.settled()
+        self.assertEqual(self.sent("login"), [("login", USERS[NORA])])
+        self.speakers_down = False
+        await self.settled()
+        await self.settled()
+        self.assertEqual(self.sent("login")[1:], [("login", USERS[HOME])])
+        self.assertEqual(self.wall("chosen", "playing"), (HOME, HOME))
+        self.assertEqual(self.lists[-1]["forget"], [sha(USERS[NORA])])
+
+    async def leave_during(self, change):
+        self.log.clear()
+        self.login_gate = asyncio.Event()
+        change = asyncio.ensure_future(change)
+        await self.until(lambda: self.sent("login"))
+        await self.hass.config_entries.async_remove(NORA)
+        await asyncio.sleep(0.1)
+        self.login_gate.set()
+        answer = await change
+        await self.settled()
+        self.assertEqual(self.sent("login"), [("login", USERS[EMIL])])
+        self.assertEqual(self.wall("chosen", "playing"), (EMIL, EMIL))
+        self.assertEqual(self.lists[-1]["forget"], [sha(USERS[NORA])])
+        return answer
+
+    async def test_somebody_who_leaves_does_not_undo_a_press_on_its_way(self):
+        await self.choose(NORA)
+        self.assertTrue((await self.leave_during(self.choose(EMIL)))["ok"])
+
+    async def test_somebody_who_leaves_does_not_undo_a_start_on_its_way(self):
+        await self.choose(NORA)
+        self.music = "paused"
+        await self.settled()
+        await self.choose(EMIL)
+        await self.leave_during(self.start())
+        self.assertEqual(self.sent("play"), [("play", USERS[EMIL], USERS[EMIL])])
+
+    async def restart(self, meanwhile=None):
+        await self.hass.config_entries.async_unload(HOME)
+        if meanwhile:
+            meanwhile()
+        await self.hass.config_entries.async_setup(HOME)
+        await self.settled()
+
+    async def test_somebody_who_left_while_the_speaker_was_away_is_off_it_after_a_restart(self):
+        await self.choose(NORA)
+        self.speakers_down = True
+        await self.settled()
+        await self.hass.config_entries.async_remove(NORA)
+        await self.settled()
+        self.log.clear()
+        await self.restart(lambda: setattr(self, "speakers_down", False))
+        await self.settled()
+        self.assertEqual(self.sent("login"), [("login", USERS[HOME])])
+        self.assertEqual(self.wall("chosen", "playing"), (HOME, HOME))
+        self.assertEqual(self.lists[-1]["forget"], [sha(USERS[NORA])])
+
+    async def test_a_loan_has_half_an_hour_after_a_restart(self):
+        await self.choose(NORA)
+        self.lists.clear()
+        await self.restart()
+        self.assertEqual(self.wall("chosen", "playing"), (NORA, NORA))
+        self.assertAlmostEqual(self.data.profiles._loan_timer.when() - self.hass.loop.time(), 1800, delta=5)
+        self.assertEqual(len(self.lists), 1)  # The people of the home are told once per start.
+
+    async def test_somebody_who_was_turned_off_first_is_forgotten_too(self):
+        await self.hass.config_entries.async_set_disabled_by(NORA, ConfigEntryDisabler.USER)
+        await self.hass.config_entries.async_reload(HOME)
+        await self.settled()
+        self.lists.clear()
+        await self.hass.config_entries.async_remove(NORA)
+        await self.settled()
+        self.assertEqual(self.lists, [{"accounts": [sha(USERS[HOME]), sha(USERS[EMIL])],
+                                       "forget": [sha(USERS[NORA])]}])
 
     async def test_somebody_who_is_turned_off_keeps_the_login(self):
         await self.hass.config_entries.async_set_disabled_by(NORA, ConfigEntryDisabler.USER)

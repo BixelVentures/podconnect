@@ -896,21 +896,23 @@ class PodConnectMediaPlayer(
         from .observations import current
 
         data = current(self.coordinator.hass, self._entry_id)
-        if (profiles := getattr(data, "profiles", None)) is not None:
-            await profiles.login_for_chosen()
         coordinator = self.coordinator
-        source = (
-            data,
-            coordinator,
-            self.coordinator.api,
-            data.speakers,
-            data.commands,
-            self.coordinator.config_entry,
-            self._device_id,
-            coordinator.owner_epoch,
-            coordinator.poll_sequence,
-            (data.session, data.observations, data.api._session, data.api._web),
-        )
+
+        def owner():
+            return (
+                data,
+                coordinator,
+                self.coordinator.api,
+                data.speakers,
+                data.commands,
+                self.coordinator.config_entry,
+                self._device_id,
+                coordinator.owner_epoch,
+                coordinator.poll_sequence,
+                (data.session, data.observations, data.api._session, data.api._web),
+            )
+
+        source = owner()
         if not media_id.startswith("spotify:"):
             query = media_id
             media_id = await self._search_top_uri(query, media_type) or ""
@@ -921,6 +923,10 @@ class PodConnectMediaPlayer(
             if media_id.startswith(("spotify:track:", "spotify:episode:"))
             else "play_context"
         )
+        # Only now: an unknown song or a rule must not cost the music that plays.
+        if (profiles := getattr(data, "profiles", None)) is not None and await profiles.login_for_chosen():
+            await coordinator.async_refresh()  # Every start needs an observation of the account it plays with.
+            source = owner()
         if await self._native_selected_content(media_id, source):
             return
         if media_id.startswith(("spotify:track:", "spotify:episode:")):

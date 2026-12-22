@@ -33,7 +33,7 @@ from .accounts import account_id, library_api
 from .api import ProfileRefused, SpotifyApiError
 from .const import DOMAIN, LOGGER
 from .reasons import NOT_SENT, explain, may_have_acted
-from .speaker_rules import enforce, room_account
+from .speaker_rules import enforce, room_account, row_account
 from .speakers import SpeakersError
 
 _LOGGER = logging.getLogger(__name__)
@@ -93,6 +93,10 @@ class _Start:
         self.replaced: set = {None}  # what the account's rooms played when it was sent
         self.done = asyncio.Event()
         self.error: Exception | None = None
+
+    @property
+    def press(self) -> tuple:
+        return self.room_id, self.content, self.account
 
     @property
     def wanted(self) -> bool:
@@ -192,34 +196,31 @@ class RoomStatus(DataUpdateCoordinator[dict[str, dict]]):
         return (self.revisions if counts is None else counts).get(room_id, self._commands_base)
 
     async def _async_update_data(self) -> dict[str, dict]:
-        issued, answers = dict(self._commands), self._login_answers
-        try:
-            rows, revision = await self.speakers.rooms_read()
-        except SpeakersError as err:
-            raise UpdateFailed(str(err)) from err
-        data = self._publish(issued, rows, revision, answers)
+        answers = None
+        while answers != self._login_answers:  # Rows from before a change of login are over: read them again.
+            issued, answers = dict(self._commands), self._login_answers
+            try:
+                rows, revision = await self.speakers.rooms_read()
+            except SpeakersError as err:
+                raise UpdateFailed(str(err)) from err
+        data = self._publish(issued, rows, revision)
         self._follow_events()
         return data
 
     @property
-    def _login_answers(self) -> int:
-        profiles = getattr(getattr(self.config_entry, "runtime_data", None), "profiles", None)
-        return 0 if profiles is None else profiles.answers
+    def _profiles(self):
+        return getattr(getattr(self.config_entry, "runtime_data", None), "profiles", None)
 
-    def _publish(
-        self, issued: dict[str, int], rows: list[dict], revision: str | None, answers: int
-    ) -> dict[str, dict]:
+    @property
+    def _login_answers(self) -> int:
+        return 0 if self._profiles is None else self._profiles.answers
+
+    def _publish(self, issued: dict[str, int], rows: list[dict], revision: str | None) -> dict[str, dict]:
         self.read_at = dt_util.utcnow()
         self.revisions = issued
-        profiles = getattr(getattr(self.config_entry, "runtime_data", None), "profiles", None)
-        if answers == self._login_answers:
-            self._rooms_revision = revision
-            if profiles is not None:
-                profiles.follow(rows)
-        elif self._rooms_revision is None or revision is None:
-            # Read while the speaker changed login, so it may still name the last one: the next read decides. With
-            # events that read waits from the revision before this one, and is answered at once.
-            self._rooms_revision = revision
+        self._rooms_revision = revision
+        if self._profiles is not None:
+            self._profiles.follow(rows)
         self._follow_account(rows)
         return {row["id"]: row for row in rows}
 
@@ -250,13 +251,13 @@ class RoomStatus(DataUpdateCoordinator[dict[str, dict]]):
                 if self.hass.loop.time() - started < 1:
                     await asyncio.sleep(1)  # A quiet wait lasts ~20 s; never a hot loop on a broken server.
                 continue
-            if self.revisions is not published:
+            if self.revisions is not published or answers != self._login_answers:
                 # A direct read published a full snapshot during this wait. Its revision is a hash,
                 # not an ordered counter. Wait from it again so a delayed reply cannot undo a move
                 # or a volume change; Speakers returns any still-new change on that next read.
                 continue
             rows, revision = reply
-            self.async_set_updated_data(self._publish(issued, rows, revision, answers))
+            self.async_set_updated_data(self._publish(issued, rows, revision))
         self.update_interval = ROOM_POLL
         if not self.hass.is_stopping:
             self._schedule_refresh()
@@ -463,7 +464,7 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
             **attributes,
             "podconnect_source": row.get("source") or None,
             **({"podconnect_profiles": profiles} if profiles is not None else {}),
-            "podconnect_account": room_account(row, account_id(self._entry)),
+            "podconnect_account": row_account(self._entry, row),
             # Grows when a read began after a command Speakers answered for this room (RoomStatus.acknowledge).
             "podconnect_revision": self.coordinator.revision_of(self.room_id),
         }
@@ -636,15 +637,15 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
         if not song or list_uri:
             self._allowed("play_context")
         data = self._entry.runtime_data
-        running = data.start
-        if running is not None and (running.room_id, running.content) == (self.room_id, (media_id, list_uri)):
+        running, start = data.start, _Start(data, self.room_id, media_id, list_uri)
+        if running is not None and running.press == start.press:
             if not running.done.is_set():
                 # A double tap: the same song is already on its way here. One start, one answer.
                 await running.done.wait()
                 if running.error is not None:
                     raise running.error
                 return
-        data.start = start = _Start(data, self.room_id, media_id, list_uri)
+        data.start = start
         self._intent += 1
         self._pressed += 1
         try:

@@ -59,6 +59,12 @@ _REFUSED = {
 }
 
 
+def home_confirmed(home) -> bool:
+    """Whether another person can be added: the speaker must first have shown that it knows the home's own account."""
+    profiles = getattr(getattr(home, "runtime_data", None), "profiles", None)
+    return profiles is not None and profiles.home_confirmed
+
+
 def is_profile(entry) -> bool:
     return PROFILE_OF in entry.data
 
@@ -167,7 +173,7 @@ class Profiles:
         self._loan_timer = None
         self._loan_left: float | None = None
         self._loan_until = None
-        self._speakers_ok = True
+        self._speakers_ok = False  # Until the first rooms: only then is it known whose login the speaker has.
 
     # --- who ---
     @property
@@ -192,7 +198,16 @@ class Profiles:
     def account(self, profile_id: str) -> Account:
         return self._accounts.get(profile_id, self._home)
 
-    def _of_ours(self, digest: str) -> str:
+    def knows(self, digest: str | None) -> bool:
+        return self._of_ours(digest) != GUEST
+
+    @property
+    def home_confirmed(self) -> bool:
+        """The engine has said it is logged in as one of us. An account whose user name there is not its id would be
+        taken for a guest in its own home."""
+        return self.knows(self._digest)
+
+    def _of_ours(self, digest: str | None) -> str:
         return next((a.id for a in self._accounts.values() if _hash(a.entry) == digest), GUEST)
 
     def state(self, account: Account) -> str:
@@ -381,10 +396,9 @@ class Profiles:
                     self._open = None
                 else:
                     self._fail(account.id, reason)
-                self.publish()
         if self._press != mine:
             return SUPERSEDED
-        await self._data.rooms.async_refresh()
+        await self._data.rooms.async_refresh()  # The rows from before the login are over; this also shows the rest.
         return reason
 
     @asynccontextmanager
@@ -455,15 +469,17 @@ class Profiles:
                 code="profile_login_failed",
                 unknown=reason == UNKNOWN,
             )
-        start.logged_in = True
-        self._open = None
-        self.publish()
+        start.logged_in = True  # `_resolve` has closed the choice this login answers; one made meanwhile stands.
+        await self._data.rooms.async_refresh()  # The song the login ended is not shown as somebody else's.
+        start.check()
 
-    async def login_for_chosen(self) -> None:
-        """The same, for a start that does not go through a room (the hidden engine entity)."""
-        if self.on and self.supported and self.playing != self.chosen:
-            async with self._data.start_lock:
-                await self.login_for(_EngineStart(self.chosen))
+    async def login_for_chosen(self) -> bool:
+        """The same, for a start that does not go through a room (the hidden engine entity). Whether it logged in."""
+        if not self.on or not self.supported or self.playing == self.chosen:
+            return False
+        async with self._data.start_lock:
+            await self.login_for(_EngineStart(self.chosen))
+        return True
 
     # --- the engine's login ---
     async def _login(self, account: Account, wanted) -> str | None:
@@ -545,8 +561,6 @@ class Profiles:
         stored = await self._store.async_load()
         told = stored.get("told") if isinstance(stored, dict) else None
         self._told = told if isinstance(told, list) else []
-        if self._to_tell():
-            self._name_soon()
 
     def _profile_entries(self) -> list:
         return [
@@ -597,21 +611,19 @@ class Profiles:
     async def remove(self, entry_id: str) -> None:
         """A person left the home: Huset is back on the speaker, and their login is deleted there."""
         account = self._accounts.pop(entry_id, None)
-        if account is None:
+        if account is None:  # Turned off before the home was loaded: only the speaker still knows them.
+            if self._to_tell():
+                await self._name()
             return
         if self._trying is not None and self._trying[0] == entry_id:
             self._press += 1
             self._trying = None
         if self._open == entry_id:
             self._open = None
-        on_the_speaker = self._digest == _hash(account.entry)
         account.api.own_engine = None
         self._guard()
         self._resolve()
         self.publish()
-        if on_the_speaker:
-            async with self._turn():
-                await self._login(self._home, lambda: True)
         await self._name()
 
     def _name_soon(self) -> None:
@@ -621,6 +633,11 @@ class Profiles:
         """Everybody who belongs to the home, Huset first; also a person whose entry is disabled for now."""
         return list(dict.fromkeys(_hash(entry) for entry in (self._entry, *self._profile_entries())))
 
+    def _gone(self) -> list[str]:
+        """Those Speakers was told of who have left the home."""
+        family = self._family()
+        return [digest for digest in self._told if digest not in family]
+
     def _to_tell(self) -> bool:
         """A home that never had more than one account has nothing to say."""
         return len(family := self._family()) > 1 or self._told not in ([], family)
@@ -628,9 +645,13 @@ class Profiles:
     async def _name(self) -> None:
         """Tell Speakers who belongs to the home, and whose saved login to delete: those it knew who have left."""
         async with self._telling:
+            if self._gone():
+                async with self._data.start_lock:  # A press or a start on its way decides first who is on the speaker.
+                    if self._digest in self._gone():
+                        await self._login(self._home, lambda: True)
             family = self._family()
             try:
-                reply = await self._data.speakers.name_accounts(family, [h for h in self._told if h not in family])
+                reply = await self._data.speakers.name_accounts(family, self._gone())
             except SpeakersError as err:
                 if err.reason != "unsupported":
                     return  # Told again when Speakers is back, or at the next start.
