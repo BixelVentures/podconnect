@@ -185,7 +185,9 @@ type radioPlayer struct {
 	order    []string
 	up       bool
 
-	unanswered int // reads in a row without an answer while the radio plays; only watch's loop
+	unanswered     int       // reads in a row without an answer while the radio plays; only watch's loop
+	crashed        bool      // the player process ended while the radio played; guarded by mu
+	crashResumedAt time.Time // when a station last went on after that; only watch's loop
 }
 
 var radioOwner = newRadioPlayer(radioPlayerConfig{})
@@ -291,6 +293,8 @@ func (p *radioPlayer) reachable(ctx context.Context) bool {
 // watch notices when the radio stopped on its own (stream ended, HomePod taken
 // by another sender) and then lets go of the speaker. It is one bounded read
 // while radio plays and changes nothing otherwise.
+// When the player itself died, the new one plays the same station on, at most
+// once per crashResumeRest.
 func (p *radioPlayer) watch(ctx context.Context) {
 	p.mu.Lock()
 	playing := p.state.State == "playing" && p.state.SourceKind == "radio" && !p.pending
@@ -298,7 +302,20 @@ func (p *radioPlayer) watch(ctx context.Context) {
 	status, err := p.player(ctx)
 	p.mu.Lock()
 	p.up = err == nil
+	crashed := p.crashed && playing
+	if !playing || err == nil && status.State == "play" {
+		p.crashed = false // over, or the family's own new start plays already
+	}
+	target, newer := p.state.TargetID, p.newer
 	p.mu.Unlock()
+	room := roomByIDIn(p.rooms(), target)
+	if crashed && err == nil && status.State != "play" {
+		// The new player needs a moment to find the speaker again.
+		outputs, _ := p.playerOutputs(ctx)
+		if _, found := radioOutputFor(outputs, room); !found {
+			err = errRadioUnavailable
+		}
+	}
 	if err == nil || !playing {
 		p.unanswered = 0
 	} else {
@@ -313,9 +330,20 @@ func (p *radioPlayer) watch(ctx context.Context) {
 	}
 	defer p.op.Unlock()
 	p.mu.Lock()
-	still := p.state.State == "playing" && p.state.SourceKind == "radio"
+	before := p.state
+	p.crashed = false
 	p.mu.Unlock()
-	if !still {
+	if before.State != "playing" || before.SourceKind != "radio" || replaced(newer) {
+		return // a newer command decides
+	}
+	if crashed && err == nil && time.Since(p.crashResumedAt) > crashResumeRest {
+		p.crashResumedAt = time.Now()
+		log.Printf("radio: the player crashed; the station goes on")
+		start, cancel := context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+		again := radioCommand{Action: "start", StationID: before.StationID}
+		_ = p.apply(start, again, room, before, newer)
+		roomsChanged.signal()
 		return
 	}
 	log.Printf("radio: playback ended by the speaker or stream; releasing the speaker")
@@ -543,6 +571,9 @@ func (p *radioPlayer) runProcess(ctx context.Context) error {
 		} else {
 			_ = cmd.Wait()
 			if ctx.Err() == nil {
+				p.mu.Lock()
+				p.crashed = p.state.State == "playing" && p.state.SourceKind == "radio"
+				p.mu.Unlock()
 				log.Printf("radio: player exited; restarting")
 			}
 		}

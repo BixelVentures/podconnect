@@ -17,13 +17,14 @@ import (
 
 // fakeRadioPlayer is an OwnTone JSON API stand-in for the radio player.
 type fakeRadioPlayer struct {
-	mu        sync.Mutex
-	state     string // "stop" | "play"
-	selected  []string
-	volumes   map[string]int
-	requests  []string
-	neverPlay bool
-	queue     []string
+	mu           sync.Mutex
+	state        string // "stop" | "play"
+	selected     []string
+	volumes      map[string]int
+	requests     []string
+	neverPlay    bool
+	undiscovered bool // a fresh player has not found its speakers yet
+	queue        []string
 }
 
 func (f *fakeRadioPlayer) handler(t *testing.T) http.Handler {
@@ -37,6 +38,9 @@ func (f *fakeRadioPlayer) handler(t *testing.T) http.Handler {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/outputs":
 			outputs := []map[string]any{}
 			for _, row := range []struct{ id, name string }{{"101", "Køkken HomePod"}, {"107", "Fridas HomePod"}} {
+				if f.undiscovered {
+					break
+				}
 				selected := false
 				for _, id := range f.selected {
 					selected = selected || id == row.id
