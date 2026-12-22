@@ -1,3 +1,7 @@
+## Control 0.10.68 — En fortrudt sang meldes ikke som startet
+
+- Fortryder nogen en sang, mens højttaleren skifter Spotify-profil, får PodVoice det at vide. Chad siger ikke længere, at den startede. Speakers er uændret.
+
 ## Speakers 0.26.142 / Control 0.10.67 — Skift Spotify-profil, og musik, der holder
 
 - Familien kan vælge, hvis Spotify musikken spiller fra. Højttaleren husker hver persons login og går tilbage til Huset, når musikken har været stille i en halv time. Er en person i gang på sin egen telefon, startes intet, og musikken på telefonen bliver ved.
