@@ -174,6 +174,15 @@ class RoomStartTests(unittest.IsolatedAsyncioTestCase):
                                 extra={"context_uri": context})
         self.assertEqual((self.plays(), self.moves()), ([], []))
 
+    async def test_a_start_on_its_way_is_not_sent_after_a_restart_of_podconnect(self):
+        start, release = await self.begin(SONG)
+        entry = self.hass.config_entries.async_get_entry("account-alpha")
+        reload = asyncio.create_task(self.hass.config_entries.async_reload(entry.entry_id))
+        await asyncio.sleep(0.2)
+        release.set()
+        await asyncio.gather(start, reload, return_exceptions=True)
+        self.assertEqual(self.plays(), [])
+
     async def test_a_start_without_an_answer_is_unknown_and_never_sent_again(self):
         self.hold("/spotify/me/player/play")
         with patch.object(SpotifyApi, "ANSWER_BUDGET_S", 0.3):

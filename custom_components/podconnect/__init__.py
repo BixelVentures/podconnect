@@ -382,6 +382,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: PodConnectConfigEntry) 
     data = entry.runtime_data
     previously_active = data.active
     data.active = False  # Retire new admission before the platform unload can yield.
+    data.start = None  # A song that is not sent yet is never sent by an owner that is gone.
     await data.coordinator.async_stop_native_playback()
     unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if not unloaded:
