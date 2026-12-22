@@ -19,7 +19,8 @@
       "oauth_error": "Spotify returnerede ugyldige loginoplysninger.",
       "reauth_account_mismatch": "Du har valgt en anden Spotify-konto. Log ind med den oprindelige konto.",
       "user_not_premium": "Spotify Premium kræves for at styre afspilningen.",
-      "user_not_registered": "Spotify kender ikke denne person i jeres app endnu. Tilføj personen under »User Management« i Spotifys udviklerside, og prøv igen."
+      "user_not_registered": "Spotify kender ikke denne person i jeres app endnu. Tilføj personen under »User Management« i Spotifys udviklerside, og prøv igen.",
+      "home_not_confirmed": "PodConnect har endnu ikke set hjemmets egen Spotify-konto på højttaleren. Opdatér PodConnect Speakers, spil en sang på højttaleren med hjemmets konto, og prøv igen."
     },
     "create_entry": {
       "default": "Du er nu logget ind på Spotify."

@@ -19,7 +19,8 @@
       "oauth_error": "Received invalid token data.",
       "reauth_account_mismatch": "The authenticated Spotify account does not match the one being re-authenticated.",
       "user_not_premium": "Spotify Premium is required to control playback.",
-      "user_not_registered": "Spotify does not know this person in your app yet. Add them under »User Management« in the Spotify developer dashboard, and try again."
+      "user_not_registered": "Spotify does not know this person in your app yet. Add them under »User Management« in the Spotify developer dashboard, and try again.",
+      "home_not_confirmed": "PodConnect has not yet seen the home's own Spotify account on the speaker. Update PodConnect Speakers, play a song on the speaker with the home's account, and try again."
     },
     "create_entry": {
       "default": "Successfully authenticated with Spotify."
