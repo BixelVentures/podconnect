@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"testing"
 	"time"
@@ -105,5 +106,19 @@ func TestStopDuringARadioStartStopsIt(t *testing.T) {
 				t.Fatalf("the station still holds the speaker: %+v %v", s, fake.selected)
 			}
 		})
+	}
+}
+
+// Spotify is chosen in a room while the radio's first station there still starts: Spotify is the newer choice.
+func TestSpotifyWithdrawsAStationThatStillStarts(t *testing.T) {
+	p, fake, _ := newTestRadio(t)
+	first := slowStation(t, p, fake, "p3", "r0")
+	spotifyTakesOver(func(http.ResponseWriter, *http.Request) {})(httptest.NewRecorder(),
+		httptest.NewRequest(http.MethodPost, "/api/room-switch?room=r0", nil))
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	if s := p.snapshot(); s.State == "playing" || len(fake.selected) != 0 || len(fake.queue) != 0 {
+		t.Fatalf("the station still takes the speaker: %s %v %v", s.State, fake.selected, fake.queue)
 	}
 }

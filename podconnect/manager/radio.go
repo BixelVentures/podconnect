@@ -600,11 +600,11 @@ func replaced(newer <-chan struct{}) bool {
 	}
 }
 
-// startingOn reports whether a start is taking roomID right now.
+// startingOn reports whether a start is taking roomID ("" = any room) right now.
 func (p *radioPlayer) startingOn(roomID string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return roomID != "" && p.starting == roomID
+	return p.starting != "" && (roomID == "" || p.starting == roomID)
 }
 
 func (p *radioPlayer) actionsLocked() []string {
@@ -926,17 +926,18 @@ func (p *radioPlayer) setStoppedLocked() {
 // yield stops the radio when it plays on roomID ("" = any speaker). Spotify
 // commands call it before they act; it never fails a Spotify command.
 func (p *radioPlayer) yield(ctx context.Context, roomID string) bool {
-	if !p.playingOn(roomID) {
+	starting := p.startingOn(roomID)
+	if !starting && !p.playingOn(roomID) {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(ctx, radioYieldTimeout)
 	defer cancel()
-	if p.startingOn(roomID) {
+	if starting {
 		p.takeOver() // Spotify is the newer choice for this speaker
 	}
 	p.op.Lock()
 	defer p.op.Unlock()
-	if !p.playingOn(roomID) {
+	if !starting && !p.playingOn(roomID) {
 		return false
 	}
 	if err := p.release(ctx); err != nil {
@@ -1174,7 +1175,7 @@ func spotifyTakesOver(next http.HandlerFunc) http.HandlerFunc {
 
 func radioYieldForCommand(r *http.Request) {
 	owner := radioOwner
-	if owner == nil || !owner.playingOn("") {
+	if owner == nil || !owner.playingOn("") && !owner.startingOn("") {
 		return
 	}
 	rooms := spotifyCommandRooms(r)
