@@ -104,6 +104,23 @@ func TestTheMusicGoesOnAfterTheEngineCrashed(t *testing.T) {
 	}
 }
 
+// A guest's login ends with the engine; the next one is the house's own. The guest's song is not started on it.
+func TestACrashNeverMovesASongToAnotherAccount(t *testing.T) {
+	engine := &fakeFreshEngine{bindingRoom: "r0", playingURI: lastChristmas, user: "guest"}
+	_, die := crashingEngine(t, engine)
+	die(2, func(*roomRuntime) {
+		engine.mu.Lock()
+		engine.user = "house"
+		engine.mu.Unlock()
+	})
+	time.Sleep(4 * time.Second)
+	engine.mu.Lock()
+	defer engine.mu.Unlock()
+	if len(engine.plays) != 0 {
+		t.Fatalf("the guest's song plays on the house's account: %v", engine.plays)
+	}
+}
+
 func TestACrashStartsNothingThatIsNotWanted(t *testing.T) {
 	event := func(typ string, data map[string]any) func(*roomRuntime) {
 		return func(rt *roomRuntime) { rt.live.applyEvent(typ, data) }
