@@ -156,7 +156,8 @@ class World(unittest.IsolatedAsyncioTestCase):
             return web.json_response({"ok": True, "source": "spotify"})
         if path == "/api/room-switch" and method == "POST":
             self.log.append(("room", body["room_id"]))
-            return web.json_response({"accepted_local": True, "binding": {
+            idle = {"idle_only": True} if body.get("idle_only") else {}
+            return web.json_response({"accepted_local": True, **idle, "binding": {
                 "ready": True, "incarnation": "fixture-incarnation", "registry": "fixture-registry",
                 "room_id": body["room_id"]}})
         if path.startswith("/spotify/"):
@@ -519,6 +520,17 @@ class ProfileTests(World):
         self.phones[USERS[HOME]] = self.player("phone")
         self.assertEqual((await self.refused(self.call("media_play", "room-alpha")))[0], "profile_plays_elsewhere")
         self.assertEqual(self.sent("control"), [])
+
+    async def test_moving_a_phones_music_here_asks_before_the_room_is_changed(self):
+        self.phones[USERS[HOME]] = self.player("phone")
+        await self.data.coordinator.async_refresh()
+        await self.settled()
+        self.log.clear()
+        move = {"config_entry_id": HOME, "kind": "configured_alias", "target_id": "room-beta"}
+        code, details = await self.refused(self.hass.services.async_call(
+            "podconnect", "move_playback", move, blocking=True, return_response=True))
+        self.assertEqual((code, details["outcome"]), ("profile_plays_elsewhere", "nothing_happened"))
+        self.assertEqual(self.sent("room", "play"), [])
 
     async def test_a_pause_during_the_last_look_wins(self):
         self.player_gate = asyncio.Event()

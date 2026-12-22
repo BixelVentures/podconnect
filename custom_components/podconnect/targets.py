@@ -348,6 +348,9 @@ async def select_playback_source(
             if not selected["homepod_id"]:
                 raise HomeAssistantError("Configured output unavailable")
             if not native_playback:
+                if isinstance(playback, dict) and playback["is_playing"] is True:
+                    await api.refuse_elsewhere()  # The transfer below would ask too, but then the room is changed.
+                    owned()
                 effect = True
                 try:
                     result = await speakers.move(
