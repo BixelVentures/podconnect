@@ -188,6 +188,8 @@ func writeOptions(t *testing.T, body string) {
 // Voice PE wakes while the wall holds the same room: its BEGIN is refused, and
 // its cleanup must be told that nothing is left, or it never listens again.
 func TestAttentionReleaseOfNeverAdmittedSessionHasNothingToClean(t *testing.T) {
+	oldDir, oldStore, oldMgr := dataDir, store, mgr
+	t.Cleanup(func() { dataDir, store, mgr = oldDir, oldStore, oldMgr })
 	setupAttentionRoom(t)
 	attentionFor("r0").loadCustody(filepath.Join(dataDir, "rooms", "r0", "attention-custody.json"), "r0")
 	post := func(h http.HandlerFunc, path, session string, revision int, extra string) *httptest.ResponseRecorder {

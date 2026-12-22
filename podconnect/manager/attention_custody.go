@@ -291,6 +291,7 @@ func (a *attention) retireNativeGrant(output string, g *nativeAttentionGrant) bo
 		return false
 	}
 	delete(a.nativeGrants, output)
+	delete(a.nativeCaps, output)
 	return true
 }
 func (a *attention) custodyFinishLocked() bool {
@@ -564,6 +565,7 @@ func (a *attention) reconcileCustody() bool {
 	c.imported = false
 	// Original volatile grants are retired only after all durable child proofs.
 	a.nativeGrants = map[string]*nativeAttentionGrant{}
+	a.nativeCaps = nil
 	a.nativePending = false
 	a.pendingRelease = false
 	a.active = false

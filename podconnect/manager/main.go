@@ -1553,6 +1553,7 @@ func main() {
 	// Radio is a plain stream on its own player. It never holds a speaker for Spotify.
 	radioOwner = newRadioPlayer(radioPlayerConfigFromOptions())
 	go radioOwner.run(signals)
+	go radioDucks.run(signals.Done())
 	// Session volume: the 35 % start level returns only after 15 min of silence in a room.
 	go sessionVolumeKeeper(signals.Done())
 	// Desired-state reconciler: shadow mode plans and logs, never sends.
@@ -1802,7 +1803,7 @@ func attentionHandler(w http.ResponseWriter, r *http.Request) {
 		out := map[string]attSnapshot{}
 		for _, rm := range loadRooms() {
 			if a := attentionFor(rm.ID); a != nil {
-				out[rm.ID] = a.snapshot(time.Now())
+				out[rm.ID] = attentionState(rm.ID, a, time.Now())
 			}
 		}
 		writeJSON(w, map[string]any{"rooms": out})
@@ -1870,8 +1871,8 @@ func attentionHandler(w http.ResponseWriter, r *http.Request) {
 		a.engage(body.Level, -1, owner, ttl, time.Now())
 	}
 
-	log.Printf("attention [%s]: duck to %d%% (owner=%s ttl=%s)", rm.Name, clampPct(body.Level), owner, ttl)
-	writeJSON(w, a.snapshot(time.Now()))
+	log.Printf("attention [%s]: conversation asks for %d%% (owner=%s ttl=%s)", rm.Name, clampPct(body.Level), owner, ttl)
+	writeJSON(w, attentionState(rm.ID, a, time.Now()))
 }
 
 // attentionReleaseHandler serves POST /api/attention/release — end a room's duck now; the bridge
@@ -1930,7 +1931,7 @@ func attentionReleaseHandler(w http.ResponseWriter, r *http.Request) {
 			a.release()
 		}
 		log.Printf("attention [%s]: release requested", rm.Name)
-		writeJSON(w, a.snapshot(time.Now()))
+		writeJSON(w, attentionState(rm.ID, a, time.Now()))
 		return
 	}
 	writeJSON(w, map[string]bool{"ok": true})

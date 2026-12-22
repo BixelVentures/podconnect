@@ -157,7 +157,10 @@ func reconcileRoomDucks(primary *Room, live *glLive, gl glStatus, owners []roomA
 				devs = found
 			}
 		}
-		targets[i] = duckOutput(owner.roomID, rooms, devs)
+		// While radio holds the room's HomePod, the radio's own lease ducks it.
+		if radioRoom, _ := radioOwner.speaker(); radioRoom != owner.roomID {
+			targets[i] = duckOutput(owner.roomID, rooms, devs)
+		}
 		if state.Active && (routed == "" || routed == owner.roomID || targets[i] != "") {
 			held = true
 		}

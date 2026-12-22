@@ -23,14 +23,18 @@ type duckHouse struct {
 	lease    map[string]string
 	base     map[string]int
 	level    map[string]int
+	cap      map[string]int
 	op       int
-	writes   []string // "<action> <output> <cap>"
-	other    []string // every other write
+	state    string                  // the player's state (radio: "stop" until a station starts)
+	restored *nativeRecoveryTerminal // OwnTone's own record of the last restore (lease ran out)
+	writes   []string                // "<action> <output> <cap>"
+	other    []string                // every other write
 }
 
 func newDuckHouse(selected ...string) *duckHouse {
 	h := &duckHouse{selected: map[string]bool{}, lease: map[string]string{"101": "0", "107": "0"},
-		base: map[string]int{"101": 35, "107": 20}, level: map[string]int{"101": 35, "107": 20}}
+		base: map[string]int{"101": 35, "107": 20}, level: map[string]int{"101": 35, "107": 20},
+		cap: map[string]int{"101": 100, "107": 100}, state: "play"}
 	for _, id := range selected {
 		h.selected[id] = true
 	}
@@ -54,11 +58,35 @@ func (h *duckHouse) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"outputs": rows})
 	case r.Method == http.MethodGet && r.URL.Path == "/api/player":
-		fmt.Fprint(w, `{"state":"play"}`)
+		fmt.Fprintf(w, `{"state":%q,"volume":50}`, h.state)
+	case r.Method == http.MethodPut && r.URL.Path == "/api/outputs/set":
+		var body struct {
+			Outputs []string `json:"outputs"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		h.selected = map[string]bool{}
+		for _, id := range body.Outputs {
+			h.selected[id] = true
+		}
+		h.other = append(h.other, fmt.Sprint("select ", body.Outputs))
+	case r.Method == http.MethodPut && len(parts) == 3 && parts[1] == "outputs":
+		var body struct {
+			Volume int `json:"volume"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		h.base[parts[2]] = body.Volume
+		h.level[parts[2]] = min(h.cap[parts[2]], body.Volume)
+	case r.Method == http.MethodPost && r.URL.Path == "/api/queue/items/add":
+		h.state = "play"
+		fmt.Fprint(w, `{"count":1}`)
+	case r.Method == http.MethodPut && r.URL.Path == "/api/player/stop":
+		h.state = "stop"
 	case len(parts) == 4 && parts[3] == "attention" && r.Method == http.MethodGet:
-		_ = json.NewEncoder(w).Encode(nativeAttentionObservation{h.identity(parts[2]), "0"})
+		idle := true
+		_ = json.NewEncoder(w).Encode(nativeRecoveryObservation{
+			nativeAttentionObservation: nativeAttentionObservation{h.identity(parts[2]), "0"}, Idle: &idle})
 	case len(parts) == 4 && parts[3] == "attention" && r.Method == http.MethodPut:
-		var c nativeAttentionCommand
+		var c nativeRecoveryCommand
 		if json.NewDecoder(r.Body).Decode(&c) != nil || c.Expected != h.identity(parts[2]) {
 			http.Error(w, "stale", http.StatusBadRequest)
 			return
@@ -66,13 +94,21 @@ func (h *duckHouse) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		id := parts[2]
 		h.op++
 		h.writes = append(h.writes, fmt.Sprintf("%s %s %d", c.Action, id, c.Cap))
+		if c.Action == "recover" {
+			_ = json.NewEncoder(w).Encode(nativeRecoveryResult{nativeAttentionResult: nativeAttentionResult{Identity: h.identity(id),
+				RequestID: c.RequestID, Operation: fmt.Sprint(h.op), Action: c.Action, Outcome: "no_effect", Current: true},
+				Origin: c.Origin, State: "already_retired",
+				Proof: &nativeRecoveryProof{Database: testConversationB, LedgerComplete: true, Terminal: h.restored}})
+			return
+		}
 		switch c.Action {
 		case "begin":
 			h.lease[id], h.level[id] = fmt.Sprint(h.op), min(c.Cap, h.base[id])
+			h.cap[id] = c.Cap
 		case "update":
-			h.level[id] = min(c.Cap, h.base[id])
+			h.level[id], h.cap[id] = min(c.Cap, h.base[id]), c.Cap
 		case "release":
-			h.level[id] = h.base[id]
+			h.level[id], h.cap[id] = h.base[id], 100
 		}
 		result := nativeAttentionResult{Identity: h.identity(id), RequestID: c.RequestID, Operation: fmt.Sprint(h.op),
 			Action: c.Action, Outcome: "protocol_accepted", ResponseCode: 200, CSeq: h.op, Current: true}
@@ -85,6 +121,17 @@ func (h *duckHouse) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.other = append(h.other, r.Method+" "+r.URL.String()+" "+string(raw))
 		w.WriteHeader(http.StatusNoContent)
 	}
+}
+
+// expire is OwnTone's own end of a lease nobody renewed.
+func (h *duckHouse) expire(id string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.op++
+	h.level[id], h.cap[id] = h.base[id], 100
+	h.restored = &nativeRecoveryTerminal{Identity: h.identity(id), RequestID: testConversationB,
+		Operation: fmt.Sprint(h.op), Action: "release", ResponseCode: 200, CSeq: h.op}
+	h.lease[id] = "0"
 }
 
 func (h *duckHouse) attention(id string) (actions []string, level int) {
@@ -143,6 +190,7 @@ type duckConversation struct {
 	room     string
 	session  string
 	expected attentionChallenge
+	first    attSnapshot // the answer to the request that began it
 }
 
 func beginDuck(t *testing.T, room, session string) *duckConversation {
@@ -159,12 +207,12 @@ func beginDuck(t *testing.T, room, session string) *duckConversation {
 		t.Fatalf("room %s offers no attention challenge: %s", room, got.Body.String())
 	}
 	c := &duckConversation{t: t, room: room, session: session, expected: row.Challenge}
-	c.beat(true)
-	c.expected = c.state().Challenge
+	c.first = c.beat(true)
+	c.expected = c.first.Challenge
 	return c
 }
 
-func (c *duckConversation) beat(begin bool) {
+func (c *duckConversation) beat(begin bool) attSnapshot {
 	c.t.Helper()
 	body, _ := json.Marshal(map[string]any{"room": c.room, "level": 0, "owner": "voice", "ttl_ms": 4000,
 		"session": c.session, "expected": c.expected, "begin": begin})
@@ -173,6 +221,11 @@ func (c *duckConversation) beat(begin bool) {
 	if rec.Code != http.StatusOK {
 		c.t.Fatalf("duck %s: %d %s", c.room, rec.Code, rec.Body.String())
 	}
+	var state attSnapshot
+	if err := json.Unmarshal(rec.Body.Bytes(), &state); err != nil {
+		c.t.Fatal(err)
+	}
+	return state
 }
 
 func (c *duckConversation) release() {
@@ -202,7 +255,7 @@ func runDuckCases(t *testing.T, cases map[string]func(t *testing.T)) {
 	name := t.Name()
 	if mode := os.Getenv("PC_DUCK_CASE"); mode != "" {
 		cases[mode](t)
-		return
+		os.Exit(0) // passed; the bridge still runs, so its fixture is not taken down
 	}
 	for mode := range cases {
 		t.Run(mode, func(t *testing.T) {

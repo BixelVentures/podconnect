@@ -64,11 +64,18 @@ A session that was never admitted has nothing to restore: the answer is `200` wi
 ```jsonc
 {
   "rooms": {
-    "r0": { "active": true,  "level": 5, "owner": "voice", "remaining_ms": 1500 },
-    "r1": { "active": false, "level": 0, "owner": "",      "remaining_ms": 0 }
+    "r0": { "active": true,  "ducked": true,  "source": "radio", "level": 5, "owner": "voice", "remaining_ms": 1500, "outcome": "pending" },
+    "r1": { "active": false, "ducked": false, "level": 0, "owner": "", "remaining_ms": 0, "outcome": "released" }
   }
 }
 ```
+
+- `active`: the request is held. It says nothing about sound: there may be no music in the room.
+- `ducked`: the source that plays in the room has been acknowledged at the lower level. `source` names
+  it: `spotify` or `radio`. Just after a request it is still `false`; ask again or read the next heartbeat's answer.
+- `outcome`: `released` only once that source has its own level back.
+
+Radio plays on its own player, but follows the same rules: same request, same auto-release, own level back.
 
 ## Auth
 

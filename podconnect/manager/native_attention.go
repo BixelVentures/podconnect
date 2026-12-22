@@ -261,18 +261,37 @@ func (g *nativeAttentionGrant) foldObserved(id string, observed nativeAttentionR
 	}
 	return nil
 }
+func (a *attention) publishNativeResult(id string, result nativeAttentionResult) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.nativeResults == nil {
+		a.nativeResults = map[string]nativeAttentionResult{}
+	}
+	a.nativeResults[id] = result
+	switch {
+	case result.Action == "release" || result.Outcome == "failed" || result.Outcome == "unknown":
+		delete(a.nativeCaps, id)
+	case result.Outcome == "protocol_accepted":
+		if a.nativeCaps == nil {
+			a.nativeCaps = map[string]bool{}
+		}
+		a.nativeCaps[id] = true
+	} // A pending renewal leaves the acknowledged cap in force.
+}
+
+// capped reports whether a held conversation has turned an output down.
+func (a *attention) capped() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.active && len(a.nativeCaps) > 0
+}
 func (a *attention) submitNative(base, id string, g *nativeAttentionGrant) error {
 	err := g.submit(base, id)
 	if err != nil || g.Command.Action == "release" && (g.Result.Outcome == "failed" || g.Result.Outcome == "unknown") {
 		a.detectNativeReplacement(base, id, g)
 	}
 	if err == nil {
-		a.mu.Lock()
-		if a.nativeResults == nil {
-			a.nativeResults = map[string]nativeAttentionResult{}
-		}
-		a.nativeResults[id] = g.Result
-		a.mu.Unlock()
+		a.publishNativeResult(id, g.Result)
 	}
 	return err
 }
@@ -282,12 +301,7 @@ func (a *attention) observeNative(base, id string, g *nativeAttentionGrant) erro
 		a.detectNativeReplacement(base, id, g)
 	}
 	if err == nil {
-		a.mu.Lock()
-		if a.nativeResults == nil {
-			a.nativeResults = map[string]nativeAttentionResult{}
-		}
-		a.nativeResults[id] = g.Result
-		a.mu.Unlock()
+		a.publishNativeResult(id, g.Result)
 	}
 	return err
 }
