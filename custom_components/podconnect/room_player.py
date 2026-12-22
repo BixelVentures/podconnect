@@ -61,6 +61,48 @@ _SEARCH_TYPES = {
 
 
 RESUME_PREFIX = "podconnect:resume:"
+# From Spotify's acceptance until the speaker plays the song. A pause in that time also applies to the song that is
+# still on its way.
+START_SOUND_S = 10
+
+
+class _Superseded(Exception):
+    """A newer press replaced this start before it was sent."""
+
+
+class _Start:
+    """One chosen song or list on its way to the speaker. The newest press decides: a newer start in any of the
+    account's rooms, or a pause in this room, withdraws it, and a withdrawn start is never sent."""
+
+    def __init__(self, data, room_id: str, media_id: str) -> None:
+        self._data = data
+        self.room_id = room_id
+        self.media_id = media_id
+        self.sent_at: float | None = None
+        self.replaced: set = {None}  # what the account's rooms played when it was sent
+        self.done = asyncio.Event()
+        self.error: Exception | None = None
+
+    @property
+    def wanted(self) -> bool:
+        return self._data.start is self
+
+    def check(self) -> None:
+        if not self.wanted:
+            raise _Superseded
+
+    async def before_send(self) -> None:
+        self.check()
+
+    def mark_sent(self) -> None:
+        self.sent_at = asyncio.get_running_loop().time()
+        rows = (self._data.rooms.data or {}).values()
+        self.replaced |= {(row.get("track") or {}).get("uri") for row in rows}
+
+    @property
+    def over(self) -> bool:
+        """Sent so long ago that nothing is on its way any more."""
+        return self.sent_at is not None and asyncio.get_running_loop().time() > self.sent_at + START_SOUND_S
 
 
 def _interruption(row: dict, account: str | None) -> dict | None:
@@ -252,6 +294,7 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
         self._anchor: tuple[tuple, float, datetime] | None = None
         self._intent = 0
         self._claimed: str | None = None
+        self._pressed = 0  # presses that decide whether the room plays (_keep_paused)
         self._attr_unique_id = room_unique_id(entry.entry_id, room_id)
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, room_device_key(room_id))},
@@ -400,18 +443,61 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
 
     async def async_media_play(self) -> None:
         self._allowed("resume")
+        self._pressed += 1
         await self._control("resume")
 
     async def async_media_pause(self) -> None:
         self._allowed("pause")
-        await self._control("pause")
+        self._pressed += 1
+        pressed = self._pressed
+        data = self._entry.runtime_data
+        start = data.start
+        if start is None or start.room_id != self.room_id or start.over:
+            await self._control("pause")
+            return
+        # The room has a start on its way: the pause withdraws it, and an unsent song is never sent.
+        data.start = None
+        begun = self.state == MediaPlayerState.PLAYING and self._track.get("uri") not in start.replaced
+        try:
+            await self._control("pause")
+        except HomeAssistantError as err:
+            # Nothing sounded in the room yet, which is what the pause asked for.
+            if getattr(err.__cause__, "reason", None) != "room_not_playing":
+                raise
+        if start.sent_at is not None and not begun and self._pressed == pressed:
+            self._entry.async_create_background_task(
+                self.hass, self._keep_paused(start, pressed), "podconnect pause a start"
+            )
+
+    async def _keep_paused(self, start: _Start, pressed: int) -> None:
+        """Spotify already had the song when the pause came: pause the room when the song begins, at most once."""
+        changed = asyncio.Event()
+        unsub = self.coordinator.async_add_listener(changed.set)
+        try:
+            async with asyncio.timeout_at(start.sent_at + START_SOUND_S):
+                while self.state != MediaPlayerState.PLAYING:
+                    changed.clear()
+                    await changed.wait()
+                    if self._pressed != pressed:
+                        return
+            await self.coordinator.speakers.room_control(self.room_id, "pause")
+            self.coordinator.acknowledge(self.room_id)
+            await self.coordinator.async_refresh()
+        except TimeoutError:
+            pass  # it never began
+        except SpeakersError:
+            _LOGGER.warning("room_start event=pause_failed room=%s", self.room_id)
+        finally:
+            unsub()
 
     async def async_media_next_track(self) -> None:
         self._allowed("next")
+        self._pressed += 1
         await self._control("next")
 
     async def async_media_previous_track(self) -> None:
         self._allowed("previous")
+        self._pressed += 1
         await self._control("previous")
 
     async def async_media_seek(self, position: float) -> None:
@@ -423,7 +509,7 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
         percent = self._allowed("volume", round(volume * 100))
         await self._control("volume", volume=percent)
 
-    async def _continue_interrupted(self, key: str) -> None:
+    async def _continue_interrupted(self, key: str, start: _Start) -> None:
         """A new, explicit start. Never fall back to a generic play or search."""
         self._allowed("resume")
         self._allowed("play_track")
@@ -440,7 +526,7 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
         def current() -> bool:
             live = self._row or {}
             return (
-                self._intent == intent and entry.runtime_data is data and self.available
+                self._intent == intent and start.wanted and entry.runtime_data is data and self.available
                 and live.get("homepod_id") == row["homepod_id"] and live.get("state") == "idle"
                 and not live.get("source") and not live.get("released")
                 and (live.get("interrupted") == hint or (claimed and not live.get("interrupted")))
@@ -469,17 +555,46 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
             self._allowed("play_track")
 
         await api.play(engine, uris=[track["uri"]], position_ms=track["position_ms"],
-                       execution_guard=current, async_execution_guard=claim)
+                       execution_guard=current, async_execution_guard=claim,
+                       on_send=start.mark_sent)
         self.coordinator.acknowledge(self.room_id)
 
     async def async_play_media(self, media_type: str, media_id: str, **kwargs) -> None:
         """Start Spotify content in this room: select the room, then play on the speaker."""
         data = self._entry.runtime_data
-        speakers, api = data.speakers, data.api
+        running = data.start
+        if running is not None and (running.room_id, running.media_id) == (self.room_id, media_id):
+            if not running.done.is_set():
+                # A double tap: the same song is already on its way here. One start, one answer.
+                await running.done.wait()
+                if running.error is not None:
+                    raise running.error
+                return
+        data.start = start = _Start(data, self.room_id, media_id)
         self._intent += 1
+        self._pressed += 1
+        try:
+            await self._start_media(start, media_type, media_id)
+        except Exception as err:
+            if not start.wanted and start.sent_at is None:
+                return  # The family changed its mind meanwhile, and nothing was sent.
+            start.error = err
+            raise
+        finally:
+            start.done.set()
+            if start.wanted and start.sent_at is None:
+                data.start = None
+            await self.coordinator.async_refresh()
+            # The account observation follows the start soon, not at its next 10 s poll (transport, moves).
+            if data.coordinator is not None:
+                data.coordinator.async_request_account_read()
+
+    async def _start_media(self, start: _Start, media_type: str, media_id: str) -> None:
+        data = self._entry.runtime_data
+        speakers, api = data.speakers, data.api
         try:
             if media_id.startswith(RESUME_PREFIX):
-                await self._continue_interrupted(media_id.removeprefix(RESUME_PREFIX))
+                await self._continue_interrupted(media_id.removeprefix(RESUME_PREFIX), start)
                 return
             uri = media_id if media_id.startswith("spotify:") else None
             if uri is None:
@@ -488,18 +603,29 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
             self._allowed(
                 "play_track" if kind in ("track", "episode") else "play_context"
             )
-            catalog = await speakers.aliases()
-            # Always, also when the engine is already this room's: Speakers answers only once this
-            # room's HomePod is the engine's only output, so the start can sound nowhere else
-            # (Green 30 Nov 15:08: a start in Køkkenalrum played on Frida's still-selected HomePod).
-            await speakers.move(self.room_id, catalog)
+            async with data.start_lock:  # One room choice at a time, so the newest start also decides the room.
+                start.check()
+                catalog = await speakers.aliases()
+                start.check()
+                # Always, also when the engine is already this room's: Speakers answers only once this
+                # room's HomePod is the engine's only output, so the start can sound nowhere else
+                # (Green 30 Nov 15:08: a start in Køkkenalrum played on Frida's still-selected HomePod).
+                await speakers.move(self.room_id, catalog)
             engine = await speakers.start_identity()
-            if uri.split(":")[1] in ("track", "episode"):
-                await api.play(engine, uris=[uri])
-            else:
-                await api.play(engine, context_uri=uri)
+            start.check()
+            content = {"uris": [uri]} if kind in ("track", "episode") else {"context_uri": uri}
+            await api.play(
+                engine,
+                **content,
+                async_execution_guard=start.before_send,
+                on_send=start.mark_sent,
+            )
             self.coordinator.acknowledge(self.room_id)
+        except _Superseded:
+            return
         except (SpeakersError, SpotifyApiError) as err:
+            if not start.wanted and start.sent_at is None:
+                return
             # Green 10 Dec 11:38: refused starts left no line in HA's log either.
             _LOGGER.warning(
                 "room_start event=failed room=%s kind=%s status=%s",
@@ -508,11 +634,6 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
                 getattr(err, "status", None),
             )
             raise HomeAssistantError(f"{self.name or self.room_id}: start failed") from err
-        finally:
-            await self.coordinator.async_refresh()
-            # The account observation follows the start soon, not at its next 10 s poll (transport, moves).
-            if data.coordinator is not None:
-                data.coordinator.async_request_account_read()
 
 
 async def _search_top_uri(api, query: str, media_type: str | None) -> str:

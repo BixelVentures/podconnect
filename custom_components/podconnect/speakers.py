@@ -32,6 +32,9 @@ class SpeakersError(Exception):
 
     def __init__(self, message, *, room_read_reason=None):
         super().__init__(message)
+        # Set for a room command (_send_control): why it failed, and whether Speakers said that nothing happened.
+        self.reason: str | None = None
+        self.rejected = False
         self.room_read_reason = (
             room_read_reason
             if isinstance(room_read_reason, str)
@@ -438,6 +441,7 @@ class SpeakersClient:
                 raise SpeakersError("Room control rejected")
         except SpeakersError as err:
             attempt.log_failure(err)
+            err.reason, err.rejected = attempt.reason, attempt.outcome == "rejected"
             raise
 
     async def pause_native_engine(self) -> None:

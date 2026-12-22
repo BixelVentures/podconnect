@@ -403,7 +403,7 @@ class SpotifyApi:
                     status=resp.status,
                     retry_after=waited,
                 )
-            if resp.status >= 400:
+            if resp.status >= 300:  # a guarded command never follows a redirect, and it is no acceptance
                 raise SpotifyApiError(
                     f"{method} {path} -> {resp.status}: {await resp.text()}",
                     status=resp.status,
@@ -589,7 +589,7 @@ class SpotifyApi:
                     "async_execution_guard": async_execution_guard,
                     "on_send": on_send,
                 }
-                if execution_guard is not None
+                if execution_guard is not None or async_execution_guard is not None
                 else {}
             ),
         )

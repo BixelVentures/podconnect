@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import aiohttp
 import voluptuous as vol
@@ -61,6 +62,9 @@ class PodConnectData:
     configuration_identity: tuple[str | None, str, str] | None = None
     # Speakers' room observation (room_player.RoomStatus); the speaker rules read it.
     rooms: object | None = None
+    # The start the family wants now (room_player._Start): one engine per account, so one start in all its rooms.
+    start: object | None = None
+    start_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 PodConnectConfigEntry = ConfigEntry[PodConnectData]
