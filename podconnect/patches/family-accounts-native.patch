@@ -481,10 +481,10 @@ index 0000000..4562903
 +}
 diff --git a/daemon/accounts_test.go b/daemon/accounts_test.go
 new file mode 100644
-index 0000000..7a7464e
+index 0000000..e23fc71
 --- /dev/null
 +++ b/daemon/accounts_test.go
-@@ -0,0 +1,410 @@
+@@ -0,0 +1,424 @@
 +package daemon
 +
 +import (
@@ -892,6 +892,20 @@ index 0000000..7a7464e
 +		h.pair("emil")
 +		if h.permit(nora); h.state.user != "" {
 +			t.Fatal("removed account's login is still in state.json")
++		}
++	})
++}
++
++// Spotify answered with another account than the one asked for: the incumbent stays.
++func TestAnotherAccountThanAskedForIsRefused(t *testing.T) {
++	inHouse(t, func(h *accountHouse) {
++		h.family()
++		incumbent := h.app.currentPlayer
++		_, err := h.app.loginAccount(context.Background(), nora, func(context.Context, session.StoredCredentials) (*AppPlayer, error) {
++			return h.player("guest"), nil
++		})
++		if !errors.Is(err, errLoginRejected) || h.app.currentPlayer != incumbent {
++			t.Fatalf("%v", err)
 +		}
 +	})
 +}
