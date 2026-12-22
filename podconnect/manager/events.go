@@ -27,6 +27,7 @@ type glLive struct {
 	connectRecoverySeen  map[string]uint64
 	mu                   sync.Mutex
 	st                   glStatus
+	account              string // who the last status said is logged in
 	roomID               string // the room whose engine this is (reconciler fallback)
 	trackURI             string
 	contextURI           string   // the playing context, from the engine's own playback events
@@ -265,10 +266,12 @@ func (l *glLive) acceptStatus(request glStatusRequest, st glStatus) bool {
 		return false
 	}
 	accepted := false
-	transport, alias := l.transportRevision, l.aliasRevision
+	transport, alias, account := l.transportRevision, l.aliasRevision, l.account
+	l.account = st.accountSHA
 	defer func() {
-		// A status read that changed the engine's state (the event was missed) is a room change too.
-		if l.transportRevision != transport || l.aliasRevision != alias {
+		// A status read that changed the engine's state (the event was missed) is a room change too, and so is
+		// another login while nothing plays.
+		if l.transportRevision != transport || l.aliasRevision != alias || l.account != account {
 			roomsChanged.signal()
 		}
 	}()

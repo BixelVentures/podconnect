@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -167,5 +169,91 @@ func TestRoomsSayWhoTheEngineIsLoggedInAs(t *testing.T) {
 	rooms := roomsRead(t, idle, noneSelected, "stop")
 	if rooms["r0"].EngineAccountSHA256 != canonicalUsernameDigest("nora") || rooms["r7"].EngineAccountSHA256 != "" {
 		t.Fatalf("%+v", rooms)
+	}
+}
+
+// A guest's phone plays and the engine dies. It comes back as the family's own account: the guest's song is not theirs.
+func TestAGuestsSongIsNotStartedForTheFamilyAfterACrash(t *testing.T) {
+	engine := &fakeFreshEngine{bindingRoom: "r0", playingURI: lastChristmas, positionMS: 31_000, user: "guest"}
+	rt, die := crashingEngine(t, engine)
+	rt.live.applyEvent("playing", map[string]any{"context_uri": xmasPlaylist, "uri": lastChristmas})
+	die(2, func(*roomRuntime) { engine.mu.Lock(); engine.user = "family"; engine.mu.Unlock() })
+	if got := recoveryWithin(5 * time.Second); got == nil {
+		t.Fatal("the crash was not seen")
+	}
+	engine.mu.Lock()
+	defer engine.mu.Unlock()
+	if len(engine.plays) != 0 {
+		t.Fatalf("the guest's song was started on the family's account: %v", engine.plays)
+	}
+}
+
+// Nothing plays, and a phone logs somebody else in: the wall's waiting read hears it at once.
+func TestAnotherAccountOnAQuietSpeakerIsToldAtOnce(t *testing.T) {
+	var user atomic.Value
+	user.Store("nora")
+	status := func() string {
+		return `{"username":"` + user.Load().(string) + `","volume":40,"volume_steps":100,"paused":false,"stopped":true}`
+	}
+	roomsReadFrom(t, status, noneSelected, "stop")
+	seen := roomsRevision(roomRows(httptest.NewRequest(http.MethodGet, "/api/rooms", nil), false))
+	live := &glLive{}
+	source, _ := live.beginPhase(live.beginRun(make(chan struct{})))
+	live.refreshStatus(source, "http://localhost:3678")
+	time.AfterFunc(50*time.Millisecond, func() { user.Store("emil"); live.refreshStatus(source, "http://localhost:3678") })
+	w := httptest.NewRecorder()
+	if serveRoomsWait(w, httptest.NewRequest(http.MethodGet, "/api/rooms", nil), seen, 2*time.Second); w.Code != 200 {
+		t.Fatalf("still waiting: %d", w.Code)
+	}
+}
+
+// Play is pressed on Nora's paused song and no sound comes. Before Speakers loads it again, Emil is on the speaker: with
+// the change answered, and while the engine still waits to answer it.
+func TestAnotherPersonsSongIsNotLoadedAfterAChange(t *testing.T) {
+	for name, answered := range map[string]bool{"answered": true, "on its way": false} {
+		t.Run(name, func(t *testing.T) {
+			f := newSoundFixture(t)
+			f.pausedSince(10 * time.Second)
+			f.staleStream = true
+			var mu sync.Mutex
+			user, asEmil := "nora", []string{}
+			change := func() { mu.Lock(); user = "emil"; mu.Unlock() }
+			speaker := http.DefaultTransport
+			http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				if r.URL.Path == "/accounts/login" {
+					user = "emil"
+					return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(
+						`{"account_sha256":"` + canonicalUsernameDigest("emil") + `","saved":[],"persisted":true,"ready":true}`))}, nil
+				}
+				if user == "emil" && r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/player/") {
+					asEmil = append(asEmil, r.URL.Path)
+				}
+				reply, err := speaker.RoundTrip(r)
+				if err == nil && r.URL.Path == "/status" {
+					raw, _ := io.ReadAll(reply.Body)
+					reply.Body = io.NopCloser(strings.NewReader(strings.Replace(string(raw), `"username":"u"`, `"username":"`+user+`"`, 1)))
+				}
+				return reply, err
+			})
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				roomControl(t, `{"room_id":"r7","action":"resume"}`)
+			}()
+			time.Sleep(60 * time.Millisecond)
+			if answered {
+				postAccounts("/api/accounts/login", "application/json", loginEmil)
+			} else {
+				change()
+			}
+			<-done
+			mu.Lock()
+			defer mu.Unlock()
+			if len(asEmil) != 0 {
+				t.Fatalf("Emil's engine got %v", asEmil)
+			}
+		})
 	}
 }
