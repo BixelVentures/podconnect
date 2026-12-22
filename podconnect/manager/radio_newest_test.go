@@ -36,6 +36,9 @@ func TestANewStationTakesOverAtOnce(t *testing.T) {
 	if !slices.Contains(p.snapshot().Actions, "start") {
 		t.Fatal("another station is not offered while the first one starts")
 	}
+	if slices.Contains(p.snapshot().Actions, "stop") { // PodVoice throws such an answer away: nothing plays yet
+		t.Fatal("stop is offered before the radio plays")
+	}
 	pressed := time.Now()
 	if err := radioStart(t, p, "new", "p1", "r7", nil); err != nil {
 		t.Fatal(err)
@@ -50,7 +53,7 @@ func TestANewStationTakesOverAtOnce(t *testing.T) {
 	if s.State != "playing" || s.StationID != "p1" || s.TargetID != "r7" || fake.queue[0] != radioStreamURLs["p1"] {
 		t.Fatalf("not on the newest station: %+v %v", s, fake.queue)
 	}
-	if result := p.results["slow"]; result.Outcome != "superseded" || !result.Terminal {
+	if result := p.results["slow"]; result.Outcome != "preempted" || !result.Terminal {
 		t.Fatalf("the replaced start reads %+v", result)
 	}
 }

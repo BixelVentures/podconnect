@@ -625,7 +625,7 @@ func (p *radioPlayer) actionsLocked() []string {
 	if selectable {
 		actions = append(actions, "start")
 	}
-	if playing || p.pending {
+	if playing {
 		actions = append(actions, "stop")
 	}
 	if playing && !p.pending {
@@ -772,7 +772,7 @@ func (p *radioPlayer) execute(ctx context.Context, q radioCommand) (radioState, 
 	p.stampLocked()
 	result := radioActionResult{Schema: "podconnect.radio-result.v1", ProcessID: p.state.ProcessID, ActionID: q.ActionID, Generation: generation, Terminal: true, Outcome: "committed"}
 	if errors.Is(err, errRadioSuperseded) {
-		result.Outcome, err = "superseded", nil // the newer choice decides; nothing went wrong
+		result.Outcome, err = "preempted", nil // the newer choice decides; nothing went wrong
 	} else if err != nil {
 		result.Outcome, result.err = "rejected", err
 	}
