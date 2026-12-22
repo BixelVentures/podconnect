@@ -156,8 +156,9 @@ func primaryLive(primary *Room) *glLive {
 // A newer room command cancels it (t): it stops at its next step and leaves the engine to that command.
 func resumeWithSound(primary *Room, t healTicket) error {
 	base := primary.Librespot
+	var snap playbackSnapshot
 	fail := func(reason string) error {
-		if t.superseded() {
+		if t.superseded() || otherAccount(base, snap) {
 			log.Printf("room-control: resume stopped by a newer command")
 			return errHealSuperseded
 		}
@@ -165,7 +166,6 @@ func resumeWithSound(primary *Room, t healTicket) error {
 	}
 	before := librespotStatus(base)
 	pausedFor := spotifyPause.pausedFor(time.Now())
-	var snap playbackSnapshot
 	haveSnap := false
 	if before.Active && (before.Paused || before.Stopped) {
 		snap, haveSnap = capturePlaybackSnapshot(base, primaryLive(primary), spotifyRouteRoomID(before, loadRooms()))
@@ -259,10 +259,17 @@ func soundFollows(primary *Room, mark uint64, measured bool, wait time.Duration,
 	}
 }
 
+// otherAccount: somebody else is logged in than when snap was taken. Its song is not theirs to play or to pause.
+func otherAccount(base string, snap playbackSnapshot) bool {
+	st, ok := readEngineStatus(base)
+	now := canonicalUsernameDigest(st.Username)
+	return ok && snap.Account != "" && now != "" && now != snap.Account
+}
+
 // reloadAtPosition loads snap's track again (same context when known) paused,
 // seeks to its position and resumes: a fresh stream, CDN URL and audio key.
 func reloadAtPosition(base string, snap playbackSnapshot, t healTicket) bool {
-	if !resumeTrackURI.MatchString(snap.TrackURI) {
+	if !resumeTrackURI.MatchString(snap.TrackURI) || otherAccount(base, snap) {
 		return false
 	}
 	loaded := false
@@ -286,7 +293,7 @@ func reloadAtPosition(base string, snap playbackSnapshot, t healTicket) bool {
 	if seekTo && !seekReloadedPaused(base, snap) {
 		log.Printf("room-control: the reloaded track did not take its position before play")
 	}
-	if t.superseded() || librespotTransport(base, "resume") != nil {
+	if t.superseded() || otherAccount(base, snap) || librespotTransport(base, "resume") != nil {
 		return false
 	}
 	if seekTo && !seekReloaded(base, snap, true) {
