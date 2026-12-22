@@ -85,11 +85,54 @@ func capturePlaybackSnapshot(base string, live *glLive, roomID string) (playback
 		snap.PositionMS = 0
 	}
 	if live != nil {
-		if c := live.playbackContext(); resumeContextURI.MatchString(c) && !strings.HasPrefix(c, "spotify:webapi:") {
-			snap.ContextURI = c
-		}
+		snap.ContextURI = resumableContext(live.playbackContext())
 	}
 	return snap, true
+}
+
+const (
+	crashAnswerAge  = 5 * time.Second  // the engine is read every second: an older answer does not say what played
+	crashResumeRest = 10 * time.Minute // a song that takes the engine down again is not started over and over
+)
+
+// resumeAfterCrash continues the music when the Spotify engine died by itself in the middle of it. The dead engine
+// cannot be asked, so its last answer says what played; the new one continues it like after any other reset.
+func (rt *roomRuntime) resumeAfterCrash(now time.Time) {
+	primary := rt.room
+	if primary.Idx != 0 {
+		return
+	}
+	rt.live.mu.Lock()
+	st, at, contextURI := rt.live.answered, rt.live.answeredAt, rt.live.contextURI
+	rt.live.mu.Unlock()
+	if now.Sub(at) > crashAnswerAge || !st.Active || st.Paused || st.Stopped || !resumeTrackURI.MatchString(st.trackURI) {
+		return
+	}
+	room := roomByID(spotifyRouteRoomID(st, loadRooms()))
+	if room == nil || fileExists(releasedPath(primary)) || rt.tonePlaying.Load() {
+		return
+	}
+	if now.Sub(rt.crashResumedAt) < crashResumeRest {
+		log.Printf("watchdog[%s]: Spotify engine crashed again; the music is not started again", primary.ID)
+		recordRoomRecovery(primary.ID, recoveryStopped, "engine_crashed")
+		return
+	}
+	rt.crashResumedAt = now
+	snap := playbackSnapshot{RoomID: room.ID, ContextURI: resumableContext(contextURI), TrackURI: st.trackURI,
+		PositionMS: max(st.positionMS, 0)}
+	gen, end := userCommandGen(room.ID), healBegin(room.ID)
+	go func() {
+		defer end()
+		healResume(primary, snap, gen, "engine_crash")
+	}()
+}
+
+// resumableContext is the list a fresh engine can continue, or "".
+func resumableContext(uri string) string {
+	if !resumeContextURI.MatchString(uri) || strings.HasPrefix(uri, "spotify:webapi:") {
+		return ""
+	}
+	return uri
 }
 
 func enginePost(base, path string, body any) bool {

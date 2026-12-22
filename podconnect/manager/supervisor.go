@@ -46,6 +46,7 @@ type roomRuntime struct {
 	interrupted        *interruptedPause // read-only metadata across one paused route loss; guarded by mu
 	freshNativePending bool              // a fresh Native process was requested; respawn without the 2 s backoff
 	nativeHealing      bool              // one fresh-Native replacement at a time
+	crashResumedAt     time.Time         // when music last went on after an engine crash; only keepAlive's own loop
 
 	tonePlaying boolFlag  // per-room test-tone gate (pauses that room's bridge)
 	live        glLive    // Wave 3: latest go-librespot state, pushed by runGLEvents (poll fallback)
@@ -235,6 +236,7 @@ func (rt *roomRuntime) keepAlive(label string, slot **exec.Cmd, build func() *ex
 		rt.mu.Lock()
 		*slot = nil
 		rt.interrupted = nil
+		crashed := slot == &rt.glCmd && rt.replacing == nil
 		close(joined)
 		rt.mu.Unlock()
 		select {
@@ -243,6 +245,9 @@ func (rt *roomRuntime) keepAlive(label string, slot **exec.Cmd, build func() *ex
 		default:
 		}
 		log.Printf("rooms[%s]: %s exited (%v) — respawning", rt.room.ID, label, err)
+		if crashed {
+			rt.resumeAfterCrash(time.Now())
+		}
 		backoff := 2 * time.Second
 		rt.mu.Lock()
 		if slot == &rt.glCmd && rt.freshNativePending {
