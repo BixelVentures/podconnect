@@ -1,3 +1,10 @@
+## Speakers 0.26.144 / Control 0.10.69 — Køen gør, hvad I trykker
+
+- Vælger I en ny sang i køen lige efter en anden, virker trykket med det samme. Det seneste tryk vinder, og et ældre bliver ikke sendt.
+- Forrige går tilbage til den sang, I hørte sidst, også efter et hop i køen og til sange, I selv har sat i kø.
+- Hurtige tryk på næste og forrige bliver taget i den rækkefølge, de kom.
+- Et tryk, der ikke blev sendt, siges som »ikke sendt« i stedet for et svar, ingen kender.
+
 ## Speakers 0.26.143 / Control 0.10.68 — Hjemmets faste Spotify, og hvor køen kommer fra
 
 - Hjemmets faste Spotify kan være en anden konto end den første. Køkkenets skærm får sin egen konto, og de andre er lån, der går tilbage til den.
