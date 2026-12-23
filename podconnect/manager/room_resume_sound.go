@@ -272,6 +272,7 @@ func reloadAtPosition(base string, snap playbackSnapshot, t healTicket) bool {
 	if !resumeTrackURI.MatchString(snap.TrackURI) || otherAccount(base, snap) {
 		return false
 	}
+	roomControlMoves()
 	loaded := false
 	if snap.ContextURI != "" {
 		loaded = enginePost(base, "/player/play", map[string]any{"uri": snap.ContextURI, "skip_to_uri": snap.TrackURI, "paused": true})

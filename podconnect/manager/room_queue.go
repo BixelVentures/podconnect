@@ -854,7 +854,7 @@ func roomQueueCommitHandler(w http.ResponseWriter, r *http.Request) {
 			refuse("busy")
 			return
 		}
-		defer roomControlSent()
+		defer roomControlOrder.mu.Unlock()
 		if place.superseded() {
 			refuse("superseded")
 			return
@@ -881,6 +881,7 @@ func roomQueueCommitHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	if !prepared.Append {
 		radioYieldRooms(ctx, []string{scope.Room}) // Only a press that is sent stops the radio.
+		roomControlMoves()
 	}
 	encoded, _ := json.Marshal(map[string]any{"prepare_id": body.PrepareID, "own_tone_token": prepared.Output.Token})
 	raw, err := roomQueueRPC(ctx, prepared.Read.Claim.RT.room.Librespot, http.MethodPost, "/player/room_transport/bound-commit", encoded, false)

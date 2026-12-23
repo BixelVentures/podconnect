@@ -187,7 +187,7 @@ func roomControlSpotify(primary, room *Room, q roomControlRequest) error {
 		return roomControlResume(primary, room, healTicket(my))
 	}
 	roomControlOrder.mu.Lock()
-	defer roomControlSent()
+	defer roomControlOrder.mu.Unlock()
 	base := primary.Librespot
 	switch q.Action {
 	case "pause":
@@ -206,7 +206,7 @@ func roomControlSkip(ctx context.Context, primary, room *Room, action string, in
 	if queued {
 		roomControlOrder.mu.Lock()
 	}
-	defer roomControlSent()
+	defer roomControlOrder.mu.Unlock()
 	if ctx.Err() != nil || radioOwner.playingOn(room.ID) {
 		return roomOutputRefused("skip_expired")
 	}
@@ -231,23 +231,23 @@ func roomControlSkip(ctx context.Context, primary, room *Room, action string, in
 	if action == "previous" {
 		action = "prev"
 	}
+	roomControlMoves()
 	return librespotTransportContext(ctx, primary.Librespot, action)
 }
 
 // roomControlOrder is the one order of wishes for what Spotify plays: every way in takes a place in gen (room controls
 // and queue presses, starts, moves, the radio), and work begun for an older place stops before its next step. mu lets
-// one command at a time reach the engine; sent counts those that did.
+// one command at a time reach the engine; sent counts those that moved it in its queue.
 var roomControlOrder struct {
 	mu   sync.Mutex
 	gen  atomic.Uint64
 	sent atomic.Uint64
 }
 
-// roomControlSent ends a command that held mu: what was chosen from the engine's queue before it is out of date.
-func roomControlSent() {
-	roomControlOrder.sent.Add(1)
-	roomControlOrder.mu.Unlock()
-}
+// roomControlMoves is said just before a command that moves the engine in its queue (a skip, a jump, a track loaded
+// again): what was chosen from the queue before it is out of date. A pause, a seek and a command that was never sent
+// move nothing, and cost no press already chosen.
+func roomControlMoves() { roomControlOrder.sent.Add(1) }
 
 // roomControlPausePoll bounds how long a pause waits for the engine to report
 // it: the engine confirms a pause a moment after the command (Green 13 Nov).
@@ -300,7 +300,7 @@ func roomControlResume(primary, room *Room, t healTicket) error {
 	prepared := make(chan struct{}) // the room's output is confirmed: the reply budget starts
 	go func() {
 		roomControlOrder.mu.Lock()
-		defer roomControlSent()
+		defer roomControlOrder.mu.Unlock()
 		if t.superseded() {
 			done <- errHealSuperseded // A newer command came while this one waited: it decides.
 			return
