@@ -165,6 +165,7 @@ class SpeakersClient:
             headers["Cache-Control"] = "no-store"
         if queue_metadata:
             headers["X-Podconnect-Queue-Metadata"] = "1"
+            headers["X-Podconnect-Queue-Passed"] = "1"
         if queue_edit:
             headers["X-PodConnect-Queue-Edit"] = "1"
         if queue_autoplay:

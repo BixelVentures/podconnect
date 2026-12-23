@@ -529,10 +529,8 @@ class RoomQueue:
         queue = value["queue"]
         if (
             not isinstance(queue, dict)
-            or set(queue) not in (
-                {"observation_id", "queue_revision", "expires_after_ms", "items", "truncated"},
-                {"observation_id", "queue_revision", "expires_after_ms", "items", "truncated", "metadata"},
-            )
+            or set(queue) - {"metadata", "passed", "playing"}
+            != {"observation_id", "queue_revision", "expires_after_ms", "items", "truncated"}
             or not _hex(queue["observation_id"], _H32)
             or not _int(queue["queue_revision"], 0, 2**53 - 1)
             or not _int(queue["expires_after_ms"], 1, 10000)
@@ -557,6 +555,16 @@ class RoomQueue:
                 self._trace_read_failure("queue_rows_invalid", latest)
                 raise CommandRejected("room_queue_unavailable")
             seen.add(row["id"])
+        # The playing row, and those already passed that can still be chosen: ids only, never one of the rows to come.
+        passed, playing = queue.get("passed", []), queue.get("playing")
+        others = [*passed, *([playing] if "playing" in queue else [])] if isinstance(passed, list) else [None]
+        if (
+            len(others) > 21
+            or not all(_hex(row, _H24) for row in others)
+            or len({*others, *seen}) != len(others) + len(seen)
+        ):
+            self._trace_read_failure("queue_rows_invalid", latest)
+            raise CommandRejected("room_queue_unavailable")
         autoplay = None
         if "autoplay" in value:
             autoplay = value["autoplay"]
@@ -707,6 +715,8 @@ class RoomQueue:
                 "expires_in_ms": int(remaining * 1000),
             },
             "items": items,
+            **({"passed": list(passed)} if passed and ACTION in value["actions"] and latest["status"] == "ready" else {}),
+            **({"playing": playing} if playing is not None else {}),
             "returned_count": len(queue["items"]),
             "truncated": queue["truncated"],
             "actions": value["actions"] if latest["status"] == "ready" else [],
@@ -785,10 +795,9 @@ class RoomQueue:
                     "revision_mismatch",
                 ),
                 (
-                    action == ACTION and not any(
-                        row["id"] == request["args"]["occurrence_id"]
-                        for row in value["queue"]["items"]
-                    ),
+                    action == ACTION
+                    and request["args"]["occurrence_id"]
+                    not in (*(row["id"] for row in value["queue"]["items"]), *value["queue"].get("passed", ())),
                     "occurrence_missing",
                 ),
             )

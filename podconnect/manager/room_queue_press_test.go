@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -394,5 +395,66 @@ func TestSixQuickSkipsAreSentOnceEachInTurn(t *testing.T) {
 				t.Fatalf("sent %d, at once %d", sent.Load(), most.Load())
 			}
 		})
+	}
+}
+
+// A row the last jump went past is still on a screen: it can be chosen, on the engine's own observation, also while the
+// rows to come are Spotify's own suggestions. An older Control, which does not ask, sees no new field.
+func TestQueuePassedRowCanBeChosen(t *testing.T) {
+	for _, preview := range []bool{false, true} {
+		f := newRoomQueueFixture(t)
+		f.PrepareOccurrence = rowID("9")
+		rpc := roomQueueRPC
+		roomQueueRPC = func(ctx context.Context, base, method, path string, body []byte, autoplay bool) ([]byte, error) {
+			raw, err := rpc(ctx, base, method, path, body, autoplay)
+			var n nativeRoomQueueState
+			if err != nil || !strings.HasPrefix(path, "/player/room_transport/bound-queue?") || json.Unmarshal(raw, &n) != nil {
+				if strings.HasSuffix(path, "/bound-prepare") && autoplay {
+					t.Error("a passed row was asked for as a suggestion")
+				}
+				return raw, err
+			}
+			n.Playing, n.Passed = rowID("7"), []string{rowID("8"), rowID("9")}
+			if preview {
+				side, _ := json.Marshal(nativeQueueAutoplayPreview{Kind: "preview", Observation: strings.Repeat("e", 32), Revision: n.Revision, Expires: 9000,
+					Items:      []queueNativeItem{{rowID("5"), 0, "spotify:track:AAAAAAAAAAAAAAAAAAAAAA", false}},
+					DisplayIDs: map[string]string{rowID("5"): "display-" + rowID("6")}})
+				n.Items, n.Metadata, n.Autoplay = []queueNativeItem{}, nil, (*json.RawMessage)(&side)
+			}
+			return json.Marshal(n)
+		}
+		header := []string{}
+		if preview {
+			header = append(header, "1")
+		}
+		if out := f.read(t, header...); out.Code != 200 || strings.Contains(out.Body.String(), "passed") || strings.Contains(out.Body.String(), "playing") {
+			t.Fatal(preview, out.Code, out.Body.String())
+		}
+		q := url.Values{"account_user_id": {f.Scope.Account}, "target_id": {f.Scope.Target}, "room_id": {f.Scope.Room}, "homepod_id": {f.Scope.Homepod}}
+		request, out := httptest.NewRequest(http.MethodGet, "/api/room-queue/state?"+q.Encode(), nil), httptest.NewRecorder()
+		request.Header.Set(roomQueuePassedHeader, "1")
+		if preview {
+			request.Header.Set(roomQueueAutoplayHeader, "1")
+		}
+		roomQueueStateHandler(out, request)
+		var reply struct {
+			Queue struct {
+				Observation string   `json:"observation_id"`
+				Playing     string   `json:"playing"`
+				Passed      []string `json:"passed"`
+			} `json:"queue"`
+		}
+		if out.Code != 200 || json.Unmarshal(out.Body.Bytes(), &reply) != nil || reply.Queue.Playing != rowID("7") || len(reply.Queue.Passed) != 2 {
+			t.Fatal(preview, out.Code, out.Body.String())
+		}
+		if gone := f.prepareSelection(t, queueSelection{reply.Queue.Observation, "session", 7, rowID("7")}); gone.Code != 409 {
+			t.Fatal("the playing row was taken as a choice")
+		}
+		if out := f.prepareSelection(t, queueSelection{reply.Queue.Observation, "session", 7, rowID("9")}); out.Code != 200 {
+			t.Fatal(preview, out.Code, out.Body.String())
+		}
+		if f.LastSelection.Observation != strings.Repeat("a", 32) || f.LastSelection.Occurrence != rowID("9") {
+			t.Fatal("not chosen on the engine's own observation", f.LastSelection)
+		}
 	}
 }

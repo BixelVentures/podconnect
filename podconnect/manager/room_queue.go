@@ -21,6 +21,9 @@ import (
 const roomQueuePurpose = "queue_occurrence_v1"
 const roomQueueAutoplayHeader = "X-Podconnect-Queue-Autoplay"
 
+// An older Control refuses a queue with fields it does not know: it gets the passed rows only when it asks for them.
+const roomQueuePassedHeader = "X-Podconnect-Queue-Passed"
+
 type queueSelection struct {
 	Observation string `json:"observation_id"`
 	Session     string `json:"session_id"`
@@ -64,6 +67,9 @@ type nativeRoomQueueState struct {
 	Writer      queueWriterProof                `json:"writer_proof"`
 	Physical    bool                            `json:"physical_result_verified"`
 	Autoplay    *json.RawMessage                `json:"autoplay,omitempty"`
+	// The playing row, and the rows before it that can still be chosen, nearest first.
+	Playing string   `json:"playing,omitempty"`
+	Passed  []string `json:"passed,omitempty"`
 }
 
 type queueAutoplayDisplay struct {
@@ -141,6 +147,7 @@ type roomQueueRead struct {
 	// Tail rows select through the native autoplay preview, by row.
 	Tail        map[string]queueSelection
 	AllowAppend bool
+	Plain       string // the engine's own observation, which a passed row is chosen on
 }
 type roomQueuePrepareRequest struct {
 	Scope  roomTransportScope      `json:"scope"`
@@ -355,10 +362,24 @@ func validQueueSelection(s queueSelection, state nativeRoomQueueState) bool {
 			return true
 		}
 	}
-	return false
+	return slices.Contains(state.Passed, s.Occurrence)
+}
+
+func validQueuePassed(n nativeRoomQueueState) bool {
+	rows := map[string]bool{"": true}
+	for _, item := range n.Items {
+		rows[item.ID] = true
+	}
+	for _, id := range append(slices.Clone(n.Passed), n.Playing) {
+		if id != "" && (rows[id] || !queueOptionPattern.MatchString(id)) {
+			return false
+		}
+		rows[id] = true
+	}
+	return len(n.Passed) <= 20 && !slices.Contains(n.Passed, "")
 }
 func validQueueState(n nativeRoomQueueState, claim startClaim, scope roomTransportScope) bool {
-	return n.Schema == "podconnect.native_room_queue_state.v1" && n.Ready && n.Purpose == roomQueuePurpose && !n.Physical && validTransportIdentity(n.Owner, scope) && queueOwnerSafe(n.Owner) && n.Owner.Incarnation == claim.Proof.AliasBinding.Incarnation && n.Owner.Registry == claim.Proof.AliasBinding.Registry && queueObservationPattern.MatchString(n.Observation) && n.Revision < 1<<53 && n.Expires > 0 && n.Expires <= 10000 && validQueueItems(n.Items) && validQueueWriter(n.Writer, claim)
+	return n.Schema == "podconnect.native_room_queue_state.v1" && n.Ready && n.Purpose == roomQueuePurpose && !n.Physical && validTransportIdentity(n.Owner, scope) && queueOwnerSafe(n.Owner) && n.Owner.Incarnation == claim.Proof.AliasBinding.Incarnation && n.Owner.Registry == claim.Proof.AliasBinding.Registry && queueObservationPattern.MatchString(n.Observation) && n.Revision < 1<<53 && n.Expires > 0 && n.Expires <= 10000 && validQueueItems(n.Items) && validQueuePassed(n) && validQueueWriter(n.Writer, claim)
 }
 
 // projectQueueAutoplay changes queue authority only for a fully bound preview.
@@ -550,6 +571,7 @@ func roomQueueStateHandler(w http.ResponseWriter, r *http.Request) {
 		roomReject(w, "room_queue_state", "native_room_queue_unavailable", "native room queue unavailable", 409)
 		return
 	}
+	plain := n.Observation
 	display, valid := projectQueueAutoplay(&n, opted)
 	if !valid {
 		roomReject(w, "room_queue_state", "native_room_queue_unavailable", "native room queue unavailable", 409)
@@ -583,15 +605,17 @@ func roomQueueStateHandler(w http.ResponseWriter, r *http.Request) {
 		roomReject(w, "room_queue_state", "expired", "expired", 409)
 		return
 	}
+	asked := r.Header.Values(roomQueuePassedHeader)
+	passed := len(asked) == 1 && asked[0] == "1" && len(n.Passed) > 0
 	actions := []string{}
 	if routed && display.Kind != "pending" {
 		edit := r.Header.Values("X-PodConnect-Queue-Edit")
 		// The new occurrence must fit in the bounded native observation.
 		allowAppend := len(edit) == 1 && edit[0] == "1" && len(values) == 0 && n.Revision < (1<<53)-1 && (len(n.Items) < 20 || !n.Items[19].Queued)
-		read := roomQueueRead{n, o.Identity, claim, started.Add(time.Duration(n.Expires) * time.Millisecond), display.Kind == "preview", display.tail, allowAppend}
+		read := roomQueueRead{n, o.Identity, claim, started.Add(time.Duration(n.Expires) * time.Millisecond), display.Kind == "preview", display.tail, allowAppend, plain}
 		keepRoomQueueRead(&read)
 		offered = true
-		if !allowAppend || len(n.Items) > 0 {
+		if !allowAppend || len(n.Items) > 0 || passed {
 			actions = append(actions, "play_queue_occurrence")
 		}
 		if allowAppend {
@@ -602,6 +626,12 @@ func roomQueueStateHandler(w http.ResponseWriter, r *http.Request) {
 	queue := map[string]any{"observation_id": n.Observation, "queue_revision": n.Revision, "expires_after_ms": remaining, "items": n.Items, "truncated": n.Truncated}
 	if values := r.Header.Values("X-Podconnect-Queue-Metadata"); len(values) == 1 && values[0] == "1" && len(n.Metadata) > 0 {
 		queue["metadata"] = n.Metadata
+	}
+	if passed {
+		queue["passed"] = n.Passed
+	}
+	if len(asked) == 1 && asked[0] == "1" && n.Playing != "" {
+		queue["playing"] = n.Playing
 	}
 	var route any // null: read-only, no output route to jump on
 	if routed {
@@ -715,6 +745,8 @@ func roomQueuePrepareHandler(w http.ResponseWriter, r *http.Request) {
 	selection, autoplay := request.Queue, read.Autoplay
 	if routed, ok := read.Tail[request.Queue.Occurrence]; ok {
 		selection, autoplay = routed, true
+	} else if slices.Contains(read.Native.Passed, request.Queue.Occurrence) {
+		selection.Observation, autoplay = read.Plain, false
 	}
 	nativeBody := map[string]any{"account_user_id": request.Scope.Account, "target_id": request.Scope.Target, "room_id": request.Scope.Room, "homepod_id": request.Scope.Homepod, "action": "queue", "volume_percent": 0, "queue": selection}
 	var echoed any = request.Queue
