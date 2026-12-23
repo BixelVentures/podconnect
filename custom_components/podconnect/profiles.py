@@ -147,7 +147,7 @@ class ProfileApi(SpotifyApi):
         except OAuth2TokenRequestReauthError as err:
             # The person whose login ended is asked, never the home.
             self._entry.async_start_reauth(self._hass)
-            raise LoginNeeded("Spotify asks for a new login") from err
+            raise LoginNeeded("Spotify asks for a new login", self.owner()[0]) from err
 
 
 @dataclass
@@ -615,15 +615,16 @@ class Profiles:
             if self._open == account.id:
                 self._open = None
             self._fail(account.id, reason)
-            raise explain(
-                HomeAssistantError("The chosen profile could not log in"),
-                code="profile_login_failed",
-                unknown=reason == UNKNOWN,
-            )
+            failed = HomeAssistantError("The chosen profile could not log in")
+            if reason == NEEDS_LOGIN:
+                raise explain(failed, LoginNeeded("Spotify asks for a new login", account.entry.title))
+            raise explain(failed, code="profile_login_failed", unknown=reason == UNKNOWN)
         start.account = account.id
         start.logged_in = True  # `_resolve` has closed the choice this login answers; one made meanwhile stands.
         if why is not None:
-            self._gave_way(asked, why.code)
+            # A wall knows these two; that the login has ended, it sees on the person themselves.
+            ended = why.code == "spotify_login_needed"
+            self._gave_way(asked, "profile_unconfirmed" if ended else why.code)
         if before == account.id:
             return
         await self._data.rooms.async_refresh()  # The song the login ended is not shown as somebody else's.

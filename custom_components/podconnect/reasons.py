@@ -9,6 +9,8 @@ Home Assistant sends these with the error (websocket ``call_service``; ``HomeAss
     ``outcome``  ``nothing_happened``: the music is as it was, and the person may simply press again.
                  ``unknown``: it may have happened or may still happen. Show »ikke bekræftet« and let the room's own
                  state tell; it is never sent again by itself.
+    ``account``  only with ``spotify_login_needed``: whose login it is, as the wall shows the name. Left out when
+                 the home has one account.
     ``until``    only with ``spotify_paused``: when Spotify takes calls again (ISO 8601, UTC).
 
 The message text is unchanged, so a panel that does not know the codes keeps working as before.
@@ -19,7 +21,7 @@ from __future__ import annotations
 from datetime import timedelta
 
 from aiohttp import ClientConnectorError, ClientError, ConnectionTimeoutError
-from homeassistant.exceptions import OAuth2TokenRequestReauthError
+from homeassistant.exceptions import HomeAssistantError, OAuth2TokenRequestReauthError
 from homeassistant.util import dt as dt_util
 
 from .api import LoginNeeded, ProfileRefused, SpotifyApiError
@@ -101,7 +103,10 @@ def explain(error, cause: BaseException | None = None, *, code: str | None = Non
         unknown = unknown and not refused
         placeholders = {"outcome": UNKNOWN if unknown else NOTHING_HAPPENED}
         code = code or code_of(cause, unknown=unknown)
-        if refused:
+        if code == "spotify_login_needed":
+            if whose := cause.name if refused else getattr(cause, "account", ""):
+                placeholders["account"] = whose
+        elif refused:
             placeholders["name"] = cause.name
         wait = getattr(cause, "retry_after", None)
         if code == "spotify_paused" and wait is not None:
@@ -109,3 +114,9 @@ def explain(error, cause: BaseException | None = None, *, code: str | None = Non
         error.translation_domain, error.translation_key = DOMAIN, code
         error.translation_placeholders = placeholders
     return error
+
+
+def unread(message: str, cause: BaseException) -> HomeAssistantError:
+    """A list or a search that failed: its own words, and a code only when a login has ended."""
+    failed = HomeAssistantError(message)
+    return explain(failed, cause) if code_of(cause) == "spotify_login_needed" else failed

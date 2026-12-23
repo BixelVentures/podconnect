@@ -19,6 +19,7 @@ from .api import SpotifyApiError
 from .artwork import spotify_image_artwork, spotify_playlist_artwork
 from .const import DOMAIN
 from .observations import current
+from .reasons import unread
 
 SHELF_MAX_LIMIT = 20
 COLLECTION_MAX_TOTAL = 10000
@@ -445,7 +446,7 @@ def _owner_scope(hass, library_owner, account, label):
 def _provider_error(err, label):
     if isinstance(err, SpotifyApiError) and err.status == 429:
         return RateLimited("Spotify rate limited " + label + "; try again later")
-    return HomeAssistantError("Spotify " + label + " unavailable")
+    return unread("Spotify " + label + " unavailable", err)
 
 
 async def _read(owner, check_owner, before_send, label, path, params, max_bytes):

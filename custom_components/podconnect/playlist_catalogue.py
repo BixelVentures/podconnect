@@ -8,13 +8,14 @@ from urllib.parse import parse_qs, urlsplit
 import voluptuous as vol
 from aiohttp import ClientError
 from homeassistant.core import SupportsResponse
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, OAuth2TokenRequestReauthError
 
 from .accounts import library_api, library_scope
-from .api import SpotifyApiError
+from .api import LoginNeeded, SpotifyApiError
 from .artwork import spotify_playlist_artwork
 from .const import DOMAIN
 from .observations import current
+from .reasons import unread
 
 PLAYLIST = re.compile(r"^spotify:playlist:[A-Za-z0-9]{22}$")
 
@@ -71,7 +72,10 @@ def register_playlist_search(hass, library_owner, query_validator, limit_validat
         include_artwork = call.data["include_artwork"]
         entry, owner = library_owner(hass, account)
         epoch, scope = owner.coordinator.owner_epoch, library_scope(entry, owner)
-        raw = await library_api(owner).search(query, types="playlist", limit=limit)
+        try:
+            raw = await library_api(owner).search(query, types="playlist", limit=limit)
+        except (LoginNeeded, OAuth2TokenRequestReauthError) as err:
+            raise unread("Spotify playlist search failed", err) from err
         current(hass, entry.entry_id, owner)
         if library_scope(entry, owner) != scope:
             raise HomeAssistantError("Playlist owner replaced")
@@ -213,7 +217,7 @@ def register_user_playlists(hass, library_owner):
                 raw = await library_api(owner).user_playlists(limit, owner_guard=before_send)
         except (SpotifyApiError, ClientError, TimeoutError, ValueError) as err:
             check_owner()
-            raise HomeAssistantError("Spotify user playlists unavailable") from err
+            raise unread("Spotify user playlists unavailable", err) from err
         check_owner()
         return project_user_playlists(raw, account, epoch, limit)
 
