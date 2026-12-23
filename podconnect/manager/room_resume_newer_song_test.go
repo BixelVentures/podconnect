@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -57,5 +58,32 @@ func TestResumeLeavesANewerSongAlone(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The pause was in the song's last second: after play it ends, and the list's own next song begins before the speaker
+// is started. That is the family's music going on, not a newer wish: it is left alone, but it must be heard.
+func TestResumeAtTheEndOfASongStartsTheSpeaker(t *testing.T) {
+	f := newSoundFixture(t)
+	f.pausedSince(time.Minute)
+	f.staleStream = true // the sound follows with the next song only
+	old := resumeReplyWait
+	resumeReplyWait = 20 * time.Millisecond
+	t.Cleanup(func() { resumeReplyWait = old })
+	code, reply := roomControl(t, `{"room_id":"r7","action":"resume"}`)
+	f.mu.Lock()
+	f.track, f.positionMS, f.staleStream = "spotify:track:00000000000000000NEXT01", 0, false
+	f.pcmBytes += 1 << 20
+	f.mu.Unlock()
+	time.Sleep(1200 * time.Millisecond)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.enginePaused || f.ownTone != "play" {
+		t.Fatalf("play answered %d ok=%t, the engine plays, and the speaker is at %s", code, reply.OK, f.ownTone)
+	}
+	for _, write := range f.writes {
+		if strings.Contains(write, "seek") || strings.Contains(write, "3678/player/play") || strings.Contains(write, "pause") {
+			t.Fatal("the next song was touched", f.writes)
+		}
 	}
 }

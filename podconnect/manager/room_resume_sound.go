@@ -217,12 +217,13 @@ func (t healTicket) superseded() bool { return roomControlOrder.gen.Load() != ui
 // soundFollows waits until the engine has written PCM since mark, then makes
 // sure OwnTone plays it (a stopped or suspended pipe is started only now, on a
 // filled FIFO). Without a byte measurement it falls back to starting OwnTone.
+// Another song may have begun meanwhile, the list's next one or a newer choice: it needs the speaker just the same.
 func soundFollows(primary *Room, snap playbackSnapshot, mark uint64, measured bool, wait time.Duration, t healTicket) bool {
 	if t.superseded() {
 		return false
 	}
 	if !measured {
-		if movedOn(primary.Librespot, snap) {
+		if otherAccount(primary.Librespot, snap) {
 			return false
 		}
 		if state := owntonePlayerState(primary.OwnTone); state == "pause" || state == "stop" {
@@ -251,7 +252,7 @@ func soundFollows(primary *Room, snap playbackSnapshot, mark uint64, measured bo
 			return false
 		}
 		if !asked && (state == "pause" || state == "stop") {
-			if movedOn(primary.Librespot, snap) {
+			if otherAccount(primary.Librespot, snap) {
 				return false
 			}
 			asked = true
