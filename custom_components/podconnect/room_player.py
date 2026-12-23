@@ -126,6 +126,11 @@ class _Start:
         rows = (self._data.rooms.data or {}).values()
         self.replaced |= {(row.get("track") or {}).get("uri") for row in rows}
 
+    def withdraw_unsent(self) -> None:
+        """A newer press decided something else. A song that Spotify already has is left to that press."""
+        if self.wanted and self.sent_at is None:
+            self._data.start = None
+
     @property
     def over(self) -> bool:
         """Sent so long ago that nothing is on its way any more."""
@@ -547,14 +552,22 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
         finally:
             unsub()
 
+    def _skipping(self) -> None:
+        """The newest press decides: a song chosen before this one, and not sent yet, is not sent. In a silent room
+        there is nothing to skip, and the start goes on."""
+        self._pressed += 1
+        start, row = self._entry.runtime_data.start, self._row or {}
+        if start is not None and row.get("source") == "spotify" and row.get("state") in ("playing", "paused"):
+            start.withdraw_unsent()
+
     async def async_media_next_track(self) -> None:
         self._allowed("next")
-        self._pressed += 1
+        self._skipping()
         await self._control("next")
 
     async def async_media_previous_track(self) -> None:
         self._allowed("previous")
-        self._pressed += 1
+        self._skipping()
         await self._control("previous")
 
     async def async_media_seek(self, position: float) -> None:
@@ -705,7 +718,7 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
                 # Always, also when the engine is already this room's: Speakers answers only once this
                 # room's HomePod is the engine's only output, so the start can sound nowhere else
                 # (Green 30 Nov 15:08: a start in Køkkenalrum played on Freja's still-selected HomePod).
-                await speakers.move(self.room_id, catalog)
+                await speakers.move(self.room_id, catalog, start=True)
             engine = await speakers.start_identity()
             start.check()
             if list_uri:

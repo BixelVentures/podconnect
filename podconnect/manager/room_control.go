@@ -182,10 +182,10 @@ func (q roomControlRequest) invalid() string {
 // long pause) stops at its next step when a newer command comes, so a pause
 // pressed meanwhile is never overtaken by the heal (function review 30 Nov §3.3).
 func roomControlSpotify(primary, room *Room, q roomControlRequest) error {
-	my := roomControlOrder.gen.Add(1)
 	if q.Action == "resume" {
-		return roomControlResume(primary, room, healTicket(my))
+		return roomControlResume(primary, room, resumePlace())
 	}
+	roomControlOrder.gen.Add(1)
 	roomControlOrder.mu.Lock()
 	defer roomControlOrder.mu.Unlock()
 	base := primary.Librespot
@@ -242,6 +242,13 @@ var roomControlOrder struct {
 	mu   sync.Mutex
 	gen  atomic.Uint64
 	sent atomic.Uint64
+	// resumes counts the places resumes took: they choose no song, so an older queue press is not overtaken by one.
+	resumes atomic.Uint64
+}
+
+func resumePlace() healTicket {
+	roomControlOrder.resumes.Add(1)
+	return healTicket(roomControlOrder.gen.Add(1))
 }
 
 // roomControlMoves is said just before a command that moves the engine in its queue (a skip, a jump, a track loaded

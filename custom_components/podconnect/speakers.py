@@ -154,6 +154,7 @@ class SpeakersClient:
         queue_metadata: bool = False,
         queue_autoplay: bool = False,
         queue_edit: bool = False,
+        start: bool = False,
         playback_cursor: str | None = None,
         control: _ControlAttempt | None = None,
     ):
@@ -166,6 +167,8 @@ class SpeakersClient:
         if queue_metadata:
             headers["X-Podconnect-Queue-Metadata"] = "1"
             headers["X-Podconnect-Queue-Passed"] = "1"
+        if start:
+            headers["X-Podconnect-Start"] = "1"
         if queue_edit:
             headers["X-PodConnect-Queue-Edit"] = "1"
         if queue_autoplay:
@@ -299,8 +302,10 @@ class SpeakersClient:
         catalog: dict,
         *,
         idle_only: bool = False,
+        start: bool = False,
         execution_guard=None,
     ) -> dict:
+        """Select the room. ``start``: a new song follows, so Speakers drops what it is still doing for an older press."""
         matches = [row for row in catalog["aliases"] if row["room_id"] == target]
         if len(matches) != 1:
             raise SpeakersError("Configured alias is unavailable")
@@ -314,7 +319,7 @@ class SpeakersClient:
             body["idle_only"] = True
         if execution_guard is not None:
             execution_guard()
-        reply = await self._request("POST", "/api/room-switch", body)
+        reply = await self._request("POST", "/api/room-switch", body, start=start)
         if execution_guard is not None:
             execution_guard()
         if (

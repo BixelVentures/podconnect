@@ -751,6 +751,7 @@ class RoomQueue:
             )
             return rejected
 
+        start = commands.data.start  # A song chosen before this press; one chosen after it is a newer wish.
         try:
             if not await commands.idle(ROOM_QUEUE_TURN_S):
                 return reject("control_busy", logging.INFO)
@@ -861,6 +862,7 @@ class RoomQueue:
                 return reject("expired_after_speakers")
             self.preparations[staged["prepare_id"]] = {
                 "request": copy.deepcopy(request),
+                "start": start,
                 "scope": scope,
                 "deadline": deadline,
                 "fingerprint": _fingerprint(request),
@@ -936,6 +938,11 @@ class RoomQueue:
             raise CommandRejected("room_queue_expired")
         self._fresh(hass, request, record["scope"])
         guard()
+        start = self.commands.data.start
+        if request["action"] == ACTION and start is not None:
+            if start is not record["start"] and not start.over:
+                raise CommandNotSent("room_queue_superseded")
+            start.withdraw_unsent()
         sending()
         try:
             ack = await self.commands.data.speakers.commit_room_queue(ctx["prepare_id"])

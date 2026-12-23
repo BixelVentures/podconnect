@@ -458,3 +458,47 @@ func TestQueuePassedRowCanBeChosen(t *testing.T) {
 		}
 	}
 }
+
+// Control selects the room before it starts a chosen song there. From then on an older queue press or resume is not
+// sent; a plain move of the music changes nothing for them.
+func TestAStartOnItsWayIsNewerThanQueueAndResume(t *testing.T) {
+	for _, start := range []bool{false, true} {
+		e := newJumpEngine(t)
+		if e.read(t).Code != 200 {
+			t.Fatal("read")
+		}
+		id, healing := preparedID(t, e.choose(t, "4")), currentHeal()
+		request := httptest.NewRequest(http.MethodPost, "/api/room-switch", strings.NewReader(`{}`))
+		if start {
+			request.Header.Set("X-Podconnect-Start", "1")
+		}
+		roomSwitchHandler(httptest.NewRecorder(), request)
+		if healing.superseded() != start {
+			t.Fatal("resume", start)
+		}
+		if out := commitID(id); start != (out.Code == 409 && strings.Contains(out.Body.String(), "superseded")) || start != (e.commits == 0) {
+			t.Fatal("queue press", start, out.Code, out.Body.String())
+		}
+	}
+}
+
+// Play pressed just after a row chooses no other song. The row is not sent on a queue the resume may have changed, but
+// it is not called overtaken either: it may be made again. Anything else that came after it still wins.
+func TestQueuePressIsNotOvertakenByAResume(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		others     uint64
+		superseded bool
+	}{{"resume", 0, false}, {"resume and next", 1, true}} {
+		e := newJumpEngine(t)
+		if e.read(t).Code != 200 {
+			t.Fatal("read")
+		}
+		id := preparedID(t, e.choose(t, "4"))
+		resumePlace()
+		roomControlOrder.gen.Add(test.others)
+		if out := commitID(id); out.Code != 409 || strings.Contains(out.Body.String(), "superseded") != test.superseded || e.commits != 0 {
+			t.Fatal(test.name, out.Code, out.Body.String())
+		}
+	}
+}

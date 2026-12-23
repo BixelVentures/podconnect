@@ -159,6 +159,7 @@ type roomQueuePrepared struct {
 	// The room's command order when the row was chosen (roomControlOrder).
 	Order   uint64
 	Sent    uint64
+	Resumes uint64
 	Append  bool
 	Read    roomQueueRead
 	Native  nativeRoomQueuePrepare
@@ -709,7 +710,7 @@ func roomQueuePrepareHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer releaseRoomQueue()
-	order, sent := roomControlOrder.gen.Load(), roomControlOrder.sent.Load()
+	order, sent, resumes := roomControlOrder.gen.Load(), roomControlOrder.sent.Load(), roomControlOrder.resumes.Load()
 	roomQueueStore.Lock()
 	read := roomQueueReadFor(request.Queue.Observation)
 	stale := ""
@@ -803,7 +804,7 @@ func roomQueuePrepareHandler(w http.ResponseWriter, r *http.Request) {
 		roomReject(w, "room_queue_prepare", "expired", "expired", 409)
 		return
 	}
-	prepared := roomQueuePrepared{order, sent, trackURI != "", *read, n, o, nativeDeadline}
+	prepared := roomQueuePrepared{order, sent, resumes, trackURI != "", *read, n, o, nativeDeadline}
 	roomQueueStore.Lock()
 	if order == roomQueueStore.Before {
 		prepared.Order = roomQueueStore.Place // Only an older queue press came in between: this one is newer.
@@ -824,6 +825,12 @@ func supersedeRoomQueue() {
 	roomQueueStore.Unlock()
 }
 
+// newStart: a chosen song is on its way to the engine. It is newer than any queue press or resume still at work.
+func newStart() {
+	supersedeRoomQueue()
+	roomControlOrder.gen.Add(1)
+}
+
 // currentRoomQueuePrepared: the unused preparation with this id, or why it cannot be sent any more. use consumes it.
 func currentRoomQueuePrepared(id string, use bool) (*roomQueuePrepared, string) {
 	roomQueueStore.Lock()
@@ -838,6 +845,14 @@ func currentRoomQueuePrepared(id string, use bool) (*roomQueuePrepared, string) 
 		return nil, "superseded"
 	}
 	return nil, "stale_room_queue"
+}
+
+// overtaken: why a press at this place in the order is not sent now that others came after it.
+func (p *roomQueuePrepared) overtaken(place uint64) string {
+	if roomControlOrder.gen.Load()-place <= roomControlOrder.resumes.Load()-p.Resumes {
+		return "engine_moved" // Only resumes: the press may be made again.
+	}
+	return "superseded"
 }
 
 // takePlace puts the press in the room's order of commands, unless a newer command came after the row was chosen.
@@ -879,7 +894,7 @@ func roomQueueCommitHandler(w http.ResponseWriter, r *http.Request) {
 	if !prepared.Append { // Adding to the queue changes nothing that plays: it takes no place.
 		place, ok := prepared.takePlace()
 		if !ok {
-			refuse("superseded")
+			refuse(prepared.overtaken(prepared.Order))
 			return
 		}
 		if !waitRoomQueue(ctx, prepared.Expires, roomControlOrder.mu.TryLock) {
@@ -888,7 +903,7 @@ func roomQueueCommitHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		defer roomControlOrder.mu.Unlock()
 		if place.superseded() {
-			refuse("superseded")
+			refuse(prepared.overtaken(uint64(place)))
 			return
 		}
 		if roomControlOrder.sent.Load() != prepared.Sent {
