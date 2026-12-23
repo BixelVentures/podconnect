@@ -1,31 +1,89 @@
 diff --git a/daemon/autoplay_tail_test.go b/daemon/autoplay_tail_test.go
-index 1ac932b..6f25ff7 100644
+index 1ac932b..7980937 100644
 --- a/daemon/autoplay_tail_test.go
 +++ b/daemon/autoplay_tail_test.go
-@@ -160,3 +160,21 @@ func TestPreviewResultIsCachedPerContext(t *testing.T) {
+@@ -2,7 +2,9 @@ package daemon
+ 
+ import (
+ 	"context"
++	"io"
+ 	"net/http"
++	"strings"
+ 	"testing"
+ 	"time"
+ 
+@@ -160,3 +162,33 @@ func TestPreviewResultIsCachedPerContext(t *testing.T) {
  		})
  	}
  }
 +
 +// At the end the list is wound back to its first row before the station takes over. Previous goes back to the last
-+// song, which is the one that was heard, and not to that row.
++// song, which is the one that was heard, and not to that row; also when the end is a page that cannot be read.
 +func TestPreviousFromTheStationIsTheLastSongOfTheList(t *testing.T) {
-+	p, ctx := pc13ExistingPlayer(t, true), context.Background()
-+	list, err := tracks.NewTrackListFromContext(ctx, &librespot.NullLogger{}, nil, &connectpb.Context{Uri: p.state.player.ContextUri, Pages: []*connectpb.ContextPage{{Tracks: []*connectpb.ContextTrack{{Uri: "spotify:track:0000000000000000000008"}, {Uri: oldTrack}}}}})
-+	if err != nil || !list.GoStart(ctx) || !list.GoNext(ctx) {
-+		t.Fatal("fixture", err)
-+	}
-+	p.state.tracks, p.state.player.Track = list, list.CurrentTrack()
-+	cacheCurrentStation(t, p, tailStationFixture(t, "invalid-station-row"))
-+	if _, err := p.advanceNext(ctx, false, false); err != nil {
-+		t.Fatal(err)
-+	}
-+	if !p.state.tracks.GoPrev() || p.state.tracks.CurrentTrack().Uri != oldTrack {
-+		t.Fatal("previous gives", p.state.tracks.CurrentTrack().Uri)
++	const first, added = "spotify:track:0000000000000000000008", "spotify:track:0000000000000000000099"
++	for _, page := range []string{"", "hm://next"} {
++		for _, last := range []string{oldTrack, added} {
++			p, ctx := pc13ExistingPlayer(t, true), context.Background()
++			sp := pc13Spclient(t, pc13RoundTrip(func(r *http.Request) (*http.Response, error) {
++				return &http.Response{StatusCode: 503, Header: make(http.Header), Request: r, Body: io.NopCloser(strings.NewReader("x"))}, nil
++			}))
++			list, err := tracks.NewTrackListFromContext(ctx, &librespot.NullLogger{}, sp, &connectpb.Context{Uri: p.state.player.ContextUri, Pages: []*connectpb.ContextPage{{NextPageUrl: page, Tracks: []*connectpb.ContextTrack{{Uri: first}, {Uri: oldTrack}}}}})
++			if err != nil || !list.GoStart(ctx) || !list.GoNext(ctx) {
++				t.Fatal("fixture", err)
++			}
++			if last == added {
++				list.AddToQueue(&connectpb.ContextTrack{Uri: added, Uid: "q1"})
++				list.GoNext(ctx)
++			}
++			p.state.tracks, p.state.player.Track = list, list.CurrentTrack()
++			cacheCurrentStation(t, p, tailStationFixture(t, "invalid-station-row"))
++			if _, err := p.advanceNext(ctx, false, false); err != nil {
++				t.Fatal(err)
++			}
++			if !p.state.tracks.GoPrev() || p.state.tracks.CurrentTrack().Uri != last {
++				t.Errorf("page %q: previous gives %s, heard last %s", page, p.state.tracks.CurrentTrack().Uri, last)
++			}
++		}
 +	}
 +}
+diff --git a/daemon/connect_false_play_test.go b/daemon/connect_false_play_test.go
+index c6816f4..4ec7fa7 100644
+--- a/daemon/connect_false_play_test.go
++++ b/daemon/connect_false_play_test.go
+@@ -314,13 +314,20 @@ func TestPC58UnplayableFallbackRetainsContextOrStopsOnce(t *testing.T) {
+ 				p.prodInfo = &ProductInfo{}
+ 				p.prefetchTimer = time.NewTimer(time.Hour)
+ 				defer p.prefetchTimer.Stop()
+-				list, err := tracks.NewTrackListFromContext(ctx, log, nil, &connectpb.Context{Uri: pc13ContextURI, Pages: []*connectpb.ContextPage{{Tracks: []*connectpb.ContextTrack{{Uri: first}, {Uri: second}}}}})
++				rows := []*connectpb.ContextTrack{{Uri: first}, {Uri: second}}
++				if success {
++					rows = append([]*connectpb.ContextTrack{{Uri: "spotify:track:0000000000000000000005"}}, rows...) // This one was heard.
++				}
++				list, err := tracks.NewTrackListFromContext(ctx, log, nil, &connectpb.Context{Uri: pc13ContextURI, Pages: []*connectpb.ContextPage{{Tracks: rows}}})
+ 				if err != nil {
+ 					t.Fatal(err)
+ 				}
+ 				if err := list.TrySeek(ctx, func(*connectpb.ContextTrack) bool { return true }); err != nil {
+ 					t.Fatal(err)
+ 				}
++				if success && !list.GoNext(ctx) {
++					t.Fatal("fixture")
++				}
+ 				p.state.tracks = list
+ 				p.state.player.Track = list.CurrentTrack()
+ 				p.state.player.Options = &connectpb.ContextPlayerOptions{RepeatingTrack: true}
+@@ -333,6 +340,9 @@ func TestPC58UnplayableFallbackRetainsContextOrStopsOnce(t *testing.T) {
+ 					if err != nil || !hasNext || p.aliasRetired || p.roomVolumeClosing || p.state.tracks != list || p.primaryStream == nil || p.state.player.Track.Uri != second || !p.state.player.IsPlaying || p.state.player.IsBuffering || inactive != 0 || len(p.logout) != 0 {
+ 						t.Fatal("recoverable skip destroyed context or failed valid successor", hasNext, err)
+ 					}
++					if back, err := list.PrepareTransport(ctx, true, 0); err != nil || back.CurrentTrack().Uri != rows[0].Uri {
++						t.Fatal("previous goes to a song that nobody heard", err, back.CurrentTrack().Uri)
++					}
+ 				} else {
+ 					if err == nil || hasNext || !p.aliasRetired || !p.roomVolumeClosing || p.state.player.IsPlaying || p.state.player.IsBuffering || p.primaryStream != nil || inactive != 1 || len(p.logout) != 1 {
+ 						t.Fatal("exhausted fallback did not terminalize once", hasNext, err, inactive)
 diff --git a/daemon/controls.go b/daemon/controls.go
-index 66df73b..68a077e 100644
+index 66df73b..b9aa5bb 100644
 --- a/daemon/controls.go
 +++ b/daemon/controls.go
 @@ -153,6 +153,7 @@ func (p *AppPlayer) handlePlayerEvent(ctx context.Context, ev *player.Event) {
@@ -53,6 +111,14 @@ index 66df73b..68a077e 100644
  	p.state.player.Track = ctxTracks.CurrentTrack()
  	p.state.player.PrevTracks = ctxTracks.PrevTracks()
  	p.state.player.NextTracks = ctxTracks.NextTracks(ctx, nil)
+@@ -903,6 +905,7 @@ func (p *AppPlayer) advanceNext(ctx context.Context, forceNext, drop bool) (bool
+ 			return false, err
+ 		}
+ 
++		p.state.tracks.DoesNotPlay()
+ 		return p.advanceNext(ctx, true, drop)
+ 	} else if err != nil {
+ 		return false, fmt.Errorf("failed loading current track (advance to %s): %w", uri, err)
 diff --git a/daemon/player.go b/daemon/player.go
 index a19fb53..f4cb41d 100644
 --- a/daemon/player.go
@@ -580,7 +646,7 @@ index cb9be00..68932be 100644
  	}
  
 diff --git a/tracks/tracks.go b/tracks/tracks.go
-index 51e230e..254881d 100644
+index 51e230e..2324ec2 100644
 --- a/tracks/tracks.go
 +++ b/tracks/tracks.go
 @@ -32,7 +32,8 @@ type List struct {
@@ -589,39 +655,42 @@ index 51e230e..254881d 100644
  	identity uint64      // tells this list's rows from another list's (queue_rows.go)
 -	heard    []heardSong // what this list played before the current song, oldest first
 +	heard    []heardSong // what played before the current song, oldest first; also before this list
-+	unplayed bool        // the list came to its end: the song it stands on is not one that is heard
++	unplayed bool        // the song it stands on is not one that is heard: the list came to its end, or the song cannot play
  }
  
  func NewTrackListFromContext(ctx context.Context, log_ librespot.Logger, sp *spclient.Spclient, spotCtx *connectpb.Context) (_ *List, err error) {
-@@ -290,7 +291,7 @@ func (tl *List) GoNext(ctx context.Context) bool {
+@@ -290,7 +291,6 @@ func (tl *List) GoNext(ctx context.Context) bool {
  // GoNextWithError keeps exhaustion distinct from a failed page read.
  func (tl *List) GoNextWithError(ctx context.Context) (bool, error) {
  	tl.invalidateQueueObservation()
 -	heard := tl.heard
-+	heard, unplayed := tl.heard, tl.unplayed
  	tl.leave() // Also at the end of the list: the caller goes to its start.
  	if tl.playingQueue {
  		tl.queue = tl.queue[1:]
-@@ -310,13 +311,21 @@ func (tl *List) GoNextWithError(ctx context.Context) (bool, error) {
+@@ -309,12 +309,22 @@ func (tl *List) GoNextWithError(ctx context.Context) (bool, error) {
+ 		return true, nil
  	}
  
- 	if err := iter.error(); err != nil {
+-	if err := iter.error(); err != nil {
 -		tl.heard = heard
-+		tl.heard, tl.unplayed = heard, unplayed
- 		return false, err
- 	}
- 
+-		return false, err
 +	tl.unplayed = true
- 	return false, nil
- }
++	return false, iter.error()
++}
++
++// DoesNotPlay says that the current song cannot be heard, so it is not one to go back to.
++func (tl *List) DoesNotPlay() {
++	if tl != nil {
++		tl.unplayed = true
+ 	}
++}
  
+-	return false, nil
 +// Plays says that the current song is heard now.
 +func (tl *List) Plays() {
 +	if tl != nil {
 +		tl.unplayed = false
 +	}
-+}
-+
+ }
+ 
  func (tl *List) GoPrev() bool {
- 	tl.invalidateQueueObservation()
- 	if tl.backToHeard() {
