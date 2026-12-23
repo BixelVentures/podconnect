@@ -85,7 +85,7 @@ class FollowedWorld(huset.HusetWorld):
     async def plays(self, person=EMIL, state="playing", uri=SONG, at=151_000, context=None, coming=()):
         """The person's music in the kitchen, and what is to come there."""
         self.track, self.list, self.coming = track(uri, at), context, list(coming)
-        self.mark = str(int(self.mark) + 1)
+        self.mark += "+"
         await self.on_speaker(person, state)
         await self.until(lambda: self.data.profiles.followed._reading is None)
 
@@ -577,6 +577,23 @@ class GoOnTests(FollowedWorld):
                 await self.until(self.offer)
                 await self.go_on(self.offer())
                 self.assertEqual(self.bodies[-1].get("context_uri"), MINE)
+
+    async def test_only_the_first_song_after_the_start_is_known_to_be_the_lists(self):
+        """Next, before the queue was read, to a song somebody had added."""
+        for name, first_list in (("the list is shown", MINE), ("the list comes a moment later", None)):
+            with self.subTest(name=name):
+                self.rested()
+                await self.on_speaker(EMIL)
+                await self.start(MINE)
+                with patch.object(followed, "QUEUE_S", 5):
+                    self.track, self.list, self.music, self.mark = track(SONG, 500), first_list, "playing", name
+                    await self.data.rooms.async_refresh()
+                await self.plays(uri=NEXT, context=MINE, coming=[(LATER, False)])
+                self.data.start.sent_at -= 60
+                await self.silent(heard())
+                await self.until(self.offer)
+                await self.go_on(self.offer())
+                self.assertEqual(self.bodies[-1].get("uris"), [NEXT, LATER])
 
     async def test_the_same_song_added_again_stays(self):
         await self.go_on(await self.offered(coming=[(NEXT, True), (SONG, True), (LATER, False)]))

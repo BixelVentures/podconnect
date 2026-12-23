@@ -98,6 +98,7 @@ class Followed:
         self._here: tuple | None = None
         self._asked: tuple | None = None  # whose queue was asked for, and which
         self._forget_queue()
+        self._first: tuple | None = None  # a room's own start, and the first song that was seen after it
         self._reading: asyncio.Task | None = None
         self._held: Held | None = None
         self._left = 0.0
@@ -228,7 +229,7 @@ class Followed:
         if asked == self._asked:
             return
         self._asked = asked
-        if self._known(row)[0] is None and self._began_here(row):
+        if self._began_here(row) and self._known(row)[0] is None:
             self._queue = row["context_uri"], track["uri"], False, self._known(row)[1]
         if self._reading is not None:
             self._reading.cancel()
@@ -264,12 +265,16 @@ class Followed:
 
     def _began_here(self, row: dict) -> bool:
         """Whether the song is the one a room's own start began this list with."""
-        start, list_uri = self._data.start, row.get("context_uri")
-        if not list_uri or start is None or start.sent_at is None or start.room_id != row["id"]:
+        start, list_uri, song = self._data.start, row.get("context_uri"), row["track"]["uri"]
+        if start is None or start.sent_at is None or start.room_id != row["id"]:
             return False
-        if start.content == (list_uri, None):
-            return not start.over
-        return start.content == (row["track"]["uri"], list_uri)
+        if self._first is None or self._first[0] is not start:
+            self._first = start, song
+        if not list_uri:
+            return False
+        if start.content == (list_uri, None):  # The next one may be a song that somebody had added.
+            return self._first[1] == song and not start.over
+        return start.content == (song, list_uri)
 
     # --- when ---
     @callback
