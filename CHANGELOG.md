@@ -1,3 +1,9 @@
+## Speakers 0.26.147 / Control 0.10.72 — Fortsæt her
+
+- Tager en af jer sin egen musik med, fx ud i bilen, holder køkkenet den sang, I forlod, og hvor langt den var nået. Et tryk på skærmen spiller den videre fra hjemmets faste Spotify. Kræver PodVoice 2.1.174.
+- Hvad der spilles bagefter på den anden enhed, bliver hverken vist eller fulgt, og musikken dér bliver ikke stoppet.
+- Tilbuddet forsvinder, når noget andet spiller hjemme, eller efter en halv time.
+
 ## Speakers 0.26.146 / Control 0.10.71 — Køen husker, hvad I har hørt
 
 - Skærmens kø kan vise de sange, I har hørt, og en hørt sang kan vælges igen. Kræver PodVoice 2.1.173.
