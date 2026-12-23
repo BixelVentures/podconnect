@@ -1,12 +1,14 @@
-"""Somebody takes the music along: the kitchen is »Huset« again and offers to go on with the same music there.
+"""Somebody leaves with the music: the kitchen is »Huset« again and holds the song as it was left there.
 Nora's profile is the kitchen screen's own here; Emil and the first account belong to people."""
 
 import asyncio
+from datetime import timedelta
 from unittest.mock import patch
 
 import test_profiles as world
 import test_profiles_huset as huset
 from aiohttp import web
+from homeassistant.config_entries import ConfigEntryDisabler
 
 from custom_components.podconnect import followed
 from custom_components.podconnect.config_flow import (
@@ -14,36 +16,60 @@ from custom_components.podconnect.config_flow import (
 )
 
 HOME, NORA, EMIL, USERS = world.HOME, world.NORA, world.EMIL, world.USERS
-SONG, NEXT, LATER = (f"spotify:track:{letter * 22}" for letter in "ABC")
+SONG, NEXT, LATER, CARS = (f"spotify:track:{letter * 22}" for letter in "ABCD")
 MINE, SPOTIFYS = "spotify:playlist:" + "P" * 22, "spotify:playlist:37i9" + "P" * 18
 COVER = "https://i.scdn.co/image/cover"
+CONFIRM_S = followed.CONFIRM_S  # the real times
 
 
-def heard(uri=SONG, at=151_000, context=None, device="car", **more):
+def heard(uri=CARS, at=9000, device="car", **more):
+    """What the person hears in the car: another song than the kitchen's, which nobody at home is told."""
     return {
         "is_playing": True,
         "device": {"id": device, "name": "x", "is_active": True, "is_private_session": False, "volume_percent": 5},
-        "item": {"uri": uri, "type": "track", "name": f"Song {uri[-1]}", "artists": [{"name": "Band"}],
-                 "duration_ms": 243_000, "album": {"images": [{"url": COVER}]}},
-        "progress_ms": at, "timestamp": 1, "context": context and {"uri": context, "type": context.split(":")[1]},
-        **more,
+        "item": {"uri": uri, "type": "track", "name": "Car song", "artists": [{"name": "Car band"}],
+                 "duration_ms": 200_000},
+        "progress_ms": at, "timestamp": 1, "context": None, **more,
     }
+
+
+def track(uri=SONG, at=151_000):
+    return {"uri": uri, "title": f"Song {uri[-1]}", "artists": ["Band"], "album": "x", "artwork_url": COVER,
+            "position_ms": at, "duration_ms": 243_000}
 
 
 class FollowedWorld(huset.HusetWorld):
     async def asyncSetUp(self):
-        self.queues, self.closed, self.no, self.bodies = {}, set(), {}, []
-        for name, value in (("FIRST_S", (0.01,) * 10), ("EVERY_S", 0.03), ("QUIET_S", 0.03)):
+        self.closed, self.no, self.bodies = set(), {}, []
+        self.track, self.list, self.mark, self.coming, self.queue_status = track(), None, "1", [], 200
+        for name, value in (("CONFIRM_S", (0.01,) * 10), ("LOOK_S", 0.03), ("QUEUE_S", 0)):
             patcher = patch.object(followed, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+        # The offer's own questions. (The home's account reader also reads whoever the speaker is logged in as.)
+        spy = patch.object(followed, "plays_elsewhere", wraps=followed.plays_elsewhere)
+        self.asked = spy.start()
+        self.addCleanup(spy.stop)
         await super().asyncSetUp()
 
+    def rows(self):
+        found = super().rows()
+        room = found["rooms"][0]
+        if room["source"] == "spotify":
+            room.update(track=dict(self.track), queue_mark=self.mark)
+            if self.list:
+                room["context_uri"] = self.list
+        return found
+
+    async def _backend(self, request):
+        if request.path == "/api/room-queue/state":
+            self.log.append(("queue", request.query["account_user_id"]))
+            rows = [{"id": f"{n:024x}", "position": n, "uri": uri, "queued": queued}
+                    for n, (uri, queued) in enumerate(self.coming)]
+            return web.json_response({"queue": {"items": rows}}, status=self.queue_status)
+        return await super()._backend(request)
+
     async def spotify(self, user, path, method, body):
-        if path == "/spotify/me/player/queue":
-            self.log.append(("queue", user))
-            queue = self.queues.get(user)
-            return web.Response(status=503) if queue is None else web.json_response(queue)
         if path.startswith("/spotify/playlists/"):
             self.log.append(("playlist", user))
             return web.Response(status=404) if path.rsplit("/", 1)[1] in self.closed else web.json_response({"id": "x"})
@@ -56,15 +82,26 @@ class FollowedWorld(huset.HusetWorld):
     def offer(self, room="room-alpha"):
         return self.hass.states.get(self.entity_id(room)).attributes.get("podconnect_followed")
 
-    async def leaves(self, person=EMIL, **what):
-        """The person's music plays in the kitchen, and then somewhere else."""
-        await self.on_speaker(person, "playing")
-        self.phones[USERS[person]] = heard(**what)
+    async def plays(self, person=EMIL, state="playing", uri=SONG, at=151_000, context=None, coming=()):
+        """The person's music in the kitchen, and what is to come there."""
+        self.track, self.list, self.coming = track(uri, at), context, list(coming)
+        self.mark = str(int(self.mark) + 1)
+        await self.on_speaker(person, state)
+        await self.until(lambda: self.data.profiles.followed._reading is None)
+
+    async def silent(self, car=None, person=EMIL):
+        """The music is gone from the kitchen; `car` is what the person's own device plays."""
+        self.phones.pop(USERS[person], None)
+        if car is not None:
+            self.phones[USERS[person]] = car
         self.music = None
+        self.log.clear()
+        self.asked.reset_mock()
         await self.data.rooms.async_refresh()
 
-    async def offered(self, **what):
-        await self.leaves(**what)
+    async def offered(self, person=EMIL, **what):
+        await self.plays(person, **what)
+        await self.silent(heard(), person)
         await self.until(lambda: self.offer() and self.wall("playing") == (NORA,))
         self.log.clear()
         return self.offer()
@@ -75,90 +112,158 @@ class FollowedWorld(huset.HusetWorld):
     async def gone(self):
         await self.until(lambda: self.offer() is None)
 
-    async def reads(self, person, more=3):
-        def count():
-            return self.log.count(("read", USERS[person]))
-        before = count()
-        await self.until(lambda: count() >= before + more)
+    async def over(self):
+        await self.until(lambda: self.data.profiles.followed._task is None)
+
+    def reads(self, person=EMIL):
+        return self.log.count(("read", USERS[person]))
 
 
 class OfferTests(FollowedWorld):
-    async def test_the_kitchen_is_husets_again_and_offers_the_same_music(self):
-        offer = await self.offered()
-        self.assertEqual({k: offer[k] for k in ("name", "uri", "title", "artists", "duration_ms", "artwork_url")}, {
+    async def test_the_kitchen_is_husets_again_and_holds_the_song_as_it_was_left(self):
+        """The car plays another song by then. The home is not told which."""
+        offer = await self.offered(state="paused")
+        self.assertRegex(offer.pop("id"), "^[0-9a-f]{32}$")
+        self.assertEqual(offer, {
             "name": "Emil", "uri": SONG, "title": "Song A", "artists": ["Band"], "duration_ms": 243_000,
-            "artwork_url": COVER})
-        self.assertEqual(offer["position_ms"], 151_000)
+            "artwork_url": COVER, "position_ms": 151_000})  # No time beside it: a wall must not count on from it.
         self.assertEqual(self.wall("chosen", "playing", "phase"), (NORA, NORA, "ready"))
         self.assertIsNone(self.offer("room-beta"))  # Only where the music was.
         self.assertEqual(self.sent("play", "control", "room"), [])  # Nothing begins by itself.
+
+    async def test_a_playing_song_is_held_where_the_kitchen_had_come_to(self):
+        await self.played_for(40)
+        await self.until(self.offer)
+        self.assertAlmostEqual(self.offer()["position_ms"], 191_000, delta=3000)
+
+    async def test_a_song_that_had_played_out_is_not_on_hold(self):
+        await self.played_for(92)  # The last song of a list, and they start the car some time after it.
+        self.assertIsNone(self.data.profiles.followed._task)
+
+    async def played_for(self, seconds):
+        await self.plays()
+        rooms = self.data.rooms
+        rooms.read_at -= timedelta(seconds=seconds)
+        rooms.async_update_listeners()
+        await self.silent(heard())
+
+    async def test_what_they_do_afterwards_changes_nothing_and_is_not_read(self):
+        """They stop, change song, or Spotify is away: the offer is the kitchen's own song."""
+        offer = await self.offered()
+        for name, car, status in (("another song", heard(uri=LATER, at=1), 200), ("stopped", None, 200),
+                                  ("paused", heard(is_playing=False), 200), ("Spotify pauses us", heard(), 429)):
+            with self.subTest(name=name):
+                self.phones, self.player_status = {USERS[EMIL]: car} if car else {}, status
+                await asyncio.sleep(0.15)
+                await self.data.rooms.async_refresh()
+                self.assertEqual(self.offer(), offer)
+        self.assertEqual(self.reads(), 0)
+        self.assertEqual(self.sent("playlist"), [])
+
+    async def test_one_yes_is_enough(self):
+        await self.plays()
+        await self.silent(heard())
+        await self.until(self.offer)
+        await asyncio.sleep(0.15)
+        self.assertEqual(self.asked.call_count, 1)
 
     async def test_nothing_is_kept_in_the_history_or_the_log(self):
         with self.assertLogs("custom_components.podconnect", "DEBUG") as logs:
             offer = await self.offered()
             await self.go_on(offer)
         said = " ".join(logs.output)
-        for word in ("Emil", "Song A", SONG, USERS[EMIL]):
+        for word in ("Emil", "Song A", "Car song", SONG, CARS, USERS[EMIL]):
             self.assertNotIn(word, said)
         from custom_components.podconnect.room_player import PodConnectRoomPlayer
         self.assertIn("podconnect_followed", PodConnectRoomPlayer._unrecorded_attributes)
 
-    async def test_what_is_no_music_elsewhere_is_not_offered(self):
+    async def test_a_stop_at_home_is_no_offer_and_is_asked_about_ten_times_at_most(self):
         device = heard()["device"]
         for name, state in (
             ("paused", heard(is_playing=False)), ("nothing", None), ("here", heard(device=world.ENGINE)),
-            ("no device", heard() | {"device": None}), ("a podcast or an advert", heard() | {"item": None}),
+            ("no device", heard() | {"device": None}),
             ("a private session", heard() | {"device": {**device, "is_private_session": True}}),
-            ("a local file", heard(uri="spotify:local:a:b:c:1")), ("no position", heard() | {"progress_ms": None}),
         ):
             with self.subTest(name=name):
-                await self.on_speaker(EMIL, "playing")
-                self.phones.clear()
-                if state is not None:
-                    self.phones[USERS[EMIL]] = state
-                self.music = None
-                await self.data.rooms.async_refresh()
-                await self.reads(EMIL)
+                await self.plays()
+                await self.silent(state)
+                await self.over()
                 self.assertIsNone(self.offer())
+                self.assertEqual(self.asked.call_count, 10)
                 self.assertEqual(self.wall("playing"), (EMIL,))  # And the loan has its half hour.
 
-    async def test_a_person_who_just_stopped_is_not_asked_for_long(self):
-        await self.leaves(is_playing=False)
-        await self.until(lambda: self.data.profiles.followed._task is None)
-        self.assertLessEqual(self.log.count(("read", USERS[EMIL])), 12)
+    async def test_the_reads_get_fewer_and_end_within_a_quarter_of_an_hour(self):
+        self.assertEqual(list(CONFIRM_S), sorted(CONFIRM_S))
+        self.assertLessEqual(len(CONFIRM_S), 10)
+        self.assertLessEqual(sum(CONFIRM_S), 15 * 60)
+
+    async def test_the_car_begins_a_while_after_the_kitchen_fell_silent(self):
+        await self.plays(state="paused")
+        await self.silent()
+        await self.until(lambda: self.asked.call_count >= 5)
+        self.assertIsNone(self.offer())
+        self.phones[USERS[EMIL]] = heard()
+        await self.until(self.offer)
+        self.assertEqual((self.offer()["uri"], self.offer()["position_ms"]), (SONG, 151_000))
+
+    async def test_a_song_paused_in_the_kitchen_waits_for_the_car_without_asking_spotify(self):
+        await self.plays(state="paused")
+        self.asked.reset_mock()
+        for _ in range(5):
+            await self.data.rooms.async_refresh()
+        await asyncio.sleep(0.05)
+        self.assertEqual((self.asked.call_count, self.offer()), (0, None))
+        await self.silent(heard())  # The speaker says it the moment another device takes the music.
+        await self.until(self.offer)
+        self.assertEqual(self.offer()["position_ms"], 151_000)
 
     async def test_only_a_loan_is_followed(self):
         for person in (NORA, "somebody-else"):
             with self.subTest(person=person):
                 self.user, self.music = USERS.get(person, person), "playing"
                 await self.settled()
+                self.log.clear()
                 self.phones[self.user] = heard()
                 self.music = None
                 await self.settled()
                 self.assertIsNone(self.data.profiles.followed._task)
                 self.assertIsNone(self.offer())
+                self.assertEqual(self.sent("queue"), [])
+
+    async def test_what_is_no_song_is_not_held(self):
+        await self.plays()
+        self.track = {**track(), "uri": "spotify:episode:" + "E" * 22}
+        await self.data.rooms.async_refresh()
+        await self.silent(heard())
+        self.assertIsNone(self.data.profiles.followed._task)
 
     async def test_a_profile_that_is_not_logged_in_shows_nothing(self):
         await self.offered()
         self.hass.config_entries.async_get_entry(EMIL).async_start_reauth(self.hass)
         await self.gone()
 
-    async def test_it_goes_when_they_stop_and_is_back_when_they_play(self):
-        first = await self.offered()
-        self.phones[USERS[EMIL]] = heard(is_playing=False)
-        await self.gone()
-        self.phones[USERS[EMIL]] = heard(uri=NEXT, at=1000)
-        await self.until(self.offer)
-        self.assertEqual(self.offer()["uri"], NEXT)
-        self.assertNotEqual(self.offer()["id"], first["id"])
-
     async def test_it_goes_when_it_is_too_old(self):
         with patch.object(followed, "OFFER_S", 0.5):
             await self.offered()
             await self.gone()
-        self.log.clear()
-        await asyncio.sleep(0.15)
-        self.assertNotIn(("read", USERS[EMIL]), self.log)
+        await self.over()
+
+        with patch.object(followed, "OFFER_S", 0):  # Spotify's pause was that long.
+            await self.plays()
+            await self.silent(heard())
+            await self.over()
+        self.assertEqual(self.asked.call_count, 0)
+
+    async def test_a_speaker_that_changed_login_was_not_left(self):
+        await self.plays()
+        self.user = USERS[HOME]
+        await self.silent(heard())
+        self.assertIsNone(self.data.profiles.followed._task)
+
+    async def test_it_goes_when_their_profile_becomes_the_homes_own(self):
+        await self.offered()
+        self.agree(EMIL)
+        await self.gone()
 
     async def test_it_goes_when_something_plays_at_home(self):
         for what in ("radio", "music"):
@@ -187,48 +292,39 @@ class OfferTests(FollowedWorld):
         self.assertIsNone(self.offer())
         self.assertIsNone(self.data.profiles.followed._task)
 
-    async def test_the_newest_of_two_who_are_out(self):
-        await self.offered(person=HOME)
-        self.assertEqual(self.offer()["name"], "Account Alpha")
-        await self.offered(person=EMIL, uri=NEXT)
-        self.assertEqual((self.offer()["name"], self.offer()["uri"]), ("Emil", NEXT))
-        self.phones.pop(USERS[EMIL])
+    async def test_a_profile_that_is_switched_off_shows_nothing(self):
+        await self.offered()
+        await self.hass.config_entries.async_set_disabled_by(EMIL, ConfigEntryDisabler.USER)
         await self.gone()
 
-    async def test_one_lost_answer_does_not_take_it_away_but_a_silence_does(self):
-        offer = await self.offered()
+    async def test_the_newest_of_two_who_are_out(self):
+        await self.offered(HOME)
+        self.assertEqual(self.offer()["name"], "Account Alpha")
+        await self.offered(EMIL, uri=NEXT)
+        self.assertEqual((self.offer()["name"], self.offer()["uri"]), ("Emil", NEXT))
+
+    async def test_spotifys_pause_is_waited_out_before_the_first_answer(self):
+        await self.plays()
+        self.player_status = 429
+        await self.silent(heard())
+        await self.until(self.reads)
+        await asyncio.sleep(0.15)
+        self.assertLessEqual(self.reads(), 2)
+        self.assertIsNone(self.offer())
+
+    async def test_one_lost_answer_is_asked_for_again(self):
+        await self.plays()
         self.player_status = 503
-        await self.reads(EMIL)
-        self.assertEqual(self.offer(), offer)
-        with patch.object(followed, "FRESH_S", 0):
-            await self.gone()
+        await self.silent(heard())
+        await self.until(lambda: self.reads() >= 2)
+        self.assertIsNone(self.offer())
         self.player_status = 200
         await self.until(self.offer)
 
-    async def test_spotifys_pause_takes_it_away_and_nobody_is_asked_meanwhile(self):
-        await self.offered()
-        self.player_status = 429
-        await self.gone()
-        self.log.clear()
-        await asyncio.sleep(0.15)
-        self.assertNotIn(("read", USERS[EMIL]), self.log)
-
-    async def test_a_song_that_goes_on_is_no_news(self):
-        """The wall counts by itself: a state is only written when something else is true than what it shows."""
-        await self.offered()
-        seen = []
-        self.hass.bus.async_listen("state_changed", lambda event: seen.append(event.data["entity_id"]))
-        await self.reads(EMIL)
-        self.assertNotIn(self.entity_id("room-alpha"), seen)
-        self.phones[USERS[EMIL]] = heard(at=20_000)  # They went back in the song.
-        await self.until(lambda: self.offer()["position_ms"] == 20_000)
-
     async def test_whoever_chooses_a_profile_meanwhile_keeps_it(self):
-        await self.on_speaker(EMIL, "playing")
+        await self.plays()
         self.player_gate = asyncio.Event()
-        self.phones[USERS[EMIL]] = heard()
-        self.music = None
-        await self.data.rooms.async_refresh()
+        await self.silent(heard())
         self.assertTrue((await self.choose(HOME))["ok"])
         self.player_gate.set()
         await self.until(self.offer)
@@ -240,59 +336,75 @@ class OfferTests(FollowedWorld):
 
 
 class GoOnTests(FollowedWorld):
-    def plays(self):
-        return self.sent("login", "play")
-
     async def test_one_tap_goes_on_as_huset_and_leaves_the_other_alone(self):
-        offer = await self.offered(context=MINE)
-        await self.go_on(offer)
-        self.assertEqual(self.plays(), [("play", USERS[NORA], USERS[NORA])])
-        body = self.bodies[-1]
-        self.assertAlmostEqual(body.pop("position_ms"), 151_000, delta=5000)
-        self.assertGreater(151_000 + 5000, offer["position_ms"])
-        self.assertEqual(body, {"context_uri": MINE, "offset": {"uri": SONG}})
-        self.assertEqual([row for row in self.log if row[0] != "read" and row[1] == USERS[EMIL]], [])
+        await self.go_on(await self.offered(context=MINE, state="paused"))
+        self.assertEqual(self.sent("login", "play"), [("play", USERS[NORA], USERS[NORA])])
+        self.assertEqual(self.bodies[-1], {
+            "context_uri": MINE, "offset": {"uri": SONG}, "position_ms": 151_000})
+        self.assertEqual([row for row in self.log if row[1] == USERS[EMIL]], [])  # Not even read.
         self.assertIsNone(self.offer())
-
-    async def test_it_goes_on_from_where_they_are_now(self):
-        offer = await self.offered()
-        ahead = self.hass.loop.time() + 40
-        with patch.object(followed, "_now", lambda _hass: ahead):
-            self.assertAlmostEqual(self.data.profiles.followed.take(offer["id"]).position_ms, 191_000, delta=3000)
 
     async def test_two_taps_are_one_start(self):
         offer = await self.offered()
         await asyncio.gather(self.go_on(offer), self.go_on(offer))
-        self.assertEqual(self.plays(), [("play", USERS[NORA], USERS[NORA])])
+        self.assertEqual(self.sent("play"), [("play", USERS[NORA], USERS[NORA])])
 
     async def test_a_tap_before_huset_is_back_logs_in_first(self):
         self.login = "login_timeout"  # The speaker could not go back by itself.
-        await self.leaves()
+        await self.plays()
+        await self.silent(heard())
         await self.until(self.offer)
         await self.until(lambda: self.wall("phase") == ("failed",))
         self.login = None
         self.log.clear()
         await self.go_on(self.offer())
-        self.assertEqual(self.plays(), [("login", USERS[NORA]), ("play", USERS[NORA], USERS[NORA])])
+        self.assertEqual(self.sent("login", "play"), [("login", USERS[NORA]), ("play", USERS[NORA], USERS[NORA])])
 
-    async def test_a_list_huset_cannot_open_goes_on_as_its_songs(self):
+    async def test_a_list_huset_cannot_open_goes_on_as_the_kitchens_own_songs(self):
+        """What the kitchen was to play next, also the songs somebody had added there."""
         for name, context, closed, refused in (
             ("seen before", MINE, True, 204), ("refused", SPOTIFYS, False, 403), ("not found", SPOTIFYS, False, 404),
-            ("liked songs", f"spotify:user:{USERS[EMIL]}:collection", False, 204),
-            ("an artist", "spotify:artist:" + "Q" * 22, False, 204), ("no list", None, False, 204),
+            ("no list", None, False, 204),
         ):
             with self.subTest(name=name):
                 self.rested()
                 self.closed, self.no["list"] = {MINE.rsplit(":", 1)[1]} if closed else set(), refused
-                self.queues[USERS[EMIL]] = {"currently_playing": heard()["item"], "queue": [
-                    {"uri": NEXT}, {"uri": SONG}, {"uri": "spotify:episode:" + "E" * 22}, {"uri": LATER}, None]}
-                await self.go_on(await self.offered(context=context))
-                body = self.bodies[-1]
-                self.assertEqual(body["uris"], [SONG, NEXT, LATER])
-                self.assertAlmostEqual(body["position_ms"], 151_000, delta=5000)
+                await self.go_on(await self.offered(
+                    context=context, state="paused", coming=[(NEXT, True), (LATER, False)]))
+                self.assertEqual(self.bodies[-1], {"uris": [SONG, NEXT, LATER], "position_ms": 151_000})
                 self.assertEqual({user for kind, user, *_ in self.sent("play", "playlist")}, {USERS[NORA]})
 
+    async def test_a_song_somebody_had_added_is_not_looked_for_in_the_list(self):
+        await self.plays(context=MINE, coming=[(NEXT, True), (LATER, False)])
+        await self.go_on(await self.offered(uri=NEXT, context=MINE, coming=[(LATER, False)]))
+        self.assertEqual(self.bodies[-1]["uris"], [NEXT, LATER])
+
+    async def test_the_queue_is_read_at_home_and_only_when_it_changed(self):
+        await self.plays(coming=[(NEXT, False)])
+        self.log.clear()
+        for _ in range(3):
+            await self.data.rooms.async_refresh()
+            await asyncio.sleep(0.03)
+        self.assertEqual(self.sent("queue"), [])
+        self.mark = "another"
+        self.coming = [(LATER, True), (NEXT, False)]
+        await self.data.rooms.async_refresh()
+        await self.until(lambda: self.sent("queue"))
+        self.assertEqual(self.sent("queue"), [("queue", USERS[EMIL])])
+        await self.until(lambda: self.data.profiles.followed._reading is None)
+        await self.silent(heard())
+        await self.until(self.offer)
+        await self.go_on(self.offer())
+        self.assertEqual(self.bodies[-1]["uris"], [SONG, LATER, NEXT])
+
+    async def test_a_song_change_just_before_they_left_uses_what_came_after_it(self):
+        await self.plays(coming=[(NEXT, False), (LATER, False)])
+        self.queue_status = 409
+        await self.go_on(await self.offered(uri=NEXT))
+        self.assertEqual(self.bodies[-1]["uris"], [NEXT, LATER])
+
     async def test_only_the_song_is_known(self):
+        self.queue_status = 409  # Also an older Speakers.
         await self.go_on(await self.offered())
         self.assertEqual(self.bodies[-1]["uris"], [SONG])
 
@@ -302,7 +414,7 @@ class GoOnTests(FollowedWorld):
         code, details = await self.refused(self.go_on(offer))
         self.assertEqual((code, details["outcome"]), ("home_cannot_play", "nothing_happened"))
         self.assertEqual(len(self.sent("play")), 2)
-        self.assertEqual(self.offer()["id"], offer["id"])  # They may try again.
+        self.assertEqual(self.offer(), offer)  # They may try again.
 
     async def test_a_lost_answer_is_never_sent_again(self):
         self.no = {"list": 503}
@@ -318,9 +430,8 @@ class GoOnTests(FollowedWorld):
         self.assertEqual(self.sent("play"), [])
 
     async def test_an_offer_that_is_over_starts_nothing(self):
-        offer = await self.offered()
-        self.phones[USERS[EMIL]] = heard(uri=NEXT)
-        await self.until(lambda: self.offer()["uri"] == NEXT)
-        await self.refused(self.go_on(offer))
+        old = await self.offered()
+        new = await self.offered(uri=NEXT)
+        await self.refused(self.go_on(old))
         self.assertEqual(self.sent("play", "room", "login"), [])
-        self.assertEqual(self.offer()["uri"], NEXT)
+        self.assertEqual(self.offer(), new)
