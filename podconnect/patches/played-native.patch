@@ -1,0 +1,584 @@
+diff --git a/daemon/queue_occurrence.go b/daemon/queue_occurrence.go
+index 338352a..2fa3fba 100644
+--- a/daemon/queue_occurrence.go
++++ b/daemon/queue_occurrence.go
+@@ -63,6 +63,13 @@ type nativeQueueSnapshot struct {
+ 	// The playing row, and the list's rows before it that can still be chosen, nearest first.
+ 	Playing string   `json:"-"`
+ 	Passed  []string `json:"-"`
++	// The songs heard before the playing one, oldest first.
++	Played []nativePlayedItem `json:"-"`
++}
++type nativePlayedItem struct {
++	ID     string `json:"id"`
++	URI    string `json:"uri"`
++	Queued bool   `json:"queued"`
+ }
+ type nativeQueueOffer struct {
+ 	Snapshot    nativeQueueSnapshot
+@@ -158,6 +165,10 @@ func (p *AppPlayer) newQueueObservation(parent context.Context, request queueRea
+ 	for _, key := range observed.Passed {
+ 		result.Passed = append(result.Passed, queueRowID(key))
+ 	}
++	result.Played = []nativePlayedItem{}
++	for _, song := range observed.Played {
++		result.Played = append(result.Played, nativePlayedItem{queueRowID(song.Key), song.URI, song.Queued})
++	}
+ 	return &nativeQueueOffer{Snapshot: result, Occurrences: observed.Items, State: p.state, Tracks: p.state.tracks, Alias: *binding, Expires: time.Now().Add(queueOfferLifetime)}, nil
+ }
+ 
+diff --git a/daemon/queue_signal_test.go b/daemon/queue_signal_test.go
+index 76ca2a3..ec7de90 100644
+--- a/daemon/queue_signal_test.go
++++ b/daemon/queue_signal_test.go
+@@ -62,6 +62,10 @@ func TestNewMusicKeepsWhatWasHeard(t *testing.T) {
+ 		p.takeOverTracks(list)
+ 		p.signalQueue()
+ 	}
++	observed, err := p.state.tracks.ObserveUpcoming(context.Background())
++	if err != nil || len(observed.Played) != 1 || observed.Played[0].URI != "spotify:track:0000000000000000000001" {
++		t.Fatal(err, observed.Played)
++	}
+ 	if server.sent != 2 || !p.state.tracks.GoPrev() || p.state.tracks.CurrentTrack().Uri != "spotify:track:0000000000000000000001" {
+ 		t.Fatal(server.sent, p.state.tracks.CurrentTrack().Uri)
+ 	}
+diff --git a/daemon/room_queue.go b/daemon/room_queue.go
+index 988305b..58db514 100644
+--- a/daemon/room_queue.go
++++ b/daemon/room_queue.go
+@@ -77,6 +77,7 @@ type queueStateResponse struct {
+ 	Metadata      map[string]queueMetadata `json:"metadata,omitempty"`
+ 	Playing       string                   `json:"playing,omitempty"`
+ 	Passed        []string                 `json:"passed,omitempty"`
++	Played        []nativePlayedItem       `json:"played"`
+ 	Schema        string                   `json:"schema"`
+ 	Ready         bool                     `json:"ready"`
+ 	Purpose       string                   `json:"purpose"`
+@@ -287,10 +288,10 @@ func (p *AppPlayer) observeRoomQueue(parent context.Context, request roomTranspo
+ 		p.warmAutoplayPreview(parent, offer)
+ 	}
+ 	var metadata map[string]queueMetadata
+-	if client := p.sess.Spclient(); client != nil && (!includeAutoplay || len(offer.Snapshot.Items) > 0) {
+-		metadata = p.queueMetadata.readAndWarm(identity.AccountUserID, p.sess, client, offer.Snapshot.Items)
++	if client := p.sess.Spclient(); client != nil && (!includeAutoplay || len(offer.Snapshot.Items)+len(offer.Snapshot.Played) > 0) {
++		metadata = p.queueMetadata.readAndWarm(identity.AccountUserID, p.sess, client, offer.Snapshot.named())
+ 	}
+-	response := queueStateResponse{Playing: offer.Snapshot.Playing, Passed: offer.Snapshot.Passed, Schema: "podconnect.native_room_queue_state.v1", Ready: true, Purpose: queuePurpose, Owner: identity, ObservationID: offer.Snapshot.ObservationID, Revision: offer.Snapshot.QueueRevision, Expires: min(remaining, 10000), Items: offer.Snapshot.Items, Truncated: offer.Snapshot.Truncated, Writer: writer.Wire, Physical: false, Metadata: metadata}
++	response := queueStateResponse{Playing: offer.Snapshot.Playing, Passed: offer.Snapshot.Passed, Played: offer.Snapshot.playable(), Schema: "podconnect.native_room_queue_state.v1", Ready: true, Purpose: queuePurpose, Owner: identity, ObservationID: offer.Snapshot.ObservationID, Revision: offer.Snapshot.QueueRevision, Expires: min(remaining, 10000), Items: offer.Snapshot.Items, Truncated: offer.Snapshot.Truncated, Writer: writer.Wire, Physical: false, Metadata: metadata}
+ 	if includeAutoplay {
+ 		response.Autoplay = p.autoplayQueueExtension(ctx, response)
+ 		if _, pending := response.Autoplay.(queueAutoplayPendingResponse); pending {
+@@ -327,17 +328,38 @@ func validQueueSelection(q *queueSelection) bool {
+ }
+ 
+ // rowPosition finds a row that can be chosen: 0 and up come after the playing one, -1 and down are the ones already
+-// passed, nearest first.
++// passed, nearest first, and below them the songs heard, the last one first.
+ func (s nativeQueueSnapshot) rowPosition(id string) (int, bool) {
+ 	for _, item := range s.Items {
+ 		if item.ID == id {
+ 			return item.Position, true
+ 		}
+ 	}
++	for i, song := range s.Played {
++		if song.ID == id && contentTrackURI.MatchString(song.URI) {
++			return heardPosition - (len(s.Played) - 1 - i), true
++		}
++	}
+ 	passed := slices.Index(s.Passed, id)
+ 	return -1 - passed, passed >= 0
+ }
+ 
++const heardPosition = -1 - tracks.MaxQueueOccurrences
++
++// playable are the heard songs that can be shown and chosen as a row: tracks, no episodes.
++func (s nativeQueueSnapshot) playable() []nativePlayedItem {
++	return slices.DeleteFunc(append([]nativePlayedItem{}, s.Played...), func(song nativePlayedItem) bool { return !contentTrackURI.MatchString(song.URI) })
++}
++
++// named are the rows that need a name: those to come before those heard.
++func (s nativeQueueSnapshot) named() []nativeQueueItem {
++	rows := slices.Clone(s.Items)
++	for _, song := range slices.Backward(s.playable()) {
++		rows = append(rows, nativeQueueItem{URI: song.URI})
++	}
++	return rows
++}
++
+ // offerQueue makes offer the latest reading. The few before it still count while nothing has changed (strongQueueCurrent),
+ // so one screen's reading does not take away the row somebody presses on another.
+ func (p *AppPlayer) offerQueue(offer *nativeQueueOffer) {
+@@ -407,6 +429,8 @@ func (p *AppPlayer) prepareBoundQueueOffer(parent, ctx context.Context, identity
+ 	var err error
+ 	if appendURI != "" {
+ 		staged, err = p.state.tracks.PrepareQueueAppend(ctx, selection.QueueRevision, appendURI, selection.OccurrenceID, position)
++	} else if position <= heardPosition {
++		staged, err = p.state.tracks.PreparePlayed(ctx, selection.QueueRevision, heardPosition-position)
+ 	} else if position < 0 {
+ 		staged, err = p.state.tracks.PreparePassed(ctx, selection.QueueRevision, -1-position)
+ 	} else if preview == nil {
+@@ -632,7 +656,7 @@ func readQueueMetadata(ctx context.Context, client interface {
+ 				label.Artwork = "https://i.scdn.co/image/" + hex.EncodeToString(image[0].GetFileId())
+ 			}
+ 			encoded, err := json.Marshal(label)
+-			if err != nil || len(encoded)+len(uri)+metadataBytes > 6000 {
++			if err != nil || len(encoded)+len(uri)+metadataBytes > maxQueueMetadataBytes {
+ 				continue
+ 			}
+ 			metadataBytes += len(encoded) + len(uri)
+diff --git a/daemon/room_queue_metadata_cache.go b/daemon/room_queue_metadata_cache.go
+index 017b2b4..99b6d00 100644
+--- a/daemon/room_queue_metadata_cache.go
++++ b/daemon/room_queue_metadata_cache.go
+@@ -8,12 +8,16 @@ import (
+ 
+ 	extpb "github.com/devgianlu/go-librespot/proto/spotify/extendedmetadata"
+ 	"github.com/devgianlu/go-librespot/session"
++	"github.com/devgianlu/go-librespot/tracks"
+ )
+ 
+ type queueMetadataFetcher interface {
+ 	ExtendedMetadata(context.Context, *extpb.BatchedEntityRequest) (*extpb.BatchedExtensionResponse, error)
+ }
+ 
++// maxQueueMetadataBytes is what the names of one queue may fill, for one lookup and for what is kept.
++const maxQueueMetadataBytes = 12000
++
+ // queueMetadataCache owns display hints only. Queue authority never depends on it.
+ type queueMetadataCache struct {
+ 	mu               sync.Mutex
+@@ -28,7 +32,7 @@ type queueMetadataCache struct {
+ 	closed           bool
+ }
+ 
+-// prune keeps only the current 20 distinct URIs and at most 6 KiB of hints.
++// prune keeps only the current rows, to come and heard, and at most 12 KiB of hints.
+ func (c *queueMetadataCache) prune(now time.Time) {
+ 	values := make(map[string]queueMetadata)
+ 	attempted := make(map[string]time.Time)
+@@ -41,7 +45,7 @@ func (c *queueMetadataCache) prune(now time.Time) {
+ 		attempted[uri] = until
+ 		if value, ok := c.values[uri]; ok {
+ 			encoded, err := json.Marshal(value)
+-			if err == nil && size+len(uri)+len(encoded) <= 6000 {
++			if err == nil && size+len(uri)+len(encoded) <= maxQueueMetadataBytes {
+ 				values[uri] = value
+ 				size += len(uri) + len(encoded)
+ 			}
+@@ -69,7 +73,7 @@ func (c *queueMetadataCache) readAndWarm(account string, owner *session.Session,
+ 	c.relevant = nil
+ 	seen := map[string]bool{}
+ 	for _, row := range rows {
+-		if !seen[row.URI] && len(c.relevant) < 20 {
++		if !seen[row.URI] && len(c.relevant) < 2*tracks.MaxQueueOccurrences {
+ 			seen[row.URI] = true
+ 			c.relevant = append(c.relevant, row.URI)
+ 		}
+diff --git a/daemon/room_queue_metadata_test.go b/daemon/room_queue_metadata_test.go
+index 3b3fe30..b9c5624 100644
+--- a/daemon/room_queue_metadata_test.go
++++ b/daemon/room_queue_metadata_test.go
+@@ -4,6 +4,7 @@ import (
+ 	"bytes"
+ 	"context"
+ 	"errors"
++	"fmt"
+ 	librespot "github.com/devgianlu/go-librespot"
+ 	extpb "github.com/devgianlu/go-librespot/proto/spotify/extendedmetadata"
+ 	metapb "github.com/devgianlu/go-librespot/proto/spotify/metadata"
+@@ -414,3 +415,38 @@ func TestQueueMetadataBackgroundExtendingQueueRetainsPriorLabels(t *testing.T) {
+ 		t.Fatal("unbounded metadata cache")
+ 	}
+ }
++
++type namingMetadataFixture struct{}
++
++// It names every song it is asked for, the last one first.
++func (namingMetadataFixture) ExtendedMetadata(_ context.Context, r *extpb.BatchedEntityRequest) (*extpb.BatchedExtensionResponse, error) {
++	songs := &extpb.EntityExtensionDataArray{ExtensionKind: extpb.ExtensionKind_TRACK_V4}
++	for _, asked := range r.EntityRequest {
++		id, err := librespot.SpotifyIdFromUri(asked.EntityUri)
++		if err != nil {
++			return nil, err
++		}
++		data, err := anypb.New(&metapb.Track{Gid: id.Id(), Name: proto.String("A song with a usual name"), Artist: []*metapb.Artist{{Name: proto.String("Somebody")}, {Name: proto.String("Somebody Else")}}, Album: &metapb.Album{CoverGroup: &metapb.ImageGroup{Image: []*metapb.Image{{FileId: make([]byte, 20)}}}}})
++		if err != nil {
++			return nil, err
++		}
++		songs.ExtensionData = append([]*extpb.EntityExtensionData{{EntityUri: asked.EntityUri, Header: &extpb.EntityExtensionDataHeader{StatusCode: 200}, ExtensionData: data}}, songs.ExtensionData...)
++	}
++	return &extpb.BatchedExtensionResponse{ExtendedMetadata: []*extpb.EntityExtensionDataArray{songs}}, nil
++}
++
++// Twenty songs to come and twenty heard all have their names.
++func TestQueueMetadataNamesTheSongsToComeAndTheHeard(t *testing.T) {
++	queue, cache, owner := nativeQueueSnapshot{}, &queueMetadataCache{}, &session.Session{}
++	for i := range 20 {
++		queue.Items = append(queue.Items, nativeQueueItem{URI: fmt.Sprintf("spotify:track:%022d", i+1)})
++		queue.Played = append(queue.Played, nativePlayedItem{URI: fmt.Sprintf("spotify:track:%022d", i+101)})
++	}
++	named := 0
++	for end := time.Now().Add(time.Second); named < 40 && time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
++		named = len(cache.readAndWarm("somebody", owner, namingMetadataFixture{}, queue.named()))
++	}
++	if named != 40 {
++		t.Fatal(named, "of 40 rows have a name")
++	}
++}
+diff --git a/daemon/room_queue_test.go b/daemon/room_queue_test.go
+index 05c59d9..2ea22b3 100644
+--- a/daemon/room_queue_test.go
++++ b/daemon/room_queue_test.go
+@@ -238,14 +238,16 @@ func TestQueueChoiceSurvivesAnotherReading(t *testing.T) {
+ 	}
+ }
+ 
+-func TestQueueRowPositionOfUpcomingAndPassedRows(t *testing.T) {
+-	s := nativeQueueSnapshot{Items: []nativeQueueItem{{ID: "next"}, {ID: "later", Position: 1}}, Playing: "now", Passed: []string{"near", "far"}}
+-	for id, want := range map[string]int{"next": 0, "later": 1, "near": -1, "far": -2} {
++const queueTestTrack = "spotify:track:0000000000000000000001"
++
++func TestQueueRowPositionOfUpcomingPassedAndHeardRows(t *testing.T) {
++	s := nativeQueueSnapshot{Items: []nativeQueueItem{{ID: "next"}, {ID: "later", Position: 1}}, Playing: "now", Passed: []string{"near", "far"}, Played: []nativePlayedItem{{ID: "first", URI: queueTestTrack}, {ID: "an episode", URI: "spotify:episode:0000000000000000000001"}, {ID: "last", URI: queueTestTrack}}}
++	for id, want := range map[string]int{"next": 0, "later": 1, "near": -1, "far": -2, "last": -21, "first": -23} {
+ 		if got, ok := s.rowPosition(id); !ok || got != want {
+ 			t.Fatal(id, got, ok)
+ 		}
+ 	}
+-	for _, id := range []string{"now", "gone"} {
++	for _, id := range []string{"now", "gone", "an episode"} {
+ 		if _, ok := s.rowPosition(id); ok {
+ 			t.Fatal(id, "can be chosen")
+ 		}
+diff --git a/tracks/heard.go b/tracks/heard.go
+index 400816b..f468ed6 100644
+--- a/tracks/heard.go
++++ b/tracks/heard.go
+@@ -5,6 +5,7 @@ import (
+ 	"slices"
+ 	"strings"
+ 
++	librespot "github.com/devgianlu/go-librespot"
+ 	connectpb "github.com/devgianlu/go-librespot/proto/spotify/connectstate"
+ 	"google.golang.org/protobuf/proto"
+ )
+@@ -14,7 +15,9 @@ const maxHeard = 100
+ // heardSong is one song that has played: its place in the context it was heard in, and the song somebody added when
+ // that was it. The place is the context's own, so shuffling does not move it.
+ type heardSong struct {
++	id         uint64 // its own, so a song heard twice is two rows
+ 	context    string
++	kind       librespot.SpotifyIdType
+ 	page, item int
+ 	row, added *connectpb.ContextTrack
+ }
+@@ -26,6 +29,17 @@ func (s heardSong) track() *connectpb.ContextTrack {
+ 	return s.row
+ }
+ 
++// PlayedOccurrence is a heard song as a row that can be chosen again.
++type PlayedOccurrence struct {
++	Key    string
++	URI    string
++	Queued bool // somebody added it
++}
++
++func (s heardSong) occurrence() PlayedOccurrence {
++	return PlayedOccurrence{fmt.Sprintf("heard %d", s.id), librespot.ContextTrackToProvidedTrack(s.kind, s.track()).Uri, s.added != nil && !wentBack(s.added)}
++}
++
+ // leave remembers the playing song before the list goes on to another one.
+ func (tl *List) leave() {
+ 	if tl.tracks == nil || tl.tracks.pos < 0 {
+@@ -36,7 +50,7 @@ func (tl *List) leave() {
+ 		return
+ 	}
+ 	here := tl.tracks.get()
+-	song := heardSong{context: tl.ctx.Uri(), page: here.pageIdx, item: here.itemIdx, row: here.item}
++	song := heardSong{id: lists.Add(1), context: tl.ctx.Uri(), kind: tl.ctx.Type(), page: here.pageIdx, item: here.itemIdx, row: here.item}
+ 	if tl.playingQueue {
+ 		song.added = tl.queue[0]
+ 	}
+@@ -141,6 +155,29 @@ func (tl *List) backToHeard() bool {
+ 	return true
+ }
+ 
++// playAgain plays the heard song at this place in the history; the songs that wait come right after it. One of this
++// list takes the list back to where it was heard. One of earlier music plays once, and then what was coming.
++func (tl *List) playAgain(index int) {
++	tl.invalidateQueueObservation()
++	song := tl.heard[index]
++	at, again, waiting := tl.place(song), song.added, tl.waiting()
++	if at >= 0 {
++		if tl.playingQueue && !wentBack(tl.queue[0]) {
++			waiting = append([]*connectpb.ContextTrack{tl.queue[0]}, waiting...) // It was cut short: as with previous.
++		}
++		tl.heard = tl.heard[:index]
++		tl.unplayed = false
++		tl.tracks.pos = at
++	} else {
++		tl.leave()
++		again = once(song.track())
++	}
++	tl.queue, tl.playingQueue = waiting, again != nil
++	if again != nil {
++		tl.queue = append([]*connectpb.ContextTrack{proto.Clone(again).(*connectpb.ContextTrack)}, waiting...)
++	}
++}
++
+ // HeardAfter lets this list, which takes over from another, remember what was heard before it. The song that played is
+ // heard too, unless it goes on here: the same song loaded again.
+ func (tl *List) HeardAfter(from *List) {
+diff --git a/tracks/played_test.go b/tracks/played_test.go
+new file mode 100644
+index 0000000..1ceae4b
+--- /dev/null
++++ b/tracks/played_test.go
+@@ -0,0 +1,186 @@
++package tracks
++
++import (
++	"context"
++	"slices"
++	"strings"
++	"testing"
++)
++
++// played: the heard songs, oldest first, and what plays and comes.
++func played(t *testing.T, tl *List) string {
++	t.Helper()
++	observed, err := tl.ObserveUpcoming(context.Background())
++	if err != nil {
++		t.Fatal(err)
++	}
++	out, seen := "", map[string]bool{observed.Playing: true}
++	for _, item := range observed.Items {
++		seen[item.Key] = true
++	}
++	for _, row := range observed.Played {
++		if row.Key == "" || seen[row.Key] || slices.Contains(observed.Passed, row.Key) {
++			t.Fatal("two rows share a key")
++		}
++		seen[row.Key] = true
++		out += strings.TrimLeft(strings.TrimPrefix(row.URI, "spotify:track:"), "0")
++		if row.Queued {
++			out += "*"
++		}
++	}
++	return out + "|" + playing(t, tl)
++}
++
++// again presses the heard song this far back; 0 is the last one heard.
++func again(t *testing.T, tl *List, back int) *List {
++	t.Helper()
++	next, err := tl.PreparePlayed(context.Background(), tl.TransportRevision(), back)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return next
++}
++
++func otherList(t *testing.T, names, uid string, from *List) *List {
++	t.Helper()
++	tl := openedListAt(t, "spotify:playlist:1111111111111111111111", names, uid)
++	tl.HeardAfter(from)
++	return tl
++}
++
++func TestPlayedIsWhatWasHeard(t *testing.T) {
++	for _, test := range []struct{ name, songs, keys, want string }{
++		{"nothing yet", "ABCD", "", "|A:BCD"},
++		{"in turn", "ABCD", ">>", "AB|C:D"},
++		{"a jump hears nothing on its way", "ABCDEFGH", "5", "A|F:GH"},
++		{"the same song twice is two rows", "AABC", ">>", "AA|B:C"},
++		{"an added song", "ABCD", ">+>>", "ABX*|C:D"},
++		{"previous takes its song out", "ABCD", ">><", "A|B:CD"},
++		{"jump and previous", "ABCDEFGH", "7<", "|A:BCDEFGH"},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			if got := played(t, press(t, heardList(t, test.songs), test.keys)); got != test.want {
++				t.Fatalf("%s: got %s, want %s", test.keys, got, test.want)
++			}
++		})
++	}
++	tl := press(t, heardList(t, "ABCDEFGHIJKLMNOPQRSTUVW"), strings.Repeat(">", 22))
++	if got := played(t, tl); got != "CDEFGHIJKLMNOPQRSTUV|W:" {
++		t.Fatal("not the last twenty", got)
++	}
++}
++
++func TestPlayedRowKeepsItsKey(t *testing.T) {
++	keys := func(tl *List) (out []string) {
++		observed, err := tl.ObserveUpcoming(context.Background())
++		if err != nil {
++			t.Fatal(err)
++		}
++		for _, row := range observed.Played {
++			out = append(out, row.Key)
++		}
++		return out
++	}
++	tl := press(t, heardList(t, "ABCDE"), ">>")
++	before := keys(tl)
++	tl = press(t, tl, "+>")
++	if !slices.Equal(keys(tl)[:2], before) || !slices.Equal(keys(otherList(t, "K", "c0", tl))[:2], before) {
++		t.Fatal("a heard row was named anew")
++	}
++}
++
++// A heard song of the present list plays, and the list goes on from it. Songs that wait stay right after it.
++func TestPlayedRowOfThePresentList(t *testing.T) {
++	for _, test := range []struct {
++		name, keys string
++		back       int
++		want       string
++	}{
++		{"the last one", ">>>", 0, "AB|C:DEFGH"},
++		{"further back", ">>>", 2, "|A:BCDEFGH"},
++		{"after a jump", ">5", 1, "|A:BCDEFGH"},
++		{"what waits comes first", ">>++", 1, "|A:X*Y*BCDEFGH"},
++		{"an added song that was heard", ">+>>", 0, "AB|X:CDEFGH"},
++		{"while an added song plays", ">>++>", 2, "|A:X*Y*BCDEFGH"},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			tl := press(t, heardList(t, "ABCDEFGH"), test.keys)
++			before := played(t, tl)
++			if got := played(t, again(t, tl, test.back)); got != test.want {
++				t.Fatalf("got %s, want %s", got, test.want)
++			}
++			if played(t, tl) != before {
++				t.Fatal("the choice was made before it was sent")
++			}
++		})
++	}
++	tl := press(t, heardList(t, "ABC"), ">")
++	if _, err := tl.PreparePlayed(context.Background(), tl.TransportRevision(), 1); err == nil {
++		t.Fatal("a song nobody heard")
++	}
++	if _, err := tl.PreparePlayed(context.Background(), tl.TransportRevision()-1, 0); err == nil {
++		t.Fatal("an older queue")
++	}
++}
++
++// Earlier music is still there when something else is started, for previous and for a press.
++func TestPlayedOutlivesTheList(t *testing.T) {
++	earlier := press(t, heardList(t, "ABCDE"), ">+>") // heard A B, X plays
++	for _, test := range []struct {
++		name, keys string
++		back       int // -1: no press on a heard song
++		want       string
++	}{
++		{"new music", "", -1, "ABX*|K:LMN"},
++		{"and on", ">>", -1, "ABX*KL|M:N"},
++		{"previous goes back into it, and what played comes again", "<", -1, "AB|X:KLMN"},
++		{"further back", "<<", -1, "A|B:XKLMN"},
++		{"back and forth", "<<>>", -1, "ABX|K:LMN"},
++		{"from the middle of the list", "><<", -1, "AB|X:KLMN"},
++		{"a press plays that song and then what was coming", ">", 1, "ABX*KL|X:MN"},
++		{"what waits comes first", "+", 1, "ABX*K|B:X*LMN"},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			tl := otherList(t, "KLMN", "c0", earlier)
++			for _, key := range test.keys {
++				tl = press(t, tl, string(key))
++			}
++			if test.back >= 0 {
++				tl = again(t, tl, test.back)
++			}
++			if got := played(t, tl); got != test.want {
++				t.Fatalf("got %s, want %s", got, test.want)
++			}
++		})
++	}
++}
++
++// A heard song chosen after the list came to its end is heard again.
++func TestPlayedRowAfterTheEndOfTheList(t *testing.T) {
++	tl := press(t, heardList(t, "ABC"), ">>")
++	if tl.GoNext(context.Background()) || !tl.GoStart(context.Background()) {
++		t.Fatal("not at the end")
++	}
++	if got := played(t, tl); got != "ABC|A:BC" {
++		t.Fatal(got)
++	}
++	if got := played(t, press(t, again(t, tl, 1), ">")); got != "AB|C:" {
++		t.Fatal(got)
++	}
++}
++
++// An added song that waits is still the next one after a press on a heard song, and after going back from it.
++func TestAddedSongStaysNextAfterAHeardOne(t *testing.T) {
++	inList := again(t, press(t, heardList(t, "ABCDEFGH"), ">>+"), 1)
++	if got := played(t, inList); got != "|A:X*BCDEFGH" {
++		t.Error("of this list:", got)
++	}
++	tl := press(t, otherList(t, "KLMN", "c0", press(t, heardList(t, "ABC"), ">>")), "+")
++	earlier := again(t, tl, 1)
++	if got := played(t, earlier); got != "ABCK|B:X*LMN" {
++		t.Error("of earlier music:", got)
++	}
++	if got := played(t, press(t, earlier, "<")); got != "ABC|K:X*BLMN" {
++		t.Error("and back:", got)
++	}
++}
+diff --git a/tracks/queue_occurrence.go b/tracks/queue_occurrence.go
+index f2e9e6f..2777529 100644
+--- a/tracks/queue_occurrence.go
++++ b/tracks/queue_occurrence.go
+@@ -21,11 +21,12 @@ type QueueOccurrence struct {
+ }
+ 
+ type QueueObservation struct {
+-	Revision  uint64            `json:"queue_revision"`
+-	Items     []QueueOccurrence `json:"items"`
+-	Truncated bool              `json:"truncated"`
+-	Playing   string            `json:"-"` // the playing row's key
+-	Passed    []string          `json:"-"` // rows of the list before the playing one, nearest first
++	Revision  uint64             `json:"queue_revision"`
++	Items     []QueueOccurrence  `json:"items"`
++	Truncated bool               `json:"truncated"`
++	Playing   string             `json:"-"` // the playing row's key
++	Passed    []string           `json:"-"` // rows of the list before the playing one, nearest first
++	Played    []PlayedOccurrence `json:"-"` // the songs heard before the playing one, oldest first
+ }
+ 
+ func (tl *List) invalidateQueueObservation() {
+@@ -118,6 +119,11 @@ func (tl *List) observeOccurrences(ctx context.Context, includeCurrent bool) (Qu
+ 	for back := 0; !includeCurrent && back < MaxQueueOccurrences && tl.passedAt(back) >= 0; back++ {
+ 		result.Passed = append(result.Passed, keys.unique(tl.listKey(tl.passedAt(back))))
+ 	}
++	if !includeCurrent {
++		for _, song := range tl.heard[max(0, len(tl.heard)-MaxQueueOccurrences):] {
++			result.Played = append(result.Played, song.occurrence())
++		}
++	}
+ 	if len(result.Items) == MaxQueueOccurrences {
+ 		result.Truncated = len(tl.queue)-start > MaxQueueOccurrences || iter.next(ctx)
+ 	}
+diff --git a/tracks/queue_rows.go b/tracks/queue_rows.go
+index 7aef2b6..6fbcbe1 100644
+--- a/tracks/queue_rows.go
++++ b/tracks/queue_rows.go
+@@ -86,6 +86,22 @@ func (tl *List) PreparePassed(ctx context.Context, revision uint64, back int) (*
+ 	return clone, nil
+ }
+ 
++// PreparePlayed stages a heard song on a detached list; 0 is the one heard last.
++func (tl *List) PreparePlayed(ctx context.Context, revision uint64, back int) (*List, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	if tl == nil || tl.queueRevisionExhausted || revision != tl.queueRevision || revision == math.MaxUint64 || back < 0 || back >= min(MaxQueueOccurrences, len(tl.heard)) {
++		return nil, fmt.Errorf("stale or missing heard occurrence")
++	}
++	clone, err := tl.cloneForPreparation()
++	if err != nil {
++		return nil, err
++	}
++	clone.playAgain(len(clone.heard) - 1 - back)
++	return clone, nil
++}
++
+ // TakeAdded brings the added songs that still wait in from along when this list takes over.
+ func (tl *List) TakeAdded(from *List) error {
+ 	if tl.playingQueue || len(tl.queue) != 0 {

@@ -1071,6 +1071,34 @@ class RoomQueueFrameworkTests(RoomTransportFrameworkTests):
                 value = await self.queue_read()
                 self.assertEqual((value["ok"], value["error_kind"]), (False, "room_queue_unavailable"))
 
+    async def test_queue_songs_already_heard_are_rows_that_can_be_chosen(self):
+        self.living_queue()
+        self.assertNotIn("played", await self.queue_read())  # Older Speakers say nothing of it.
+        rows, state = [], self.queue_corrupt_state
+        self.queue_corrupt_state = lambda value: (state(value), value["queue"].update(played=rows, metadata=labels))
+        labels, song = {}, "spotify:track:" + "H" * 22
+        self.assertEqual((await self.queue_read())["played"], [])
+        rows += [{"id": f"{row:024x}", "uri": song, "queued": row == 91} for row in (90, 91)]  # Heard twice: two rows.
+        labels[song] = {"name": "Heard", "artist": "Somebody"}
+        shown = await self.queue_read()
+        row = {"uri": song, "name": "Heard", "metadata_known": True, "artist": "Somebody", "artwork": None}
+        self.assertEqual(shown["played"], [
+            {"option_id": f"{90:024x}", "index": 0, **row},
+            {"option_id": f"{91:024x}", "index": 1, **row, "origin": "queued"},
+        ])
+        self.assertEqual((await self.send(*await self.choose(90)))["outcome"], "accepted")
+        self.assertEqual(self.jumped, [90])
+
+    async def test_queue_heard_rows_must_be_other_rows(self):
+        self.living_queue()
+        state, row = self.queue_corrupt_state, {"id": f"{90:024x}", "uri": "spotify:track:" + "H" * 22, "queued": False}
+        for wrong in (None, "x", [row] * 2, [{**row, "id": f"{2:024x}"}], [{**row, "uri": "x"}], [{**row, "position": 0}],
+                      [{**row, "queued": 1}], [{**row, "id": f"{100 + i:024x}"} for i in range(21)]):
+            self.queue_corrupt_state = lambda value, wrong=wrong: (state(value), value["queue"].update(played=wrong))
+            with self.subTest(wrong):
+                value = await self.queue_read()
+                self.assertEqual((value["ok"], value["error_kind"]), (False, "room_queue_unavailable"))
+
     async def test_queue_newer_press_puts_an_unused_older_one_aside(self):
         self.living_queue()
         shown = await self.queue_read()

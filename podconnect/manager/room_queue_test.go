@@ -85,7 +85,7 @@ func newRoomQueueFixture(t *testing.T) *roomQueueFixture {
 		switch {
 		case strings.HasPrefix(path, "/player/room_transport/bound-queue?"):
 			f.AutoplayReads = append(f.AutoplayReads, autoplay)
-			state := nativeRoomQueueState{"podconnect.native_room_queue_state.v1", true, roomQueuePurpose, f.Owner, strings.Repeat("a", 32), 7, 10000, []queueNativeItem{{strings.Repeat("1", 24), 0, "spotify:track:AAAAAAAAAAAAAAAAAAAAAA", true}, {strings.Repeat("2", 24), 1, "spotify:track:AAAAAAAAAAAAAAAAAAAAAA", false}}, f.Metadata, false, f.Writer, false, nil, "", nil}
+			state := nativeRoomQueueState{"podconnect.native_room_queue_state.v1", true, roomQueuePurpose, f.Owner, strings.Repeat("a", 32), 7, 10000, []queueNativeItem{{strings.Repeat("1", 24), 0, "spotify:track:AAAAAAAAAAAAAAAAAAAAAA", true}, {strings.Repeat("2", 24), 1, "spotify:track:AAAAAAAAAAAAAAAAAAAAAA", false}}, f.Metadata, false, f.Writer, false, nil, "", nil, nil}
 			if f.AppendFault == "empty" {
 				state.Items = []queueNativeItem{}
 			}

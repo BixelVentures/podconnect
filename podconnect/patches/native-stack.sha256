@@ -72,3 +72,4 @@ b2376e113aa1365ab39b714db1454a7dd9671027b889b806e69dbe0fefcc7407  /patches/previ
 49498b1eda608c07c0c7961c64466bba384d92bfcaa996eec4f7f1514316ad20  /patches/queue-rows-native.patch
 d5032c73ed90cfed0aff6dd97273ea7941311075dfd8bb4c7132f7d2f5ad523a  /patches/queue-signal-native.patch
 d38905832efb8cf8747e3a0dc6e29a0427ee1e445e81ebed3866ab8d26e8285c  /patches/heard-history-native.patch
+7efe51e290df383a989f437749d1502c4d176d414323add66787e93bb46f0133  /patches/played-native.patch

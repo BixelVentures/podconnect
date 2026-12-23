@@ -21,8 +21,23 @@ import (
 const roomQueuePurpose = "queue_occurrence_v1"
 const roomQueueAutoplayHeader = "X-Podconnect-Queue-Autoplay"
 
-// An older Control refuses a queue with fields it does not know: it gets the passed rows only when it asks for them.
-const roomQueuePassedHeader = "X-Podconnect-Queue-Passed"
+// An older Control refuses a queue with fields it does not know: it gets the passed and the heard rows only when it asks for them.
+const (
+	roomQueuePassedHeader = "X-Podconnect-Queue-Passed"
+	roomQueuePlayedHeader = "X-Podconnect-Queue-Played"
+)
+
+func askedFor(r *http.Request, header string) bool {
+	values := r.Header.Values(header)
+	return len(values) == 1 && values[0] == "1"
+}
+
+// queuePlayedItem is a song that was heard before the playing one.
+type queuePlayedItem struct {
+	ID     string `json:"id"`
+	URI    string `json:"uri"`
+	Queued bool   `json:"queued"`
+}
 
 type queueSelection struct {
 	Observation string `json:"observation_id"`
@@ -70,6 +85,8 @@ type nativeRoomQueueState struct {
 	// The playing row, and the rows before it that can still be chosen, nearest first.
 	Playing string   `json:"playing,omitempty"`
 	Passed  []string `json:"passed,omitempty"`
+	// What was heard before it, oldest first.
+	Played []queuePlayedItem `json:"played,omitempty"`
 }
 
 type queueAutoplayDisplay struct {
@@ -241,7 +258,7 @@ var roomQueueClaim = currentStartClaim
 var roomQueueRPC = doRoomQueueRPC
 
 func queueClosedJSON(raw []byte, out any) error {
-	if len(raw) == 0 || len(raw) > 16384 || queueDuplicateJSON(raw) != nil {
+	if len(raw) == 0 || len(raw) > 32768 || queueDuplicateJSON(raw) != nil {
 		return fmt.Errorf("queue JSON invalid")
 	}
 	return decodeQueueManagerJSON(raw, out)
@@ -363,7 +380,11 @@ func validQueueSelection(s queueSelection, state nativeRoomQueueState) bool {
 			return true
 		}
 	}
-	return slices.Contains(state.Passed, s.Occurrence)
+	return slices.Contains(state.Passed, s.Occurrence) || state.heard(s.Occurrence)
+}
+
+func (n nativeRoomQueueState) heard(id string) bool {
+	return slices.ContainsFunc(n.Played, func(song queuePlayedItem) bool { return song.ID == id })
 }
 
 func validQueuePassed(n nativeRoomQueueState) bool {
@@ -377,7 +398,13 @@ func validQueuePassed(n nativeRoomQueueState) bool {
 		}
 		rows[id] = true
 	}
-	return len(n.Passed) <= 20 && !slices.Contains(n.Passed, "")
+	for _, song := range n.Played {
+		if rows[song.ID] || !queueOptionPattern.MatchString(song.ID) || !queueTrackURI.MatchString(song.URI) {
+			return false
+		}
+		rows[song.ID] = true
+	}
+	return len(n.Passed) <= 20 && !slices.Contains(n.Passed, "") && len(n.Played) <= 20
 }
 func validQueueState(n nativeRoomQueueState, claim startClaim, scope roomTransportScope) bool {
 	return n.Schema == "podconnect.native_room_queue_state.v1" && n.Ready && n.Purpose == roomQueuePurpose && !n.Physical && validTransportIdentity(n.Owner, scope) && queueOwnerSafe(n.Owner) && n.Owner.Incarnation == claim.Proof.AliasBinding.Incarnation && n.Owner.Registry == claim.Proof.AliasBinding.Registry && queueObservationPattern.MatchString(n.Observation) && n.Revision < 1<<53 && n.Expires > 0 && n.Expires <= 10000 && validQueueItems(n.Items) && validQueuePassed(n) && validQueueWriter(n.Writer, claim)
@@ -417,7 +444,6 @@ func projectQueueAutoplay(n *nativeRoomQueueState, opted bool) (queueAutoplayDis
 			}
 		}
 		n.Observation, n.Expires, n.Items, n.Truncated = preview.Observation, min(n.Expires, preview.Expires), preview.Items, preview.Truncated
-		n.Metadata = nil
 		ids, metadata = preview.DisplayIDs, preview.Metadata
 	case "tail":
 		// A short complete context rest followed by the exact autoplay preview
@@ -606,8 +632,7 @@ func roomQueueStateHandler(w http.ResponseWriter, r *http.Request) {
 		roomReject(w, "room_queue_state", "expired", "expired", 409)
 		return
 	}
-	asked := r.Header.Values(roomQueuePassedHeader)
-	passed := len(asked) == 1 && asked[0] == "1" && len(n.Passed) > 0
+	passed, played := askedFor(r, roomQueuePassedHeader) && len(n.Passed) > 0, askedFor(r, roomQueuePlayedHeader) && n.Played != nil
 	actions := []string{}
 	if routed && display.Kind != "pending" {
 		edit := r.Header.Values("X-PodConnect-Queue-Edit")
@@ -616,7 +641,7 @@ func roomQueueStateHandler(w http.ResponseWriter, r *http.Request) {
 		read := roomQueueRead{n, o.Identity, claim, started.Add(time.Duration(n.Expires) * time.Millisecond), display.Kind == "preview", display.tail, allowAppend, plain}
 		keepRoomQueueRead(&read)
 		offered = true
-		if !allowAppend || len(n.Items) > 0 || passed {
+		if !allowAppend || len(n.Items) > 0 || passed || played && len(n.Played) > 0 {
 			actions = append(actions, "play_queue_occurrence")
 		}
 		if allowAppend {
@@ -631,7 +656,10 @@ func roomQueueStateHandler(w http.ResponseWriter, r *http.Request) {
 	if passed {
 		queue["passed"] = n.Passed
 	}
-	if len(asked) == 1 && asked[0] == "1" && n.Playing != "" {
+	if played {
+		queue["played"] = n.Played
+	}
+	if askedFor(r, roomQueuePassedHeader) && n.Playing != "" {
 		queue["playing"] = n.Playing
 	}
 	var route any // null: read-only, no output route to jump on
@@ -746,7 +774,7 @@ func roomQueuePrepareHandler(w http.ResponseWriter, r *http.Request) {
 	selection, autoplay := request.Queue, read.Autoplay
 	if routed, ok := read.Tail[request.Queue.Occurrence]; ok {
 		selection, autoplay = routed, true
-	} else if slices.Contains(read.Native.Passed, request.Queue.Occurrence) {
+	} else if slices.Contains(read.Native.Passed, request.Queue.Occurrence) || read.Native.heard(request.Queue.Occurrence) {
 		selection.Observation, autoplay = read.Plain, false
 	}
 	nativeBody := map[string]any{"account_user_id": request.Scope.Account, "target_id": request.Scope.Target, "room_id": request.Scope.Room, "homepod_id": request.Scope.Homepod, "action": "queue", "volume_percent": 0, "queue": selection}
