@@ -938,21 +938,23 @@ class RoomQueue:
             raise CommandRejected("room_queue_expired")
         self._fresh(hass, request, record["scope"])
         guard()
-        start = self.commands.data.start
-        if request["action"] == ACTION and start is not None:
+        jump, start, taken_back = request["action"] == ACTION, self.commands.data.start, False
+        if jump and start is not None:
             if start is not record["start"] and not start.over:
                 raise CommandNotSent("room_queue_superseded")
-            start.withdraw_unsent()
+            if not start.withdraw_unsent():
+                raise CommandNotSent("room_queue_not_sent")
+            taken_back = not start.wanted
         sending()
         try:
             ack = await self.commands.data.speakers.commit_room_queue(ctx["prepare_id"])
         except SpeakersError as err:
             if may_have_acted(err):
                 raise
-            jump = request["action"] == ACTION
-            raise CommandNotSent(
-                "room_queue_superseded" if jump and err.reason == "superseded" else "room_queue_not_sent"
-            ) from err
+            # The start taken back here may have reached Speakers after the row was prepared, which then takes the start
+            # for the newer one. It was the older: the row may be made again.
+            overtaken = jump and err.reason == "superseded" and not taken_back
+            raise CommandNotSent("room_queue_superseded" if overtaken else "room_queue_not_sent") from err
         keys = {
             "schema",
             "ok",

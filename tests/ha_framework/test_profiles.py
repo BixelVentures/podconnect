@@ -489,6 +489,21 @@ class ProfileTests(World):
         await self.start("spotify:track:" + "B" * 22)
         self.assertEqual(self.sent("play")[-1], ("play", USERS[NORA], USERS[NORA]))
 
+    async def test_next_while_the_login_is_on_its_way_does_not_end_in_silence(self):
+        # The login ends the music that next was pressed for. The song it was made for is then what there is to hear.
+        for service in ("media_next_track", "media_previous_track"):
+            with self.subTest(service):
+                self.user, self.music, self.login_gate = USERS[HOME], "playing", asyncio.Event()
+                await self.settled()
+                await self.choose(NORA)
+                self.log.clear()
+                start = asyncio.ensure_future(self.start())
+                await self.until(lambda: self.sent("login"))
+                await self.call(service, "room-alpha")
+                self.login_gate.set()
+                await start
+                self.assertEqual(self.sent("play"), [("play", USERS[NORA], USERS[NORA])])
+
     async def test_a_start_taken_back_during_the_login_says_so_to_who_asks(self):
         for newer in ("pause", "song"):
             with self.subTest(newer=newer):

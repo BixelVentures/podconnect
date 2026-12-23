@@ -90,6 +90,7 @@ class _Start:
         self.logged_in = media_id.startswith(RESUME_PREFIX)  # the engine was that person's when the start needed it
         self.room_id = room_id
         self.content = media_id, list_uri
+        self.login_sent = False
         self.sent_at: float | None = None
         self.replaced: set = {None}  # what the account's rooms played when it was sent
         self.done = asyncio.Event()
@@ -126,10 +127,19 @@ class _Start:
         rows = (self._data.rooms.data or {}).values()
         self.replaced |= {(row.get("track") or {}).get("uri") for row in rows}
 
-    def withdraw_unsent(self) -> None:
-        """A newer press decided something else. A song that Spotify already has is left to that press."""
+    def admit_login(self) -> bool:
+        """Asked just before this start's login is sent. That login ends the music that plays."""
+        self.login_sent = self.login_sent or self.wanted
+        return self.wanted
+
+    def withdraw_unsent(self) -> bool:
+        """A newer press decided something else. A song that Spotify already has is left to that press. One whose login
+        was sent goes on: the music the press was for ends, and there would be nothing to hear. False says so."""
         if self.wanted and self.sent_at is None:
+            if self.login_sent:
+                return False
             self._data.start = None
+        return True
 
     @property
     def over(self) -> bool:

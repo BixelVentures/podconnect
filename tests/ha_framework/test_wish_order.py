@@ -15,6 +15,7 @@ class WishOrderTests(test_room_queue.RoomQueueFrameworkTests):
     async def asyncSetUp(self):
         self.plays, self.starts, self.controlled = [], [], []
         self.reached, self.hold_switch = asyncio.Event(), None
+        self.at_aliases, self.hold_aliases, self.refuse = asyncio.Event(), None, None
         await super().asyncSetUp()
 
     async def _backend(self, request):
@@ -23,6 +24,12 @@ class WishOrderTests(test_room_queue.RoomQueueFrameworkTests):
             if self.hold_switch:
                 self.reached.set()
                 await self.hold_switch.wait()
+        if request.path == "/api/room-switch" and request.method == "GET" and self.hold_aliases:
+            self.at_aliases.set()
+            await self.hold_aliases.wait()
+        if request.path == "/api/room-queue/commit" and self.refuse:
+            self.queue_posts.append((request.path, None))
+            return web.Response(status=409, text=self.refuse + "\n")
         if request.path == "/api/room-control":
             self.controlled.append((await request.json())["action"])
             return web.json_response({"ok": True, "source": "spotify"})
@@ -57,6 +64,35 @@ class WishOrderTests(test_room_queue.RoomQueueFrameworkTests):
         with self.assertRaises(HomeAssistantError) as told:
             await start
         self.assertEqual((told.exception.translation_key, self.plays), ("superseded", []))
+
+    async def test_order_an_older_start_that_reaches_speakers_late_does_not_cost_the_row(self):
+        # Speakers sees the older start arrive after the row was prepared, and refuses the row as overtaken. Only here
+        # is it known which was pressed last: the row was not sent, may be made again, and the start stays taken back.
+        self.hold_aliases, self.hold_switch = asyncio.Event(), asyncio.Event()
+        self.holds += [self.hold_aliases, self.hold_switch]
+        start = self._task(self.press("play_media", media_content_type="music", media_content_id=SONG))
+        await asyncio.wait_for(self.at_aliases.wait(), 5)
+        chosen = await self.stage()
+        self.hold_aliases.set()
+        await asyncio.wait_for(self.reached.wait(), 5)
+        self.refuse = "superseded"
+        late = await self.jump(*chosen)
+        self.assertEqual((late["outcome"], late["error_kind"]), ("rejected", "room_queue_not_sent"))
+        self.hold_switch.set()
+        await start
+        self.assertEqual(self.plays, [])
+
+    async def test_order_a_row_does_not_take_back_a_start_whose_login_was_sent(self):
+        # That login ends the music the row is of. The song it was made for is what there is to hear.
+        start = await self.start_on_its_way()
+        chosen = await self.stage()
+        self.assertTrue(self.entries[0].runtime_data.start.admit_login())
+        late = await self.jump(*chosen)
+        self.assertEqual((late["outcome"], late["error_kind"]), ("rejected", "room_queue_not_sent"))
+        self.assertFalse([path for path, _ in self.queue_posts if path.endswith("commit")])
+        self.hold_switch.set()
+        await start
+        self.assertEqual(len(self.plays), 1)
 
     async def test_order_a_newer_start_wins_over_a_row_chosen_before_it(self):
         chosen = await self.stage()
