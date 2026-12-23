@@ -377,6 +377,7 @@ func roomRows(r *http.Request, includeRelease bool) []roomInfo {
 				info.AccountSHA256 = gl.accountSHA
 				if track != nil && live != nil {
 					info.ContextURI, info.ContextAutoplay = live.live.shownContext(gl)
+					info.QueueMark = live.live.queueMark()
 				}
 			}
 		}

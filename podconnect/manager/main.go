@@ -1431,6 +1431,8 @@ type roomInfo struct {
 	// Neither is set when that is not known.
 	ContextURI      string `json:"context_uri,omitempty"`
 	ContextAutoplay bool   `json:"context_autoplay,omitempty"`
+	// QueueMark is another value every time the room's Spotify queue changes; its content is /api/room-queue/state.
+	QueueMark string `json:"queue_mark,omitempty"`
 	// The engine answered but there is no unique AirPlay 2 output for the bound id.
 	OutputMissing bool `json:"output_missing,omitempty"`
 	// AccountSHA256 is the sha256 of the Spotify engine's logged-in canonical username, set only

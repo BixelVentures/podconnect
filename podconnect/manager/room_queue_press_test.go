@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -362,6 +363,29 @@ func TestQueueAppendAndPressPushEachOtherOutHonestly(t *testing.T) {
 	}
 }
 
+// »Add to queue« while a next is on its way to the engine: the engine would refuse the queue it was chosen from, and the
+// caller could not know that nothing was added. It is refused before the engine is asked, and may be made again.
+func TestQueueAppendWaitsForARunningSkip(t *testing.T) {
+	e := newJumpEngine(t)
+	if e.read(t).Code != 200 {
+		t.Fatal("read")
+	}
+	id := preparedID(t, e.choose(t, "4"))
+	roomQueueStore.Lock()
+	roomQueueStore.Prepared.Append = true
+	roomQueueStore.Unlock()
+	roomControlOrder.gen.Add(1)
+	roomControlOrder.mu.Lock()
+	roomControlMoves()
+	time.AfterFunc(100*time.Millisecond, func() {
+		e.revision++
+		roomControlOrder.mu.Unlock()
+	})
+	if out := commitID(id); out.Code != 409 || !strings.Contains(out.Body.String(), "engine moved") || e.commits != 0 {
+		t.Fatalf("%d %s, sent %d", out.Code, out.Body.String(), e.commits)
+	}
+}
+
 // Six quick presses on next or previous reach the engine as six, one at a time, however slowly it loads each song.
 func TestSixQuickSkipsAreSentOnceEachInTurn(t *testing.T) {
 	for _, action := range []string{"next", "previous"} {
@@ -394,5 +418,110 @@ func TestSixQuickSkipsAreSentOnceEachInTurn(t *testing.T) {
 				t.Fatalf("sent %d, at once %d", sent.Load(), most.Load())
 			}
 		})
+	}
+}
+
+// A row the last jump went past is still on a screen: it can be chosen, on the engine's own observation, also while the
+// rows to come are Spotify's own suggestions. An older Control, which does not ask, sees no new field.
+func TestQueuePassedRowCanBeChosen(t *testing.T) {
+	for _, preview := range []bool{false, true} {
+		f := newRoomQueueFixture(t)
+		f.PrepareOccurrence = rowID("9")
+		rpc := roomQueueRPC
+		roomQueueRPC = func(ctx context.Context, base, method, path string, body []byte, autoplay bool) ([]byte, error) {
+			raw, err := rpc(ctx, base, method, path, body, autoplay)
+			var n nativeRoomQueueState
+			if err != nil || !strings.HasPrefix(path, "/player/room_transport/bound-queue?") || json.Unmarshal(raw, &n) != nil {
+				if strings.HasSuffix(path, "/bound-prepare") && autoplay {
+					t.Error("a passed row was asked for as a suggestion")
+				}
+				return raw, err
+			}
+			n.Playing, n.Passed = rowID("7"), []string{rowID("8"), rowID("9")}
+			if preview {
+				side, _ := json.Marshal(nativeQueueAutoplayPreview{Kind: "preview", Observation: strings.Repeat("e", 32), Revision: n.Revision, Expires: 9000,
+					Items:      []queueNativeItem{{rowID("5"), 0, "spotify:track:AAAAAAAAAAAAAAAAAAAAAA", false}},
+					DisplayIDs: map[string]string{rowID("5"): "display-" + rowID("6")}})
+				n.Items, n.Metadata, n.Autoplay = []queueNativeItem{}, nil, (*json.RawMessage)(&side)
+			}
+			return json.Marshal(n)
+		}
+		header := []string{}
+		if preview {
+			header = append(header, "1")
+		}
+		if out := f.read(t, header...); out.Code != 200 || strings.Contains(out.Body.String(), "passed") || strings.Contains(out.Body.String(), "playing") {
+			t.Fatal(preview, out.Code, out.Body.String())
+		}
+		q := url.Values{"account_user_id": {f.Scope.Account}, "target_id": {f.Scope.Target}, "room_id": {f.Scope.Room}, "homepod_id": {f.Scope.Homepod}}
+		request, out := httptest.NewRequest(http.MethodGet, "/api/room-queue/state?"+q.Encode(), nil), httptest.NewRecorder()
+		request.Header.Set(roomQueuePassedHeader, "1")
+		if preview {
+			request.Header.Set(roomQueueAutoplayHeader, "1")
+		}
+		roomQueueStateHandler(out, request)
+		var reply struct {
+			Queue struct {
+				Observation string   `json:"observation_id"`
+				Playing     string   `json:"playing"`
+				Passed      []string `json:"passed"`
+			} `json:"queue"`
+		}
+		if out.Code != 200 || json.Unmarshal(out.Body.Bytes(), &reply) != nil || reply.Queue.Playing != rowID("7") || len(reply.Queue.Passed) != 2 {
+			t.Fatal(preview, out.Code, out.Body.String())
+		}
+		if gone := f.prepareSelection(t, queueSelection{reply.Queue.Observation, "session", 7, rowID("7")}); gone.Code != 409 {
+			t.Fatal("the playing row was taken as a choice")
+		}
+		if out := f.prepareSelection(t, queueSelection{reply.Queue.Observation, "session", 7, rowID("9")}); out.Code != 200 {
+			t.Fatal(preview, out.Code, out.Body.String())
+		}
+		if f.LastSelection.Observation != strings.Repeat("a", 32) || f.LastSelection.Occurrence != rowID("9") {
+			t.Fatal("not chosen on the engine's own observation", f.LastSelection)
+		}
+	}
+}
+
+// Control selects the room before it starts a chosen song there. From then on an older queue press or resume is not
+// sent; a plain move of the music changes nothing for them.
+func TestAStartOnItsWayIsNewerThanQueueAndResume(t *testing.T) {
+	for _, start := range []bool{false, true} {
+		e := newJumpEngine(t)
+		if e.read(t).Code != 200 {
+			t.Fatal("read")
+		}
+		id, healing := preparedID(t, e.choose(t, "4")), currentHeal()
+		request := httptest.NewRequest(http.MethodPost, "/api/room-switch", strings.NewReader(`{}`))
+		if start {
+			request.Header.Set("X-Podconnect-Start", "1")
+		}
+		roomSwitchHandler(httptest.NewRecorder(), request)
+		if healing.superseded() != start {
+			t.Fatal("resume", start)
+		}
+		if out := commitID(id); start != (out.Code == 409 && strings.Contains(out.Body.String(), "superseded")) || start != (e.commits == 0) {
+			t.Fatal("queue press", start, out.Code, out.Body.String())
+		}
+	}
+}
+
+// Play pressed just after a row chooses no other song. The row is not sent on a queue the resume may have changed, but
+// it is not called overtaken either: it may be made again. Anything else that came after it still wins.
+func TestQueuePressIsNotOvertakenByAResume(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		others     uint64
+		superseded bool
+	}{{"resume", 0, false}, {"resume and next", 1, true}} {
+		e := newJumpEngine(t)
+		if e.read(t).Code != 200 {
+			t.Fatal("read")
+		}
+		id := preparedID(t, e.choose(t, "4"))
+		resumePlace()
+		roomControlOrder.gen.Add(test.others)
+		if out := commitID(id); out.Code != 409 || strings.Contains(out.Body.String(), "superseded") != test.superseded || e.commits != 0 {
+			t.Fatal(test.name, out.Code, out.Body.String())
+		}
 	}
 }

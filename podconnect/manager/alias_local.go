@@ -145,6 +145,10 @@ func roomSwitchHandler(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
+	// A plain move keeps the music, so a resume at work goes on; a start brings a new song.
+	if r.Method == http.MethodPost && r.Header.Get("X-Podconnect-Start") == "1" {
+		newStart()
+	}
 	roomSwitchAt(w, r, primary.Librespot, func(roomID string) error {
 		return prepareRoomOutput(primary, roomByID(roomID))
 	})

@@ -90,6 +90,7 @@ class _Start:
         self.logged_in = media_id.startswith(RESUME_PREFIX)  # the engine was that person's when the start needed it
         self.room_id = room_id
         self.content = media_id, list_uri
+        self.login_sent = False
         self.sent_at: float | None = None
         self.replaced: set = {None}  # what the account's rooms played when it was sent
         self.done = asyncio.Event()
@@ -125,6 +126,20 @@ class _Start:
         self.sent_at = asyncio.get_running_loop().time()
         rows = (self._data.rooms.data or {}).values()
         self.replaced |= {(row.get("track") or {}).get("uri") for row in rows}
+
+    def admit_login(self) -> bool:
+        """Asked just before this start's login is sent. That login ends the music that plays."""
+        self.login_sent = self.login_sent or self.wanted
+        return self.wanted
+
+    def withdraw_unsent(self) -> bool:
+        """A newer press decided something else. A song that Spotify already has is left to that press. One whose login
+        was sent goes on: the music the press was for ends, and there would be nothing to hear. False says so."""
+        if self.wanted and self.sent_at is None:
+            if self.login_sent:
+                return False
+            self._data.start = None
+        return True
 
     @property
     def over(self) -> bool:
@@ -466,6 +481,10 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
         context, _ = own_context(self._entry, row)
         if context is not None:
             attributes["podconnect_context"] = context
+        mark = row.get("queue_mark")
+        if row.get("source") == "spotify" and isinstance(mark, str) and 0 < len(mark) <= 40:
+            # Another word every time the queue changed, whoever did it: get_room_queue_controls tells what it is now.
+            attributes["podconnect_queue"] = mark
         return {
             **attributes,
             "podconnect_source": row.get("source") or None,
@@ -476,7 +495,8 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
         }
 
     async def _control(self, action: str, **arguments) -> None:
-        self._intent += 1
+        if action != "volume":  # The volume is the room's: it is no newer wish for what plays.
+            self._intent += 1
         try:
             await self.coordinator.speakers.room_control(self.room_id, action, **arguments)
             self.coordinator.acknowledge(self.room_id)
@@ -546,14 +566,22 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
         finally:
             unsub()
 
+    def _skipping(self) -> None:
+        """The newest press decides: a song chosen before this one, and not sent yet, is not sent. In a silent room
+        there is nothing to skip, and the start goes on."""
+        self._pressed += 1
+        start, row = self._entry.runtime_data.start, self._row or {}
+        if start is not None and row.get("source") == "spotify" and row.get("state") in ("playing", "paused"):
+            start.withdraw_unsent()
+
     async def async_media_next_track(self) -> None:
         self._allowed("next")
-        self._pressed += 1
+        self._skipping()
         await self._control("next")
 
     async def async_media_previous_track(self) -> None:
         self._allowed("previous")
-        self._pressed += 1
+        self._skipping()
         await self._control("previous")
 
     async def async_media_seek(self, position: float) -> None:
@@ -704,7 +732,7 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
                 # Always, also when the engine is already this room's: Speakers answers only once this
                 # room's HomePod is the engine's only output, so the start can sound nowhere else
                 # (Green 30 Nov 15:08: a start in Køkkenalrum played on Freja's still-selected HomePod).
-                await speakers.move(self.room_id, catalog)
+                await speakers.move(self.room_id, catalog, start=True)
             engine = await speakers.start_identity()
             start.check()
             if list_uri:

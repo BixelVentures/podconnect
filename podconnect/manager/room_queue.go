@@ -21,6 +21,9 @@ import (
 const roomQueuePurpose = "queue_occurrence_v1"
 const roomQueueAutoplayHeader = "X-Podconnect-Queue-Autoplay"
 
+// An older Control refuses a queue with fields it does not know: it gets the passed rows only when it asks for them.
+const roomQueuePassedHeader = "X-Podconnect-Queue-Passed"
+
 type queueSelection struct {
 	Observation string `json:"observation_id"`
 	Session     string `json:"session_id"`
@@ -64,6 +67,9 @@ type nativeRoomQueueState struct {
 	Writer      queueWriterProof                `json:"writer_proof"`
 	Physical    bool                            `json:"physical_result_verified"`
 	Autoplay    *json.RawMessage                `json:"autoplay,omitempty"`
+	// The playing row, and the rows before it that can still be chosen, nearest first.
+	Playing string   `json:"playing,omitempty"`
+	Passed  []string `json:"passed,omitempty"`
 }
 
 type queueAutoplayDisplay struct {
@@ -141,6 +147,7 @@ type roomQueueRead struct {
 	// Tail rows select through the native autoplay preview, by row.
 	Tail        map[string]queueSelection
 	AllowAppend bool
+	Plain       string // the engine's own observation, which a passed row is chosen on
 }
 type roomQueuePrepareRequest struct {
 	Scope  roomTransportScope      `json:"scope"`
@@ -152,6 +159,7 @@ type roomQueuePrepared struct {
 	// The room's command order when the row was chosen (roomControlOrder).
 	Order   uint64
 	Sent    uint64
+	Resumes uint64
 	Append  bool
 	Read    roomQueueRead
 	Native  nativeRoomQueuePrepare
@@ -355,10 +363,24 @@ func validQueueSelection(s queueSelection, state nativeRoomQueueState) bool {
 			return true
 		}
 	}
-	return false
+	return slices.Contains(state.Passed, s.Occurrence)
+}
+
+func validQueuePassed(n nativeRoomQueueState) bool {
+	rows := map[string]bool{"": true}
+	for _, item := range n.Items {
+		rows[item.ID] = true
+	}
+	for _, id := range append(slices.Clone(n.Passed), n.Playing) {
+		if id != "" && (rows[id] || !queueOptionPattern.MatchString(id)) {
+			return false
+		}
+		rows[id] = true
+	}
+	return len(n.Passed) <= 20 && !slices.Contains(n.Passed, "")
 }
 func validQueueState(n nativeRoomQueueState, claim startClaim, scope roomTransportScope) bool {
-	return n.Schema == "podconnect.native_room_queue_state.v1" && n.Ready && n.Purpose == roomQueuePurpose && !n.Physical && validTransportIdentity(n.Owner, scope) && queueOwnerSafe(n.Owner) && n.Owner.Incarnation == claim.Proof.AliasBinding.Incarnation && n.Owner.Registry == claim.Proof.AliasBinding.Registry && queueObservationPattern.MatchString(n.Observation) && n.Revision < 1<<53 && n.Expires > 0 && n.Expires <= 10000 && validQueueItems(n.Items) && validQueueWriter(n.Writer, claim)
+	return n.Schema == "podconnect.native_room_queue_state.v1" && n.Ready && n.Purpose == roomQueuePurpose && !n.Physical && validTransportIdentity(n.Owner, scope) && queueOwnerSafe(n.Owner) && n.Owner.Incarnation == claim.Proof.AliasBinding.Incarnation && n.Owner.Registry == claim.Proof.AliasBinding.Registry && queueObservationPattern.MatchString(n.Observation) && n.Revision < 1<<53 && n.Expires > 0 && n.Expires <= 10000 && validQueueItems(n.Items) && validQueuePassed(n) && validQueueWriter(n.Writer, claim)
 }
 
 // projectQueueAutoplay changes queue authority only for a fully bound preview.
@@ -550,6 +572,7 @@ func roomQueueStateHandler(w http.ResponseWriter, r *http.Request) {
 		roomReject(w, "room_queue_state", "native_room_queue_unavailable", "native room queue unavailable", 409)
 		return
 	}
+	plain := n.Observation
 	display, valid := projectQueueAutoplay(&n, opted)
 	if !valid {
 		roomReject(w, "room_queue_state", "native_room_queue_unavailable", "native room queue unavailable", 409)
@@ -583,15 +606,17 @@ func roomQueueStateHandler(w http.ResponseWriter, r *http.Request) {
 		roomReject(w, "room_queue_state", "expired", "expired", 409)
 		return
 	}
+	asked := r.Header.Values(roomQueuePassedHeader)
+	passed := len(asked) == 1 && asked[0] == "1" && len(n.Passed) > 0
 	actions := []string{}
 	if routed && display.Kind != "pending" {
 		edit := r.Header.Values("X-PodConnect-Queue-Edit")
 		// The new occurrence must fit in the bounded native observation.
 		allowAppend := len(edit) == 1 && edit[0] == "1" && len(values) == 0 && n.Revision < (1<<53)-1 && (len(n.Items) < 20 || !n.Items[19].Queued)
-		read := roomQueueRead{n, o.Identity, claim, started.Add(time.Duration(n.Expires) * time.Millisecond), display.Kind == "preview", display.tail, allowAppend}
+		read := roomQueueRead{n, o.Identity, claim, started.Add(time.Duration(n.Expires) * time.Millisecond), display.Kind == "preview", display.tail, allowAppend, plain}
 		keepRoomQueueRead(&read)
 		offered = true
-		if !allowAppend || len(n.Items) > 0 {
+		if !allowAppend || len(n.Items) > 0 || passed {
 			actions = append(actions, "play_queue_occurrence")
 		}
 		if allowAppend {
@@ -602,6 +627,12 @@ func roomQueueStateHandler(w http.ResponseWriter, r *http.Request) {
 	queue := map[string]any{"observation_id": n.Observation, "queue_revision": n.Revision, "expires_after_ms": remaining, "items": n.Items, "truncated": n.Truncated}
 	if values := r.Header.Values("X-Podconnect-Queue-Metadata"); len(values) == 1 && values[0] == "1" && len(n.Metadata) > 0 {
 		queue["metadata"] = n.Metadata
+	}
+	if passed {
+		queue["passed"] = n.Passed
+	}
+	if len(asked) == 1 && asked[0] == "1" && n.Playing != "" {
+		queue["playing"] = n.Playing
 	}
 	var route any // null: read-only, no output route to jump on
 	if routed {
@@ -679,7 +710,7 @@ func roomQueuePrepareHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer releaseRoomQueue()
-	order, sent := roomControlOrder.gen.Load(), roomControlOrder.sent.Load()
+	order, sent, resumes := roomControlOrder.gen.Load(), roomControlOrder.sent.Load(), roomControlOrder.resumes.Load()
 	roomQueueStore.Lock()
 	read := roomQueueReadFor(request.Queue.Observation)
 	stale := ""
@@ -715,6 +746,8 @@ func roomQueuePrepareHandler(w http.ResponseWriter, r *http.Request) {
 	selection, autoplay := request.Queue, read.Autoplay
 	if routed, ok := read.Tail[request.Queue.Occurrence]; ok {
 		selection, autoplay = routed, true
+	} else if slices.Contains(read.Native.Passed, request.Queue.Occurrence) {
+		selection.Observation, autoplay = read.Plain, false
 	}
 	nativeBody := map[string]any{"account_user_id": request.Scope.Account, "target_id": request.Scope.Target, "room_id": request.Scope.Room, "homepod_id": request.Scope.Homepod, "action": "queue", "volume_percent": 0, "queue": selection}
 	var echoed any = request.Queue
@@ -771,7 +804,7 @@ func roomQueuePrepareHandler(w http.ResponseWriter, r *http.Request) {
 		roomReject(w, "room_queue_prepare", "expired", "expired", 409)
 		return
 	}
-	prepared := roomQueuePrepared{order, sent, trackURI != "", *read, n, o, nativeDeadline}
+	prepared := roomQueuePrepared{order, sent, resumes, trackURI != "", *read, n, o, nativeDeadline}
 	roomQueueStore.Lock()
 	if order == roomQueueStore.Before {
 		prepared.Order = roomQueueStore.Place // Only an older queue press came in between: this one is newer.
@@ -792,6 +825,12 @@ func supersedeRoomQueue() {
 	roomQueueStore.Unlock()
 }
 
+// newStart: a chosen song is on its way to the engine. It is newer than any queue press or resume still at work.
+func newStart() {
+	supersedeRoomQueue()
+	roomControlOrder.gen.Add(1)
+}
+
 // currentRoomQueuePrepared: the unused preparation with this id, or why it cannot be sent any more. use consumes it.
 func currentRoomQueuePrepared(id string, use bool) (*roomQueuePrepared, string) {
 	roomQueueStore.Lock()
@@ -806,6 +845,14 @@ func currentRoomQueuePrepared(id string, use bool) (*roomQueuePrepared, string) 
 		return nil, "superseded"
 	}
 	return nil, "stale_room_queue"
+}
+
+// overtaken: why a press at this place in the order is not sent now that others came after it.
+func (p *roomQueuePrepared) overtaken(place uint64) string {
+	if roomControlOrder.gen.Load()-place <= roomControlOrder.resumes.Load()-p.Resumes {
+		return "engine_moved" // Only resumes: the press may be made again.
+	}
+	return "superseded"
 }
 
 // takePlace puts the press in the room's order of commands, unless a newer command came after the row was chosen.
@@ -844,25 +891,27 @@ func roomQueueCommitHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithDeadline(r.Context(), prepared.Expires)
 	defer cancel()
-	if !prepared.Append { // Adding to the queue changes nothing that plays: it takes no place.
-		place, ok := prepared.takePlace()
+	var place healTicket
+	if !prepared.Append { // Adding to the queue changes nothing that plays: it takes no place, only its turn.
+		mine, ok := prepared.takePlace()
 		if !ok {
-			refuse("superseded")
+			refuse(prepared.overtaken(prepared.Order))
 			return
 		}
-		if !waitRoomQueue(ctx, prepared.Expires, roomControlOrder.mu.TryLock) {
-			refuse("busy")
-			return
-		}
-		defer roomControlOrder.mu.Unlock()
-		if place.superseded() {
-			refuse("superseded")
-			return
-		}
-		if roomControlOrder.sent.Load() != prepared.Sent {
-			refuse("engine_moved")
-			return
-		}
+		place = mine
+	}
+	if !waitRoomQueue(ctx, prepared.Expires, roomControlOrder.mu.TryLock) {
+		refuse("busy")
+		return
+	}
+	defer roomControlOrder.mu.Unlock()
+	if !prepared.Append && place.superseded() {
+		refuse(prepared.overtaken(uint64(place)))
+		return
+	}
+	if roomControlOrder.sent.Load() != prepared.Sent {
+		refuse("engine_moved")
+		return
 	}
 	if !waitRoomQueue(ctx, prepared.Expires, acquireRoomQueue) {
 		refuse("busy")
@@ -881,7 +930,7 @@ func roomQueueCommitHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	if !prepared.Append {
 		radioYieldRooms(ctx, []string{scope.Room}) // Only a press that is sent stops the radio.
-		roomControlMoves()
+		defer roomControlMoves()
 	}
 	encoded, _ := json.Marshal(map[string]any{"prepare_id": body.PrepareID, "own_tone_token": prepared.Output.Token})
 	raw, err := roomQueueRPC(ctx, prepared.Read.Claim.RT.room.Librespot, http.MethodPost, "/player/room_transport/bound-commit", encoded, false)

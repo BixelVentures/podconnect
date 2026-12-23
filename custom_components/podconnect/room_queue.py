@@ -529,10 +529,8 @@ class RoomQueue:
         queue = value["queue"]
         if (
             not isinstance(queue, dict)
-            or set(queue) not in (
-                {"observation_id", "queue_revision", "expires_after_ms", "items", "truncated"},
-                {"observation_id", "queue_revision", "expires_after_ms", "items", "truncated", "metadata"},
-            )
+            or set(queue) - {"metadata", "passed", "playing"}
+            != {"observation_id", "queue_revision", "expires_after_ms", "items", "truncated"}
             or not _hex(queue["observation_id"], _H32)
             or not _int(queue["queue_revision"], 0, 2**53 - 1)
             or not _int(queue["expires_after_ms"], 1, 10000)
@@ -557,6 +555,16 @@ class RoomQueue:
                 self._trace_read_failure("queue_rows_invalid", latest)
                 raise CommandRejected("room_queue_unavailable")
             seen.add(row["id"])
+        # The playing row, and those already passed that can still be chosen: ids only, never one of the rows to come.
+        passed, playing = queue.get("passed", []), queue.get("playing")
+        others = [*passed, *([playing] if "playing" in queue else [])] if isinstance(passed, list) else [None]
+        if (
+            len(others) > 21
+            or not all(_hex(row, _H24) for row in others)
+            or len({*others, *seen}) != len(others) + len(seen)
+        ):
+            self._trace_read_failure("queue_rows_invalid", latest)
+            raise CommandRejected("room_queue_unavailable")
         autoplay = None
         if "autoplay" in value:
             autoplay = value["autoplay"]
@@ -707,6 +715,8 @@ class RoomQueue:
                 "expires_in_ms": int(remaining * 1000),
             },
             "items": items,
+            **({"passed": list(passed)} if passed else {}),
+            **({"playing": playing} if playing is not None else {}),
             "returned_count": len(queue["items"]),
             "truncated": queue["truncated"],
             "actions": value["actions"] if latest["status"] == "ready" else [],
@@ -741,6 +751,7 @@ class RoomQueue:
             )
             return rejected
 
+        start = commands.data.start  # A song chosen before this press; one chosen after it is a newer wish.
         try:
             if not await commands.idle(ROOM_QUEUE_TURN_S):
                 return reject("control_busy", logging.INFO)
@@ -785,10 +796,9 @@ class RoomQueue:
                     "revision_mismatch",
                 ),
                 (
-                    action == ACTION and not any(
-                        row["id"] == request["args"]["occurrence_id"]
-                        for row in value["queue"]["items"]
-                    ),
+                    action == ACTION
+                    and request["args"]["occurrence_id"]
+                    not in (*(row["id"] for row in value["queue"]["items"]), *value["queue"].get("passed", ())),
                     "occurrence_missing",
                 ),
             )
@@ -852,6 +862,7 @@ class RoomQueue:
                 return reject("expired_after_speakers")
             self.preparations[staged["prepare_id"]] = {
                 "request": copy.deepcopy(request),
+                "start": start,
                 "scope": scope,
                 "deadline": deadline,
                 "fingerprint": _fingerprint(request),
@@ -927,16 +938,23 @@ class RoomQueue:
             raise CommandRejected("room_queue_expired")
         self._fresh(hass, request, record["scope"])
         guard()
+        jump, start, taken_back = request["action"] == ACTION, self.commands.data.start, False
+        if jump and start is not None:
+            if start is not record["start"] and not start.over:
+                raise CommandNotSent("room_queue_superseded")
+            if not start.withdraw_unsent():
+                raise CommandNotSent("room_queue_not_sent")
+            taken_back = not start.wanted
         sending()
         try:
             ack = await self.commands.data.speakers.commit_room_queue(ctx["prepare_id"])
         except SpeakersError as err:
             if may_have_acted(err):
                 raise
-            jump = request["action"] == ACTION
-            raise CommandNotSent(
-                "room_queue_superseded" if jump and err.reason == "superseded" else "room_queue_not_sent"
-            ) from err
+            # The start taken back here may have reached Speakers after the row was prepared, which then takes the start
+            # for the newer one. It was the older: the row may be made again.
+            overtaken = jump and err.reason == "superseded" and not taken_back
+            raise CommandNotSent("room_queue_superseded" if overtaken else "room_queue_not_sent") from err
         keys = {
             "schema",
             "ok",

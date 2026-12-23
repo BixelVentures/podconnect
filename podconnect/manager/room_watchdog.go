@@ -489,7 +489,7 @@ func productionWatchdogActions(rt *roomRuntime) watchdogActions {
 			}
 			mark, measured := enginePCMBytes(primary)
 			t := currentHeal()
-			return reloadAtPosition(primary.Librespot, snap, t) && soundFollows(primary, mark, measured, resumeReloadPCMWait, t)
+			return reloadAtPosition(primary.Librespot, snap, t) && soundFollows(primary, snap, mark, measured, resumeReloadPCMWait, t)
 		},
 		native: func(watchdogObservation) bool {
 			snapshot, ok := capturePlaybackSnapshot(primary.Librespot, &rt.live, spotifyRouteRoomID(rt.live.Get(), loadRooms()))

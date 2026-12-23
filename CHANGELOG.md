@@ -1,3 +1,13 @@
+## Speakers 0.26.145 / Control 0.10.70 — Jeres egne sange bliver i køen
+
+- Sange, I selv har sat i kø, overlever et hop og spiller lige efter den sang, I valgte. De overlever også en lang pause.
+- En sang, der blev sprunget over, kan vælges igen, så længe den vises.
+- Forrige følger med over i den musik, Spotify selv fortsætter med. På den første sang i ny musik går Forrige til det, der spillede før.
+- Skifter I sang, mens en anden persons musik er på vej, ender det ikke længere i stilhed.
+- Afspil i en sangs sidste øjeblik starter musikken igen.
+- Skærmen får besked, så snart køen er en anden, også når ændringen kom fra en telefon.
+- Lydstyrken stopper ikke længere musik, der er på vej tilbage.
+
 ## Speakers 0.26.144 / Control 0.10.69 — Køen og lydstyrken gør, hvad I trykker
 
 - Vælger I en ny sang i køen lige efter en anden, virker trykket med det samme. Det seneste tryk vinder, og et ældre bliver ikke sendt.

@@ -1,0 +1,1015 @@
+diff --git a/daemon/player.go b/daemon/player.go
+index e356550..6c488bf 100644
+--- a/daemon/player.go
++++ b/daemon/player.go
+@@ -58,7 +58,7 @@ type AppPlayer struct {
+ 	roomTransportGeneration          uint64
+ 	roomTransportGenerationExhausted bool
+ 	queueOccurrenceOffer             *nativeQueueOffer
+-	queuePresentationContinuation    *nativeQueueOffer
++	queueEarlierOffers               []*nativeQueueOffer
+ 	queueMetadata                    queueMetadataCache
+ 	autoplayPreview                  *autoplayPreview
+ 	autoplayPromotion                *autoplayPromotion
+diff --git a/daemon/queue_append.go b/daemon/queue_append.go
+index 08cf1e4..c550d9b 100644
+--- a/daemon/queue_append.go
++++ b/daemon/queue_append.go
+@@ -72,7 +72,6 @@ func (p *AppPlayer) effectQueueAppend(ctx context.Context, offer *nativeTranspor
+ 		return nil, ErrAliasConflict
+ 	}
+ 	p.queueOccurrenceOffer = nil
+-	p.queuePresentationContinuation = nil
+ 	p.clearAutoplayPreview()
+ 	if q.Position == 0 {
+ 		p.schedulePrefetchNext()
+diff --git a/daemon/queue_occurrence.go b/daemon/queue_occurrence.go
+index 0f10c7f..338352a 100644
+--- a/daemon/queue_occurrence.go
++++ b/daemon/queue_occurrence.go
+@@ -3,7 +3,9 @@ package daemon
+ import (
+ 	"bytes"
+ 	"context"
++	"crypto/hmac"
+ 	"crypto/rand"
++	"crypto/sha256"
+ 	"encoding/hex"
+ 	"encoding/json"
+ 	"errors"
+@@ -58,6 +60,9 @@ type nativeQueueSnapshot struct {
+ 	ExpiresAfterMS   int               `json:"expires_after_ms"`
+ 	Items            []nativeQueueItem `json:"items"`
+ 	Truncated        bool              `json:"truncated"`
++	// The playing row, and the list's rows before it that can still be chosen, nearest first.
++	Playing string   `json:"-"`
++	Passed  []string `json:"-"`
+ }
+ type nativeQueueOffer struct {
+ 	Snapshot    nativeQueueSnapshot
+@@ -75,63 +80,17 @@ type nativeQueueOffer struct {
+ 	Writer      *queueWriterProof
+ }
+ 
+-// retainQueuePresentation is called only after a fresh bound observation has
+-// captured its writer and passed current owner checks. It never grants authority.
+-func retainQueuePresentation(previous, fresh *nativeQueueOffer) {
+-	if !sameQueuePresentationScope(previous, fresh) ||
+-		previous.Snapshot.Truncated != fresh.Snapshot.Truncated ||
+-		len(previous.Snapshot.Items) != len(fresh.Snapshot.Items) {
+-		return
+-	}
+-	copyQueuePresentationPrefix(previous.Snapshot.Items, fresh.Snapshot.Items)
+-}
++var queueRowSecret = func() (secret [32]byte) {
++	_, _ = rand.Read(secret[:])
++	return
++}()
+ 
+-func sameQueuePresentationScope(previous, fresh *nativeQueueOffer) bool {
+-	if previous == nil || fresh == nil || previous == fresh ||
+-		previous.BoundOwner == nil || fresh.BoundOwner == nil ||
+-		*previous.BoundOwner != *fresh.BoundOwner ||
+-		previous.State == nil || previous.State != fresh.State ||
+-		previous.Tracks == nil || previous.Tracks != fresh.Tracks ||
+-		previous.PlayerState == nil || previous.PlayerState != fresh.PlayerState ||
+-		previous.Session == nil || previous.Session != fresh.Session ||
+-		previous.Player == nil || previous.Player != fresh.Player ||
+-		previous.Primary == nil || previous.Primary != fresh.Primary ||
+-		previous.Generation != fresh.Generation || previous.Alias != fresh.Alias ||
+-		previous.Writer == nil || fresh.Writer == nil || previous.Writer.Wire != fresh.Writer.Wire ||
+-		(previous.Writer.Completed == nil) != (fresh.Writer.Completed == nil) ||
+-		(previous.Writer.Completed != nil && *previous.Writer.Completed != *fresh.Writer.Completed) {
+-		return false
+-	}
+-	old, next := previous.Snapshot, fresh.Snapshot
+-	return old.Schema == "podconnect.native_queue.v1" && old.Schema == next.Schema &&
+-		old.TargetID == next.TargetID && old.RoomID == next.RoomID && old.AccountUserID == next.AccountUserID &&
+-		old.ConnectionID == next.ConnectionID && old.SessionID == next.SessionID &&
+-		old.AliasIncarnation == next.AliasIncarnation && old.QueueRevision == next.QueueRevision &&
+-		queueIDPattern.MatchString(next.ObservationID) && old.ObservationID != next.ObservationID
+-}
+-
+-func copyQueuePresentationPrefix(old, fresh []nativeQueueItem) bool {
+-	if len(old) > len(fresh) {
+-		return false
+-	}
+-	seen := make(map[string]bool, len(fresh))
+-	for _, row := range fresh[len(old):] {
+-		seen[row.ID] = true
+-	}
+-	for index, row := range old {
+-		current := fresh[index]
+-		if !queueOccurrenceIDPattern.MatchString(row.ID) || seen[row.ID] ||
+-			row.Position != index || current.Position != index || row.URI != current.URI || row.Queued != current.Queued {
+-			return false
+-		}
+-		seen[row.ID] = true
+-	}
+-	// Only presentation IDs survive. The fresh observation, deadline and private
+-	// admission proof stay detached; neither an old lease nor a consumed offer returns.
+-	for index := range old {
+-		fresh[index].ID = old[index].ID
+-	}
+-	return true
++// queueRowID is the same for the same row in every read, so a screen can tell equal songs apart while the queue moves.
++// It grants nothing: a choice also needs a fresh observation and its proofs.
++func queueRowID(key string) string {
++	mac := hmac.New(sha256.New, queueRowSecret[:])
++	mac.Write([]byte(key))
++	return hex.EncodeToString(mac.Sum(nil)[:12])
+ }
+ 
+ func randomQueueID(bytes int) (string, error) {
+@@ -193,11 +152,11 @@ func (p *AppPlayer) newQueueObservation(parent context.Context, request queueRea
+ 	}
+ 	result := nativeQueueSnapshot{Schema: "podconnect.native_queue.v1", TargetID: p.app.deviceId, RoomID: request.RoomID, AccountUserID: request.AccountUserID, ConnectionID: p.spotConnId, SessionID: p.state.player.SessionId, AliasIncarnation: binding.Incarnation, ObservationID: id, QueueRevision: observed.Revision, ExpiresAfterMS: 10000, Items: []nativeQueueItem{}, Truncated: observed.Truncated}
+ 	for _, row := range observed.Items {
+-		occurrence, err := randomQueueID(12)
+-		if err != nil {
+-			return nil, err
+-		}
+-		result.Items = append(result.Items, nativeQueueItem{occurrence, row.Position, row.URI, row.Queued})
++		result.Items = append(result.Items, nativeQueueItem{queueRowID(row.Key), row.Position, row.URI, row.Queued})
++	}
++	result.Playing = queueRowID(observed.Playing)
++	for _, key := range observed.Passed {
++		result.Passed = append(result.Passed, queueRowID(key))
+ 	}
+ 	return &nativeQueueOffer{Snapshot: result, Occurrences: observed.Items, State: p.state, Tracks: p.state.tracks, Alias: *binding, Expires: time.Now().Add(queueOfferLifetime)}, nil
+ }
+diff --git a/daemon/room_queue.go b/daemon/room_queue.go
+index c8fbccf..988305b 100644
+--- a/daemon/room_queue.go
++++ b/daemon/room_queue.go
+@@ -13,6 +13,7 @@ import (
+ 	"math/big"
+ 	"net/http"
+ 	"path/filepath"
++	"slices"
+ 	"strconv"
+ 	"strings"
+ 	"time"
+@@ -74,6 +75,8 @@ type queueStateResponse struct {
+ 	Autoplay      any `json:"autoplay,omitempty"`
+ 	autoplayDone  <-chan struct{}
+ 	Metadata      map[string]queueMetadata `json:"metadata,omitempty"`
++	Playing       string                   `json:"playing,omitempty"`
++	Passed        []string                 `json:"passed,omitempty"`
+ 	Schema        string                   `json:"schema"`
+ 	Ready         bool                     `json:"ready"`
+ 	Purpose       string                   `json:"purpose"`
+@@ -257,7 +260,6 @@ func (p *AppPlayer) observeRoomQueue(parent context.Context, request roomTranspo
+ 	if err != nil || !nativeBoundOwnerValid(identity) {
+ 		return nil, ErrAliasConflict
+ 	}
+-	previous := p.queueOccurrenceOffer
+ 	offer, err := p.newQueueObservation(parent, queueReadRequest{request.AccountUserID, request.RoomID, ctx})
+ 	if err != nil {
+ 		return nil, err
+@@ -280,10 +282,7 @@ func (p *AppPlayer) observeRoomQueue(parent context.Context, request roomTranspo
+ 	if remaining < 1 {
+ 		return nil, ErrAliasConflict
+ 	}
+-	if !p.retainQueueContinuation(offer) {
+-		retainQueuePresentation(previous, offer)
+-	}
+-	p.queueOccurrenceOffer = offer
++	p.offerQueue(offer)
+ 	if warmAutoplay {
+ 		p.warmAutoplayPreview(parent, offer)
+ 	}
+@@ -291,7 +290,7 @@ func (p *AppPlayer) observeRoomQueue(parent context.Context, request roomTranspo
+ 	if client := p.sess.Spclient(); client != nil && (!includeAutoplay || len(offer.Snapshot.Items) > 0) {
+ 		metadata = p.queueMetadata.readAndWarm(identity.AccountUserID, p.sess, client, offer.Snapshot.Items)
+ 	}
+-	response := queueStateResponse{Schema: "podconnect.native_room_queue_state.v1", Ready: true, Purpose: queuePurpose, Owner: identity, ObservationID: offer.Snapshot.ObservationID, Revision: offer.Snapshot.QueueRevision, Expires: min(remaining, 10000), Items: offer.Snapshot.Items, Truncated: offer.Snapshot.Truncated, Writer: writer.Wire, Physical: false, Metadata: metadata}
++	response := queueStateResponse{Playing: offer.Snapshot.Playing, Passed: offer.Snapshot.Passed, Schema: "podconnect.native_room_queue_state.v1", Ready: true, Purpose: queuePurpose, Owner: identity, ObservationID: offer.Snapshot.ObservationID, Revision: offer.Snapshot.QueueRevision, Expires: min(remaining, 10000), Items: offer.Snapshot.Items, Truncated: offer.Snapshot.Truncated, Writer: writer.Wire, Physical: false, Metadata: metadata}
+ 	if includeAutoplay {
+ 		response.Autoplay = p.autoplayQueueExtension(ctx, response)
+ 		if _, pending := response.Autoplay.(queueAutoplayPendingResponse); pending {
+@@ -312,53 +311,6 @@ func (p *AppPlayer) observeRoomQueue(parent context.Context, request roomTranspo
+ 	return response, nil
+ }
+ 
+-// A successful exact queue selection removes the upcoming prefix through the
+-// selected row. Retain its known survivors only for the actual published list.
+-func (p *AppPlayer) recordQueueContinuation(offer *nativeTransportOffer) {
+-	p.queuePresentationContinuation = nil
+-	queue := offer.Queue
+-	if queue == nil || queue.Preview != nil || queue.Owner != p || !offer.Published || !queue.EffectEnqueued || !queue.EffectJoined ||
+-		queue.Observation == nil || queue.Observation.BoundOwner == nil || offer.Writer == nil ||
+-		p.state == nil || p.state != offer.State || p.sess != offer.Session || p.player != offer.Player ||
+-		p.primaryStream == nil || p.primaryStream != offer.PreparedStream ||
+-		p.state.player == nil || p.state.player != offer.PreparedState ||
+-		p.state.tracks == nil || p.state.tracks != offer.PreparedTracks ||
+-		p.state.tracks.TransportRevision() != queue.Selection.QueueRevision+1 {
+-		return
+-	}
+-	previous := queue.Observation
+-	owner := offer.Snapshot.roomTransportIdentity
+-	if *previous.BoundOwner != owner || previous.Snapshot.ObservationID != queue.Selection.ObservationID ||
+-		previous.Snapshot.QueueRevision != queue.Selection.QueueRevision ||
+-		queue.Position < 0 || queue.Position >= len(previous.Snapshot.Items)-1 ||
+-		previous.Snapshot.Items[queue.Position].ID != queue.Selection.OccurrenceID {
+-		return
+-	}
+-	snapshot := previous.Snapshot
+-	snapshot.QueueRevision = p.state.tracks.TransportRevision()
+-	snapshot.Items = append([]nativeQueueItem(nil), previous.Snapshot.Items[queue.Position+1:]...)
+-	for index := range snapshot.Items {
+-		snapshot.Items[index].Position = index
+-	}
+-	writer := *offer.Writer
+-	if writer.Completed != nil {
+-		completed := *writer.Completed
+-		writer.Completed = &completed
+-	}
+-	p.queuePresentationContinuation = &nativeQueueOffer{
+-		Snapshot: snapshot, State: p.state, Tracks: p.state.tracks, Alias: previous.Alias,
+-		Expires: time.Now().Add(queueOfferLifetime), BoundOwner: &owner, PlayerState: p.state.player,
+-		Session: p.sess, Player: p.player, Primary: p.primaryStream,
+-		Generation: p.roomTransportGeneration, Writer: &writer,
+-	}
+-}
+-
+-func (p *AppPlayer) retainQueueContinuation(fresh *nativeQueueOffer) bool {
+-	previous := p.queuePresentationContinuation
+-	p.queuePresentationContinuation = nil
+-	return sameQueuePresentationScope(previous, fresh) && time.Now().Before(previous.Expires) &&
+-		copyQueuePresentationPrefix(previous.Snapshot.Items, fresh.Snapshot.Items)
+-}
+ func validRoomQueueObservation(offer *nativeQueueOffer) bool {
+ 	if offer == nil || offer.Snapshot.QueueRevision >= 1<<53 || len(offer.Snapshot.Items) > 20 {
+ 		return false
+@@ -373,17 +325,53 @@ func validRoomQueueObservation(offer *nativeQueueOffer) bool {
+ func validQueueSelection(q *queueSelection) bool {
+ 	return q != nil && queueIDPattern.MatchString(q.ObservationID) && queueOccurrenceIDPattern.MatchString(q.OccurrenceID) && nativeOwnerASCII(q.SessionID, 255) && q.QueueRevision < 1<<53
+ }
++
++// rowPosition finds a row that can be chosen: 0 and up come after the playing one, -1 and down are the ones already
++// passed, nearest first.
++func (s nativeQueueSnapshot) rowPosition(id string) (int, bool) {
++	for _, item := range s.Items {
++		if item.ID == id {
++			return item.Position, true
++		}
++	}
++	passed := slices.Index(s.Passed, id)
++	return -1 - passed, passed >= 0
++}
++
++// offerQueue makes offer the latest reading. The few before it still count while nothing has changed (strongQueueCurrent),
++// so one screen's reading does not take away the row somebody presses on another.
++func (p *AppPlayer) offerQueue(offer *nativeQueueOffer) {
++	if last := p.queueOccurrenceOffer; last != nil && last.BoundOwner != nil {
++		p.queueEarlierOffers = append(p.queueEarlierOffers, last)
++		p.queueEarlierOffers = p.queueEarlierOffers[max(0, len(p.queueEarlierOffers)-4):]
++	}
++	p.queueOccurrenceOffer = offer
++}
++
++// takeQueueOffer uses up the reading a choice was made on; no other one is touched.
++func (p *AppPlayer) takeQueueOffer(observation string) *nativeQueueOffer {
++	if offer := p.queueOccurrenceOffer; offer != nil && offer.Snapshot.ObservationID == observation {
++		p.queueOccurrenceOffer = nil
++		return offer
++	}
++	for i, offer := range p.queueEarlierOffers {
++		if offer.Snapshot.ObservationID == observation {
++			p.queueEarlierOffers = slices.Delete(p.queueEarlierOffers, i, i+1)
++			return offer
++		}
++	}
++	return nil
++}
+ func (p *AppPlayer) prepareBoundQueue(parent context.Context, request roomTransportPrepareRequest) (any, error) {
+ 	ctx, cancel := queueOperationContext(parent, request.Context)
+ 	defer cancel()
+ 	if request.Action != "queue" || request.VolumePercent != 0 || !validQueueSelection(request.Queue) {
+ 		return nil, ErrBadRequest
+ 	}
+-	observed := p.queueOccurrenceOffer
+-	if observed == nil || observed.Snapshot.ObservationID != request.Queue.ObservationID {
++	observed := p.takeQueueOffer(request.Queue.ObservationID)
++	if observed == nil {
+ 		return nil, ErrAliasConflict
+ 	}
+-	p.queueOccurrenceOffer = nil
+ 	identity, err := p.roomTransportIdentity(request.AccountUserID, request.TargetID, request.RoomID, request.HomePodID)
+ 	if err != nil || !p.strongQueueCurrent(observed, identity) || observed.Writer == nil || request.Queue.SessionID != identity.SessionID || request.Queue.QueueRevision != observed.Snapshot.QueueRevision {
+ 		return nil, ErrAliasConflict
+@@ -395,14 +383,8 @@ func (p *AppPlayer) prepareBoundQueue(parent context.Context, request roomTransp
+ 		}
+ 		return p.prepareBoundQueueOffer(parent, ctx, identity, *request.Queue, observed, position, nil, request.TrackURI)
+ 	}
+-	position := -1
+-	for _, item := range observed.Snapshot.Items {
+-		if item.ID == request.Queue.OccurrenceID {
+-			position = item.Position
+-			break
+-		}
+-	}
+-	if position < 0 {
++	position, ok := observed.Snapshot.rowPosition(request.Queue.OccurrenceID)
++	if !ok {
+ 		return nil, ErrBadRequest
+ 	}
+ 	return p.prepareBoundQueueOffer(parent, ctx, identity, *request.Queue, observed, position, nil, "")
+@@ -425,6 +407,8 @@ func (p *AppPlayer) prepareBoundQueueOffer(parent, ctx context.Context, identity
+ 	var err error
+ 	if appendURI != "" {
+ 		staged, err = p.state.tracks.PrepareQueueAppend(ctx, selection.QueueRevision, appendURI, selection.OccurrenceID, position)
++	} else if position < 0 {
++		staged, err = p.state.tracks.PreparePassed(ctx, selection.QueueRevision, -1-position)
+ 	} else if preview == nil {
+ 		staged, err = p.state.tracks.PrepareQueueOccurrence(ctx, selection.QueueRevision, position)
+ 	} else {
+@@ -436,6 +420,9 @@ func (p *AppPlayer) prepareBoundQueueOffer(parent, ctx context.Context, identity
+ 			if selected.GetUri() != expected.URI || selected.GetUid() != expected.UID {
+ 				return nil, ErrAliasConflict
+ 			}
++			if err = staged.TakeAdded(p.state.tracks); err != nil {
++				return nil, err
++			}
+ 			applyAutoplayContext(state, station.context)
+ 		}
+ 	}
+diff --git a/daemon/room_queue_test.go b/daemon/room_queue_test.go
+index c47be47..05c59d9 100644
+--- a/daemon/room_queue_test.go
++++ b/daemon/room_queue_test.go
+@@ -8,7 +8,6 @@ import (
+ 	"github.com/devgianlu/go-librespot/output"
+ 	"github.com/devgianlu/go-librespot/player"
+ 	connectpb "github.com/devgianlu/go-librespot/proto/spotify/connectstate"
+-	"github.com/devgianlu/go-librespot/session"
+ 	"github.com/devgianlu/go-librespot/tracks"
+ 	"net/http/httptest"
+ 	"strings"
+@@ -159,122 +158,6 @@ func TestQueueFailedBoundReadPreservesExistingObservation(t *testing.T) {
+ 	}
+ }
+ 
+-// Bound publication fixture only: its private actor/writer proof is inert. It
+-// does not fabricate an authenticated provider session or execute a queue jump.
+-func queuePresentationFixture(t *testing.T) (*nativeQueueOffer, *nativeQueueOffer) {
+-	p, op := queueAdmittedFixture(t)
+-	p.state.tracks = &tracks.List{}
+-	identity := op.Snapshot.roomTransportIdentity
+-	prior := &nativeQueueOffer{
+-		State: p.state, Tracks: p.state.tracks, Alias: *p.aliasBinding(),
+-		BoundOwner: &identity, PlayerState: p.state.player, Session: p.sess,
+-		Player: p.player, Primary: p.primaryStream, Generation: p.roomTransportGeneration,
+-		Writer: op.Writer, Expires: time.Now().Add(-time.Second),
+-		Snapshot: nativeQueueSnapshot{
+-			Schema: "podconnect.native_queue.v1", TargetID: identity.TargetID,
+-			RoomID: identity.RoomID, AccountUserID: identity.AccountUserID,
+-			ConnectionID: identity.ConnectionID, SessionID: identity.SessionID,
+-			AliasIncarnation: identity.AliasIncarnation,
+-			ObservationID:    strings.Repeat("a", 32), QueueRevision: 0,
+-			Items: []nativeQueueItem{
+-				{ID: strings.Repeat("b", 24), Position: 0, URI: "spotify:track:1111111111111111111111", Queued: true},
+-				{ID: strings.Repeat("c", 24), Position: 1, URI: "spotify:track:1111111111111111111111", Queued: true},
+-			},
+-		},
+-	}
+-	fresh := *prior
+-	fresh.Expires = time.Now().Add(9 * time.Second)
+-	fresh.Snapshot.ObservationID = strings.Repeat("d", 32)
+-	fresh.Snapshot.ExpiresAfterMS = 9000
+-	fresh.Snapshot.Items = append([]nativeQueueItem(nil), prior.Snapshot.Items...)
+-	fresh.Snapshot.Items[0].ID = strings.Repeat("e", 24)
+-	fresh.Snapshot.Items[1].ID = strings.Repeat("f", 24)
+-	writer := *prior.Writer
+-	fresh.Writer = &writer
+-	return prior, &fresh
+-}
+-
+-func TestQueuePresentationIDsSurviveOnlySameBoundQueue(t *testing.T) {
+-	prior, fresh := queuePresentationFixture(t)
+-	observation, expiry, writer := fresh.Snapshot.ObservationID, fresh.Expires, fresh.Writer
+-	retainQueuePresentation(prior, fresh)
+-	for index, row := range fresh.Snapshot.Items {
+-		if row.ID != prior.Snapshot.Items[index].ID {
+-			t.Fatal("unchanged bound queue lost its opaque presentation occurrence", index)
+-		}
+-	}
+-	if fresh.Snapshot.ObservationID == prior.Snapshot.ObservationID || fresh.Snapshot.ObservationID != observation || fresh.Expires != expiry || fresh.Writer != writer || !prior.Expires.Before(time.Now()) {
+-		t.Fatal("presentation reuse altered fresh observation/writer/expiry or reused an old lease")
+-	}
+-	fresh.Snapshot.Items[0].ID = "mutated"
+-	if prior.Snapshot.Items[0].ID != strings.Repeat("b", 24) {
+-		t.Fatal("fresh rows alias retained presentation")
+-	}
+-}
+-
+-func TestQueuePresentationRetainsExactSurvivorOfPublishedSelection(t *testing.T) {
+-	for _, kind := range []string{"manual", "context"} {
+-		t.Run(kind, func(t *testing.T) {
+-			p, operation, fresh := queueSurvivorFixture(t, kind)
+-			old := operation.Queue.Observation.Snapshot
+-			observation, expiry := fresh.Snapshot.ObservationID, fresh.Expires
+-			originalTailID := fresh.Snapshot.Items[len(fresh.Snapshot.Items)-1].ID
+-			p.recordQueueContinuation(operation)
+-			if p.queueOccurrenceOffer != nil || !p.retainQueueContinuation(fresh) ||
+-				fresh.Snapshot.Items[0].ID != old.Items[operation.Queue.Position+1].ID {
+-				t.Fatal("first fresh read lost the exact surviving duplicate")
+-			}
+-			if fresh.Snapshot.Items[0].ID == old.Items[operation.Queue.Position].ID || fresh.Snapshot.ObservationID != observation || fresh.Expires != expiry ||
+-				fresh.Snapshot.Items[len(fresh.Snapshot.Items)-1].ID != originalTailID {
+-				t.Fatal("fresh read restored the consumed occurrence or old authority")
+-			}
+-			if p.retainQueueContinuation(fresh) {
+-				t.Fatal("presentation continuation was reusable")
+-			}
+-		})
+-	}
+-}
+-
+-func TestQueuePresentationContinuationFailsClosedOnInterveningChange(t *testing.T) {
+-	for _, change := range []string{"unpublished", "unjoined", "writer", "generation", "revision", "list", "state", "primary", "owner", "expired", "tail-collision"} {
+-		t.Run(change, func(t *testing.T) {
+-			p, operation, fresh := queueSurvivorFixture(t, "context")
+-			switch change {
+-			case "unpublished":
+-				operation.Published = false
+-			case "unjoined":
+-				operation.Queue.EffectJoined = false
+-			}
+-			p.recordQueueContinuation(operation)
+-			switch change {
+-			case "writer":
+-				fresh.Writer.Wire.Generation = "2"
+-			case "generation":
+-				fresh.Generation++
+-			case "revision":
+-				fresh.Snapshot.QueueRevision++
+-			case "list":
+-				fresh.Tracks = &tracks.List{}
+-			case "state":
+-				fresh.PlayerState = &connectpb.PlayerState{}
+-			case "primary":
+-				fresh.Primary = &player.Stream{}
+-			case "owner":
+-				fresh.BoundOwner.AliasRevision++
+-			case "expired":
+-				p.queuePresentationContinuation.Expires = time.Now().Add(-time.Second)
+-			case "tail-collision":
+-				old := operation.Queue.Observation.Snapshot.Items[operation.Queue.Position+1]
+-				fresh.Snapshot.Items[len(fresh.Snapshot.Items)-1].ID = old.ID
+-			}
+-			original := fresh.Snapshot.Items[0].ID
+-			if p.retainQueueContinuation(fresh) || fresh.Snapshot.Items[0].ID != original || p.queuePresentationContinuation != nil {
+-				t.Fatal("stale or unsupported transition reused a prior occurrence")
+-			}
+-		})
+-	}
+-}
+-
+ func queueSurvivorFixture(t *testing.T, kind string) (*AppPlayer, *nativeTransportOffer, *nativeQueueOffer) {
+ 	t.Helper()
+ 	ctx := context.Background()
+@@ -332,68 +215,42 @@ func queueSurvivorFixture(t *testing.T, kind string) (*AppPlayer, *nativeTranspo
+ 	return p, operation, fresh
+ }
+ 
+-func TestQueuePresentationIDsNeverBridgeChangedOwnerOrDuplicateReplacement(t *testing.T) {
+-	for _, change := range []string{"nil", "consumed", "list", "state", "player-state", "session", "player", "primary", "generation", "bound-owner", "alias", "writer", "account", "connection", "session-id", "revision", "position", "uri", "queued", "count", "truncated", "old-id", "duplicate-id", "unbound"} {
+-		t.Run(change, func(t *testing.T) {
+-			prior, fresh := queuePresentationFixture(t)
+-			switch change {
+-			case "nil":
+-				retainQueuePresentation(prior, nil)
+-				return
+-			case "consumed":
+-				prior = nil
+-			case "list":
+-				fresh.Tracks = &tracks.List{}
+-			case "state":
+-				fresh.State = &State{}
+-			case "player-state":
+-				fresh.PlayerState = &connectpb.PlayerState{}
+-			case "session":
+-				fresh.Session = &session.Session{}
+-			case "player":
+-				fresh.Player = &player.Player{}
+-			case "primary":
+-				fresh.Primary = &player.Stream{}
+-			case "generation":
+-				fresh.Generation++
+-			case "bound-owner":
+-				changed := *fresh.BoundOwner
+-				changed.AliasRevision++
+-				fresh.BoundOwner = &changed
+-			case "alias":
+-				fresh.Alias.Incarnation = "new"
+-			case "writer":
+-				fresh.Writer.Wire.Generation = "2"
+-			case "account":
+-				fresh.Snapshot.AccountUserID = "other"
+-			case "connection":
+-				fresh.Snapshot.ConnectionID = "other"
+-			case "session-id":
+-				fresh.Snapshot.SessionID = "other"
+-			case "revision":
+-				fresh.Snapshot.QueueRevision++
+-			case "position":
+-				fresh.Snapshot.Items[0].Position = 1
+-			case "uri":
+-				fresh.Snapshot.Items[0].URI = "spotify:track:2222222222222222222222"
+-			case "queued":
+-				fresh.Snapshot.Items[0].Queued = false
+-			case "count":
+-				fresh.Snapshot.Items = fresh.Snapshot.Items[:1]
+-			case "truncated":
+-				fresh.Snapshot.Truncated = true
+-			case "old-id":
+-				prior.Snapshot.Items[0].ID = "invalid"
+-			case "duplicate-id":
+-				prior.Snapshot.Items[0].ID = prior.Snapshot.Items[1].ID
+-			case "unbound":
+-				fresh.BoundOwner = nil
+-			}
+-			want := fresh.Snapshot.Items[0].ID
+-			retainQueuePresentation(prior, fresh)
+-			if fresh.Snapshot.Items[0].ID != want {
+-				t.Fatal("stale/ambiguous occurrence IDs reused", change)
+-			}
+-		})
++// One screen's reading leaves the row another screen is about to press; each reading is still one choice only.
++func TestQueueChoiceSurvivesAnotherReading(t *testing.T) {
++	owner := &roomTransportIdentity{}
++	reading := func(id string) *nativeQueueOffer {
++		return &nativeQueueOffer{BoundOwner: owner, Snapshot: nativeQueueSnapshot{ObservationID: id}}
++	}
++	p, first := &AppPlayer{}, reading("first")
++	p.offerQueue(first)
++	p.offerQueue(reading("second"))
++	if p.takeQueueOffer("first") != first || p.takeQueueOffer("first") != nil {
++		t.Fatal("the earlier reading was lost or could be used twice")
++	}
++	if p.takeQueueOffer("unknown") != nil || p.takeQueueOffer("second") == nil {
++		t.Fatal("another reading was used up")
++	}
++	for _, id := range []string{"1", "2", "3", "4", "5", "6"} {
++		p.offerQueue(reading(id))
++	}
++	if len(p.queueEarlierOffers) != 4 || p.takeQueueOffer("1") != nil || p.takeQueueOffer("2") == nil {
++		t.Fatal("more readings kept than bound", len(p.queueEarlierOffers))
++	}
++}
++
++func TestQueueRowPositionOfUpcomingAndPassedRows(t *testing.T) {
++	s := nativeQueueSnapshot{Items: []nativeQueueItem{{ID: "next"}, {ID: "later", Position: 1}}, Playing: "now", Passed: []string{"near", "far"}}
++	for id, want := range map[string]int{"next": 0, "later": 1, "near": -1, "far": -2} {
++		if got, ok := s.rowPosition(id); !ok || got != want {
++			t.Fatal(id, got, ok)
++		}
++	}
++	for _, id := range []string{"now", "gone"} {
++		if _, ok := s.rowPosition(id); ok {
++			t.Fatal(id, "can be chosen")
++		}
++	}
++	if id := queueRowID("a"); !queueOccurrenceIDPattern.MatchString(id) || id != queueRowID("a") || id == queueRowID("b") {
++		t.Fatal("row id", id)
+ 	}
+ }
+diff --git a/daemon/room_transport.go b/daemon/room_transport.go
+index 3ec8d7a..ef87d76 100644
+--- a/daemon/room_transport.go
++++ b/daemon/room_transport.go
+@@ -663,7 +663,6 @@ func (p *AppPlayer) effectRoomTransport(parent context.Context, request roomTran
+ 		p.handlePlayerEvent(parent, &player.Event{Type: event})
+ 	}
+ 	if offer.Queue != nil {
+-		p.recordQueueContinuation(offer)
+ 		if preview := offer.Queue.Preview; preview != nil {
+ 			p.recordAutoplayPromotion(preview, offer.Queue.Position)
+ 		}
+diff --git a/tracks/queue_occurrence.go b/tracks/queue_occurrence.go
+index 3a4cb4a..af11ca9 100644
+--- a/tracks/queue_occurrence.go
++++ b/tracks/queue_occurrence.go
+@@ -6,6 +6,7 @@ import (
+ 	librespot "github.com/devgianlu/go-librespot"
+ 	connectpb "github.com/devgianlu/go-librespot/proto/spotify/connectstate"
+ 	"math"
++	"slices"
+ 	"strings"
+ )
+ 
+@@ -16,12 +17,15 @@ type QueueOccurrence struct {
+ 	URI      string `json:"uri"`
+ 	UID      string `json:"uid"`
+ 	Queued   bool   `json:"queued"`
++	Key      string `json:"-"` // the row itself, however the queue moves
+ }
+ 
+ type QueueObservation struct {
+ 	Revision  uint64            `json:"queue_revision"`
+ 	Items     []QueueOccurrence `json:"items"`
+ 	Truncated bool              `json:"truncated"`
++	Playing   string            `json:"-"` // the playing row's key
++	Passed    []string          `json:"-"` // rows of the list before the playing one, nearest first
+ }
+ 
+ func (tl *List) invalidateQueueObservation() {
+@@ -66,7 +70,8 @@ func (tl *List) observeOccurrences(ctx context.Context, includeCurrent bool) (Qu
+ 	if tl.queueRevisionExhausted || tl.tracks == nil || tl.tracks.pos < 0 || tl.ctx == nil {
+ 		return result, fmt.Errorf("queue occurrence owner unavailable")
+ 	}
+-	appendTrack := func(track *connectpb.ContextTrack, queued bool) error {
++	keys := rowKeys{}
++	appendTrack := func(track *connectpb.ContextTrack, queued bool, key string) error {
+ 		if track == nil || (track.Uri == "" && len(track.Gid) != 16) {
+ 			return fmt.Errorf("unidentified upcoming occurrence")
+ 		}
+@@ -74,11 +79,11 @@ func (tl *List) observeOccurrences(ctx context.Context, includeCurrent bool) (Qu
+ 		if provided.Uri == "" {
+ 			return fmt.Errorf("unidentified upcoming occurrence")
+ 		}
+-		result.Items = append(result.Items, QueueOccurrence{Position: len(result.Items), URI: provided.Uri, UID: track.Uid, Queued: queued})
++		result.Items = append(result.Items, QueueOccurrence{Position: len(result.Items), URI: provided.Uri, UID: track.Uid, Queued: queued, Key: keys.unique(key)})
+ 		return nil
+ 	}
+ 	if includeCurrent {
+-		if err := appendTrack(tl.tracks.get().item, false); err != nil {
++		if err := appendTrack(tl.tracks.get().item, false, tl.listKey(tl.tracks.pos)); err != nil {
+ 			return QueueObservation{}, err
+ 		}
+ 	}
+@@ -89,20 +94,26 @@ func (tl *List) observeOccurrences(ctx context.Context, includeCurrent bool) (Qu
+ 	if start > len(tl.queue) {
+ 		return result, fmt.Errorf("invalid playing queue cursor")
+ 	}
+-	for _, track := range tl.queue[start:] {
++	if !includeCurrent {
++		result.Playing = keys.unique(tl.playingKey())
++	}
++	for i, track := range tl.queue[start:] {
+ 		if len(result.Items) == MaxQueueOccurrences {
+ 			break
+ 		}
+-		if err := appendTrack(track, true); err != nil {
++		if err := appendTrack(track, true, tl.addedKey(start+i)); err != nil {
+ 			return QueueObservation{}, err
+ 		}
+ 	}
+ 	iter := tl.tracks.iterHere()
+ 	for len(result.Items) < MaxQueueOccurrences && iter.next(ctx) {
+-		if err := appendTrack(iter.get().item, false); err != nil {
++		if err := appendTrack(iter.get().item, false, tl.listKey(iter.pos)); err != nil {
+ 			return QueueObservation{}, err
+ 		}
+ 	}
++	for back := 0; !includeCurrent && back < MaxQueueOccurrences && tl.passedAt(back) >= 0; back++ {
++		result.Passed = append(result.Passed, keys.unique(tl.listKey(tl.passedAt(back))))
++	}
+ 	if len(result.Items) == MaxQueueOccurrences {
+ 		result.Truncated = len(tl.queue)-start > MaxQueueOccurrences || iter.next(ctx)
+ 	}
+@@ -140,7 +151,8 @@ func (tl *List) SelectUpcoming(ctx context.Context, revision uint64, position in
+ 		}
+ 		tl.invalidateQueueObservation()
+ 		tl.leave()
+-		tl.queue = tl.queue[start+position:]
++		chosen := tl.queue[start+position]
++		tl.queue = append([]*connectpb.ContextTrack{chosen}, slices.Delete(slices.Clone(tl.queue[start:]), position, position+1)...)
+ 		tl.playingQueue = true
+ 		return nil
+ 	}
+@@ -155,11 +167,7 @@ func (tl *List) SelectUpcoming(ctx context.Context, revision uint64, position in
+ 	if err := ctx.Err(); err != nil {
+ 		return err
+ 	}
+-	tl.invalidateQueueObservation()
+-	tl.leave()
+-	tl.tracks.move(iter)
+-	tl.queue = nil
+-	tl.playingQueue = false
++	tl.jumpTo(iter.pos)
+ 	return nil
+ }
+ 
+diff --git a/tracks/queue_occurrence_test.go b/tracks/queue_occurrence_test.go
+index d5d2e32..dd6469c 100644
+--- a/tracks/queue_occurrence_test.go
++++ b/tracks/queue_occurrence_test.go
+@@ -62,14 +62,15 @@ func TestUpcomingManualQueueKeepsContextAndFollowingQueue(t *testing.T) {
+ 	if err := tl.SelectUpcoming(context.Background(), o.Revision, 1); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if !tl.playingQueue || len(tl.queue) != 2 || tl.queue[0] != second || tl.queue[1] != last || tl.tracks.pos != 0 {
++	// Owner's decision: an added song that a jump goes past is not dropped, it waits after the chosen one.
++	if !tl.playingQueue || len(tl.queue) != 3 || tl.queue[0] != second || tl.queue[1] != first || tl.queue[2] != last || tl.tracks.pos != 0 {
+ 		t.Fatal("manual duplicate selection lost cursor or remaining manual queue")
+ 	}
+ 	n, err := tl.ObserveUpcoming(context.Background())
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if n.Items[0].UID != "last-manual" {
++	if n.Items[0].UID != "duplicate" || n.Items[1].UID != "last-manual" || !n.Items[1].Queued || n.Items[2].Queued {
+ 		t.Fatal("playing manual item was offered as its own next occurrence")
+ 	}
+ }
+@@ -85,7 +86,8 @@ func TestUpcomingContextJumpPastManualQueueDoesNotReplacePlaylist(t *testing.T)
+ 	if err := tl.SelectUpcoming(context.Background(), o.Revision, 2); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if tl.tracks != cursor || tl.tracks.pos != 2 || tl.playingQueue || len(tl.queue) != 0 {
++	// Owner's decision: the added song survives the jump and plays right after the chosen one.
++	if tl.tracks != cursor || tl.tracks.pos != 2 || tl.playingQueue || len(tl.queue) != 1 || tl.queue[0].Uid != "manual" {
+ 		t.Fatal("context occurrence did not move existing cursor once past manual queue")
+ 	}
+ }
+diff --git a/tracks/queue_prepare_test.go b/tracks/queue_prepare_test.go
+index f0e6d66..c5bbda2 100644
+--- a/tracks/queue_prepare_test.go
++++ b/tracks/queue_prepare_test.go
+@@ -8,6 +8,7 @@ import (
+ 	"io"
+ 	"math"
+ 	"reflect"
++	"slices"
+ 	"testing"
+ )
+ 
+@@ -85,11 +86,17 @@ func TestPrepareQueueExactDetachedOccurrencePreservesLiveState(t *testing.T) {
+ 			}
+ 			switch mode {
+ 			case "duplicate-context", "context-after-manual":
+-				if prepared.tracks.pos != 2 || prepared.playingQueue || len(prepared.queue) != 0 {
+-					t.Fatal("wrong duplicate context position")
++				if prepared.tracks.pos != 2 || prepared.playingQueue || len(prepared.queue) != len(list.queue) {
++					t.Fatal("wrong duplicate context position, or an added song was lost")
+ 				}
+ 			case "manual-duplicate", "playing-queue":
+-				if !prepared.playingQueue || len(prepared.queue) != 2 || prepared.queue[0].Metadata["which"] != "second" || prepared.tracks.pos != list.tracks.pos {
++				// The playing song is done with; one that was only passed waits after the chosen one.
++				waiting := map[string][]string{"manual-duplicate": {"first", "last"}, "playing-queue": {"last"}}[mode]
++				order := []string{}
++				for _, song := range prepared.queue[1:] {
++					order = append(order, song.Metadata["which"])
++				}
++				if !prepared.playingQueue || !slices.Equal(order, waiting) || prepared.queue[0].Metadata["which"] != "second" || prepared.tracks.pos != list.tracks.pos {
+ 					t.Fatal("wrong manual occurrence or following queue")
+ 				}
+ 			case "shuffle":
+diff --git a/tracks/queue_rows.go b/tracks/queue_rows.go
+new file mode 100644
+index 0000000..daa9c95
+--- /dev/null
++++ b/tracks/queue_rows.go
+@@ -0,0 +1,104 @@
++package tracks
++
++import (
++	"context"
++	"fmt"
++	"math"
++	"sync/atomic"
++
++	connectpb "github.com/devgianlu/go-librespot/proto/spotify/connectstate"
++	"google.golang.org/protobuf/proto"
++)
++
++var lists atomic.Uint64
++
++// listKey names one row of the context by its own place there, which neither the cursor nor shuffling moves.
++func (tl *List) listKey(at int) string {
++	row := tl.tracks.list[at]
++	return fmt.Sprintf("%d list %d %d %s %x", tl.identity, row.pageIdx, row.itemIdx, row.item.GetUri(), row.item.GetGid())
++}
++
++// addedKey names a song somebody added. Songs leave the queue at the front and join it at the back, so equal ones are
++// told apart by how many of them come after.
++func (tl *List) addedKey(at int) string {
++	song, after := tl.queue[at], 0
++	for _, other := range tl.queue[at+1:] {
++		if other.GetUri() == song.GetUri() && other.GetUid() == song.GetUid() {
++			after++
++		}
++	}
++	return fmt.Sprintf("%d added %d %s %x %s", tl.identity, after, song.GetUri(), song.GetGid(), song.GetUid())
++}
++
++func (tl *List) playingKey() string {
++	if tl.playingQueue {
++		return tl.addedKey(0)
++	}
++	return tl.listKey(tl.tracks.pos)
++}
++
++// rowKeys keeps the keys of one observation apart, whatever the context holds.
++type rowKeys map[string]int
++
++func (keys rowKeys) unique(key string) string {
++	keys[key]++
++	if n := keys[key]; n > 1 {
++		return fmt.Sprintf("%s again %d", key, n)
++	}
++	return key
++}
++
++// passedAt is the place of a row the list has gone past, nearest first; -1 when there is none.
++func (tl *List) passedAt(back int) int {
++	at := tl.tracks.pos - 1 - back
++	if tl.playingQueue {
++		at++ // The list itself stands on the last song it played.
++	}
++	return max(at, -1)
++}
++
++// jumpTo plays another row of the list. The songs somebody added wait right after it.
++func (tl *List) jumpTo(at int) {
++	tl.invalidateQueueObservation()
++	tl.leave()
++	if tl.playingQueue {
++		tl.queue = tl.queue[1:]
++	}
++	tl.tracks.pos = at
++	tl.playingQueue = false
++}
++
++// PreparePassed stages a row the list has already gone past, on a detached list.
++func (tl *List) PreparePassed(ctx context.Context, revision uint64, back int) (*List, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	if tl == nil || tl.queueRevisionExhausted || revision != tl.queueRevision || revision == math.MaxUint64 || back < 0 || back >= MaxQueueOccurrences {
++		return nil, fmt.Errorf("stale or exhausted queue occurrence")
++	}
++	clone, err := tl.cloneForPreparation()
++	if err != nil {
++		return nil, err
++	}
++	at := clone.passedAt(back)
++	if at < 0 {
++		return nil, fmt.Errorf("queue occurrence missing")
++	}
++	clone.jumpTo(at)
++	return clone, nil
++}
++
++// TakeAdded brings the added songs that still wait in from along when this list takes over.
++func (tl *List) TakeAdded(from *List) error {
++	waiting := from.queue
++	if from.playingQueue {
++		waiting = waiting[1:]
++	}
++	if tl.playingQueue || len(tl.queue) != 0 {
++		return fmt.Errorf("the list has a queue of its own")
++	}
++	for _, song := range waiting {
++		tl.queue = append(tl.queue, proto.Clone(song).(*connectpb.ContextTrack))
++	}
++	return nil
++}
+diff --git a/tracks/queue_rows_test.go b/tracks/queue_rows_test.go
+new file mode 100644
+index 0000000..7198d06
+--- /dev/null
++++ b/tracks/queue_rows_test.go
+@@ -0,0 +1,120 @@
++package tracks
++
++import (
++	"context"
++	"testing"
++
++	connectpb "github.com/devgianlu/go-librespot/proto/spotify/connectstate"
++)
++
++// A song somebody added is never lost by a jump: it plays right after the chosen one, in the order it was added.
++func TestAddedSongsSurviveAJump(t *testing.T) {
++	for _, test := range []struct{ name, keys, want string }{
++		{"to a row of the list", "+3", "C:X*DEFGH"},
++		{"two keep their order", "++4", "C:X*Y*DEFGH"},
++		{"to the second added song", "++2", "Y:X*BCDEFGH"},
++		{"to the last of three", "+++3", "Z:X*Y*BCDEFGH"},
++		{"while an added song plays", "++>2", "B:Y*CDEFGH"},
++		{"and then next", "+3>>", "D:EFGH"},
++		{"and then previous", "+3<", "A:X*BCDEFGH"},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			if got := playing(t, press(t, heardList(t, "ABCDEFGH"), test.keys)); got != test.want {
++				t.Fatalf("%s: got %s, want %s", test.keys, got, test.want)
++			}
++		})
++	}
++}
++
++func keysOf(t *testing.T, tl *List) ([]string, QueueObservation) {
++	t.Helper()
++	observed, err := tl.ObserveUpcoming(context.Background())
++	if err != nil {
++		t.Fatal(err)
++	}
++	seen, keys := map[string]bool{observed.Playing: true}, []string{}
++	for _, item := range observed.Items {
++		keys = append(keys, item.Key)
++	}
++	for _, key := range append(append([]string{}, keys...), observed.Passed...) {
++		if key == "" || seen[key] {
++			t.Fatal("two rows share a key")
++		}
++		seen[key] = true
++	}
++	return keys, observed
++}
++
++// A row is the same row however the queue moves, also when the same song stands there several times.
++func TestARowKeepsItsKeyWhileTheQueueMoves(t *testing.T) {
++	tl := heardList(t, "ABBBC")
++	for range 3 {
++		tl.AddToQueue(&connectpb.ContextTrack{Uri: namedURI("X"), Uid: "same"})
++	}
++	before, _ := keysOf(t, tl) // X X X B B B C
++	after, observed := keysOf(t, press(t, tl, "1"))
++	if observed.Playing != before[0] || after[0] != before[1] || after[5] != before[6] {
++		t.Fatal("added song started", before, observed)
++	}
++	after, observed = keysOf(t, press(t, tl, "5"))
++	if observed.Playing != before[4] || after[0] != before[0] || after[3] != before[5] || observed.Passed[0] != before[3] {
++		t.Fatal("jump to the second of three equal songs", before, observed)
++	}
++	after, _ = keysOf(t, press(t, tl, "5<"))
++	for i := range before {
++		if after[i] != before[i] {
++			t.Fatal("back again", i)
++		}
++	}
++	other, _ := keysOf(t, heardList(t, "ABBBC"))
++	if other[3] == before[6] {
++		t.Fatal("another list's row was taken for this one")
++	}
++}
++
++// A row the last jump went past can still be chosen; nothing else about the queue is lost.
++func TestAPassedRowCanStillBeChosen(t *testing.T) {
++	ctx := context.Background()
++	tl := press(t, heardList(t, "ABCDEFGH"), "+5") // E plays, X waits
++	_, observed := keysOf(t, tl)
++	if len(observed.Passed) != 4 {
++		t.Fatal(observed.Passed)
++	}
++	back, err := tl.PreparePassed(ctx, observed.Revision, 2) // D, C, B, A
++	if err != nil {
++		t.Fatal(err)
++	}
++	if got := playing(t, back); got != "B:X*CDEFGH" {
++		t.Fatal(got)
++	}
++	if got := playing(t, press(t, back, "<")); got != "E:X*FGH" {
++		t.Fatal("previous is the song last heard", got)
++	}
++	if got := playing(t, tl); got != "E:X*FGH" {
++		t.Fatal("preparing changed the playing list", got)
++	}
++	for _, bad := range []struct {
++		revision uint64
++		back     int
++	}{{observed.Revision, 4}, {observed.Revision, -1}, {observed.Revision + 1, 0}} {
++		if _, err := tl.PreparePassed(ctx, bad.revision, bad.back); err == nil {
++			t.Fatal("accepted", bad)
++		}
++	}
++}
++
++// Spotify's own continuation takes the added songs with it.
++func TestAddedSongsFollowIntoAnotherList(t *testing.T) {
++	tl := press(t, heardList(t, "ABC"), "++>") // X plays, Y waits
++	station := heardList(t, "PQR")
++	if err := station.TakeAdded(tl); err != nil {
++		t.Fatal(err)
++	}
++	if got := playing(t, station); got != "P:Y*QR" {
++		t.Fatal(got)
++	}
++	station.queue[0].Uid = "changed"
++	if tl.queue[1].Uid == "changed" {
++		t.Fatal("the lists share a song")
++	}
++}
+diff --git a/tracks/tracks.go b/tracks/tracks.go
+index 3b83138..51e230e 100644
+--- a/tracks/tracks.go
++++ b/tracks/tracks.go
+@@ -31,11 +31,12 @@ type List struct {
+ 	playingQueue bool
+ 	queue        []*connectpb.ContextTrack
+ 
+-	heard []heardSong // what this list played before the current song, oldest first
++	identity uint64      // tells this list's rows from another list's (queue_rows.go)
++	heard    []heardSong // what this list played before the current song, oldest first
+ }
+ 
+ func NewTrackListFromContext(ctx context.Context, log_ librespot.Logger, sp *spclient.Spclient, spotCtx *connectpb.Context) (_ *List, err error) {
+-	tl := &List{}
++	tl := &List{identity: lists.Add(1)}
+ 	tl.ctx, err = spclient.NewContextResolver(ctx, log_, sp, spotCtx)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("failed initializing context resolver: %w", err)

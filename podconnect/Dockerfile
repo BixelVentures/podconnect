@@ -167,6 +167,12 @@ RUN git clone --depth 1 --branch "${GO_LIBRESPOT_VERSION}" https://github.com/de
   && git apply /patches/family-accounts-native.patch \
   && git apply --check /patches/previous-heard-native.patch \
   && git apply /patches/previous-heard-native.patch \
+  && git apply --check /patches/queue-rows-native.patch \
+  && git apply /patches/queue-rows-native.patch \
+  && git apply --check /patches/queue-signal-native.patch \
+  && git apply /patches/queue-signal-native.patch \
+  && git apply --check /patches/heard-history-native.patch \
+  && git apply /patches/heard-history-native.patch \
   && go test ./ap ./daemon ./player ./output ./tracks ./audio ./session ./zeroconf ./spclient ./vorbis \
   && go build -trimpath -ldflags="-s -w" -o /go-librespot ./cmd/daemon
 
@@ -202,6 +208,8 @@ COPY patches/raop-advert-owntone.patch /patches/raop-advert-owntone.patch
 COPY patches/raop-advert-owntone.sha256 /patches/raop-advert-owntone.sha256
 COPY patches/bound-pause-tail-owntone.patch /patches/bound-pause-tail-owntone.patch
 COPY patches/bound-pause-tail-owntone.sha256 /patches/bound-pause-tail-owntone.sha256
+COPY patches/scan-exit-keeps-library-owntone.patch /patches/scan-exit-keeps-library-owntone.patch
+COPY patches/scan-exit-keeps-library-owntone.sha256 /patches/scan-exit-keeps-library-owntone.sha256
 COPY patches/native-attention-fa607.patch /patches/native-attention-fa607.patch
 COPY patches/room-transport-owntone.patch /patches/room-transport-owntone.patch
 COPY patches/room-volume-owntone.patch /patches/room-volume-owntone.patch
@@ -381,6 +389,9 @@ RUN git clone --depth 1 --branch "${OWNTONE_REF}" https://github.com/owntone/own
   && sha256sum -c /patches/bound-pause-tail-owntone.sha256 \
   && git apply --check /patches/bound-pause-tail-owntone.patch \
   && git apply /patches/bound-pause-tail-owntone.patch \
+  && sha256sum -c /patches/scan-exit-keeps-library-owntone.sha256 \
+  && git apply --check /patches/scan-exit-keeps-library-owntone.patch \
+  && git apply /patches/scan-exit-keeps-library-owntone.patch \
   && autoreconf -fi \
   && ./configure --prefix=/usr --sysconfdir=/etc --localstatedir=/var \
        --disable-install_systemd --disable-install_user \

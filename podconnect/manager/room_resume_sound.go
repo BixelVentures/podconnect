@@ -158,7 +158,7 @@ func resumeWithSound(primary *Room, t healTicket) error {
 	base := primary.Librespot
 	var snap playbackSnapshot
 	fail := func(reason string) error {
-		if t.superseded() || otherAccount(base, snap) {
+		if t.superseded() || movedOn(base, snap) {
 			log.Printf("room-control: resume stopped by a newer command")
 			return errHealSuperseded
 		}
@@ -173,7 +173,7 @@ func resumeWithSound(primary *Room, t healTicket) error {
 	if before.Active && before.Paused && haveSnap && pausedFor >= resumeReloadAfterPause {
 		log.Printf("room-control: resume after a %d min pause; reloading the track at its position", int(pausedFor.Minutes()))
 		mark, measured := enginePCMBytes(primary)
-		if reloadAtPosition(base, snap, t) && soundFollows(primary, mark, measured, resumeReloadPCMWait, t) {
+		if reloadAtPosition(base, snap, t) && soundFollows(primary, snap, mark, measured, resumeReloadPCMWait, t) {
 			log.Printf("room-control: reloaded track plays")
 			return nil
 		}
@@ -189,7 +189,7 @@ func resumeWithSound(primary *Room, t healTicket) error {
 	if gl := librespotStatus(base); !gl.Active || gl.Paused || gl.Stopped {
 		return fmt.Errorf("engine not playing after resume")
 	}
-	if soundFollows(primary, mark, measured, resumeFirstPCMWait, t) {
+	if soundFollows(primary, snap, mark, measured, resumeFirstPCMWait, t) {
 		return nil
 	}
 	if !haveSnap || t.superseded() {
@@ -197,7 +197,7 @@ func resumeWithSound(primary *Room, t healTicket) error {
 	}
 	log.Printf("room-control: no PCM after resume; reloading the track at its position")
 	mark, measured = enginePCMBytes(primary)
-	if reloadAtPosition(base, snap, t) && soundFollows(primary, mark, measured, resumeReloadPCMWait, t) {
+	if reloadAtPosition(base, snap, t) && soundFollows(primary, snap, mark, measured, resumeReloadPCMWait, t) {
 		log.Printf("room-control: reloaded track plays")
 		return nil
 	}
@@ -217,11 +217,15 @@ func (t healTicket) superseded() bool { return roomControlOrder.gen.Load() != ui
 // soundFollows waits until the engine has written PCM since mark, then makes
 // sure OwnTone plays it (a stopped or suspended pipe is started only now, on a
 // filled FIFO). Without a byte measurement it falls back to starting OwnTone.
-func soundFollows(primary *Room, mark uint64, measured bool, wait time.Duration, t healTicket) bool {
+// Another song may have begun meanwhile, the list's next one or a newer choice: it needs the speaker just the same.
+func soundFollows(primary *Room, snap playbackSnapshot, mark uint64, measured bool, wait time.Duration, t healTicket) bool {
 	if t.superseded() {
 		return false
 	}
 	if !measured {
+		if otherAccount(primary.Librespot, snap) {
+			return false
+		}
 		if state := owntonePlayerState(primary.OwnTone); state == "pause" || state == "stop" {
 			return owntoneTransport(primary.OwnTone, "play") == nil
 		}
@@ -248,6 +252,9 @@ func soundFollows(primary *Room, mark uint64, measured bool, wait time.Duration,
 			return false
 		}
 		if !asked && (state == "pause" || state == "stop") {
+			if otherAccount(primary.Librespot, snap) {
+				return false
+			}
 			asked = true
 			_ = owntoneTransport(primary.OwnTone, "play")
 			continue
@@ -266,10 +273,21 @@ func otherAccount(base string, snap playbackSnapshot) bool {
 	return ok && snap.Account != "" && now != "" && now != snap.Account
 }
 
+// movedOn: the engine plays something else than snap. A song can get there without a room command (a start, somebody's
+// phone), so a heal asks the engine itself before each step, besides the order of commands. A paused other song is what
+// a load that went wrong leaves, not a newer wish.
+func movedOn(base string, snap playbackSnapshot) bool {
+	if otherAccount(base, snap) {
+		return true
+	}
+	st, ok := readEngineStatus(base)
+	return ok && snap.TrackURI != "" && st.Track != nil && st.Track.URI != snap.TrackURI && !st.Paused && !st.Stopped
+}
+
 // reloadAtPosition loads snap's track again (same context when known) paused,
 // seeks to its position and resumes: a fresh stream, CDN URL and audio key.
 func reloadAtPosition(base string, snap playbackSnapshot, t healTicket) bool {
-	if !resumeTrackURI.MatchString(snap.TrackURI) || otherAccount(base, snap) {
+	if !resumeTrackURI.MatchString(snap.TrackURI) || t.superseded() || movedOn(base, snap) {
 		return false
 	}
 	roomControlMoves()
@@ -277,9 +295,10 @@ func reloadAtPosition(base string, snap playbackSnapshot, t healTicket) bool {
 	if snap.ContextURI != "" {
 		loaded = enginePost(base, "/player/play", map[string]any{"uri": snap.ContextURI, "skip_to_uri": snap.TrackURI, "paused": true})
 	}
-	if !loaded {
+	if !loaded && !t.superseded() && !movedOn(base, snap) {
 		loaded = enginePost(base, "/player/play", map[string]any{"uri": snap.TrackURI, "paused": true})
 	}
+	roomControlMoves() // Also what was chosen while it loaded: a heal does not always hold the turn.
 	if !loaded {
 		return false
 	}
@@ -294,10 +313,10 @@ func reloadAtPosition(base string, snap playbackSnapshot, t healTicket) bool {
 	if seekTo && !seekReloadedPaused(base, snap) {
 		log.Printf("room-control: the reloaded track did not take its position before play")
 	}
-	if t.superseded() || otherAccount(base, snap) || librespotTransport(base, "resume") != nil {
+	if t.superseded() || movedOn(base, snap) || librespotTransport(base, "resume") != nil {
 		return false
 	}
-	if seekTo && !seekReloaded(base, snap, true) {
+	if seekTo && !seekReloaded(base, snap, true, t) {
 		log.Printf("room-control: the reloaded track plays from another position")
 	}
 	st, ok := readEngineStatus(base)
@@ -352,11 +371,14 @@ func seekReloadedPaused(base string, snap playbackSnapshot) bool {
 }
 
 // seekReloaded seeks the reloaded track to the snapshot's position until the engine reports it there.
-func seekReloaded(base string, snap playbackSnapshot, playing bool) bool {
+func seekReloaded(base string, snap playbackSnapshot, playing bool, t healTicket) bool {
 	if st, ok := readEngineStatus(base); ok && atReloadPosition(st, snap, playing) {
 		return true
 	}
 	for attempt := 0; attempt < reloadSeekAttempts; attempt++ {
+		if t.superseded() || movedOn(base, snap) {
+			return false
+		}
 		_ = enginePost(base, "/player/seek", map[string]any{"position": snap.PositionMS})
 		for deadline := time.Now().Add(reloadSeekWait); ; {
 			if st, ok := readEngineStatus(base); ok && atReloadPosition(st, snap, playing) {

@@ -182,10 +182,10 @@ func (q roomControlRequest) invalid() string {
 // long pause) stops at its next step when a newer command comes, so a pause
 // pressed meanwhile is never overtaken by the heal (function review 30 Nov §3.3).
 func roomControlSpotify(primary, room *Room, q roomControlRequest) error {
-	my := roomControlOrder.gen.Add(1)
 	if q.Action == "resume" {
-		return roomControlResume(primary, room, healTicket(my))
+		return roomControlResume(primary, room, resumePlace())
 	}
+	roomControlOrder.gen.Add(1)
 	roomControlOrder.mu.Lock()
 	defer roomControlOrder.mu.Unlock()
 	base := primary.Librespot
@@ -231,7 +231,7 @@ func roomControlSkip(ctx context.Context, primary, room *Room, action string, in
 	if action == "previous" {
 		action = "prev"
 	}
-	roomControlMoves()
+	defer roomControlMoves()
 	return librespotTransportContext(ctx, primary.Librespot, action)
 }
 
@@ -242,11 +242,18 @@ var roomControlOrder struct {
 	mu   sync.Mutex
 	gen  atomic.Uint64
 	sent atomic.Uint64
+	// resumes counts the places resumes took: they choose no song, so an older queue press is not overtaken by one.
+	resumes atomic.Uint64
 }
 
-// roomControlMoves is said just before a command that moves the engine in its queue (a skip, a jump, a track loaded
-// again): what was chosen from the queue before it is out of date. A pause, a seek and a command that was never sent
-// move nothing, and cost no press already chosen.
+func resumePlace() healTicket {
+	roomControlOrder.resumes.Add(1)
+	return healTicket(roomControlOrder.gen.Add(1))
+}
+
+// roomControlMoves is said when a command that moves the engine in its queue (a skip, a jump, a track loaded again) has
+// been sent, before the next one gets its turn: what was chosen from the queue until then is out of date. A pause, a
+// seek and a command that was never sent move nothing, and cost no press already chosen.
 func roomControlMoves() { roomControlOrder.sent.Add(1) }
 
 // roomControlPausePoll bounds how long a pause waits for the engine to report

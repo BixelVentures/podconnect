@@ -174,6 +174,9 @@ class _EngineStart:
     def check(self) -> None:
         return
 
+    def admit_login(self) -> bool:
+        return True
+
 
 class Profiles:
     """One per home with Speakers. All changes of login and of the account in use happen here."""
@@ -557,7 +560,7 @@ class Profiles:
 
     async def _login_unless_there(self, account: Account, start) -> str | None:
         if self.playing != account.id:
-            reason = await self._login(account, lambda: start.wanted)
+            reason = await self._login(account, start.admit_login)
         else:
             # The speaker plays as »Huset«, but its login at Spotify has ended: nothing can be started with it.
             there = account is self._huset and account is not self._home

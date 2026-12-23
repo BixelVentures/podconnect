@@ -142,11 +142,20 @@ class RoomContextAttributeTests(unittest.IsolatedAsyncioTestCase):
     _writes = players.RoomPlayerFrameworkTests._writes
     entity_id = players.RoomPlayerFrameworkTests.entity_id
 
-    async def attribute(self, room="room-alpha", **row):
+    async def attribute(self, room="room-alpha", name="podconnect_context", **row):
         self.room_rows[room].update(row)
         entry = self.hass.config_entries.async_get_entry("account-alpha")
         await entry.runtime_data.rooms.async_refresh()
-        return self.hass.states.get(self.entity_id(room)).attributes.get("podconnect_context", "absent")
+        return self.hass.states.get(self.entity_id(room)).attributes.get(name, "absent")
+
+    async def test_the_room_says_that_its_queue_changed(self):
+        name = "podconnect_queue"
+        self.assertEqual(await self.attribute(name=name), "absent")
+        for mark in ("m1-1", "m1-2"):  # The same song plays on: only the queue is another.
+            self.assertEqual(await self.attribute(name=name, queue_mark=mark), mark)
+        for wrong in ("", 7, None, "x" * 41):
+            self.assertEqual(await self.attribute(name=name, queue_mark=wrong), "absent")
+        self.assertEqual(await self.attribute(name=name, queue_mark="m1-3", source="radio"), "absent")
 
     async def test_the_room_says_its_list_only_for_our_own_account(self):
         own = sha(self.hass.config_entries.async_get_entry("account-alpha").unique_id)

@@ -990,6 +990,9 @@ class RoomQueueFrameworkTests(RoomTransportFrameworkTests):
                     for i, row in enumerate(rows)
                 ],
             )
+            if self.queue_passed_offered and self.jumped:
+                passed = [f"{row:024x}" for row in range(self.jumped[-1] - 1, 0, -1)]
+                value["queue"].update(playing=f"{self.jumped[-1]:024x}", passed=passed)
 
         def prepared(value):
             choices.append(int(value["queue"]["occurrence_id"], 16))
@@ -998,9 +1001,9 @@ class RoomQueueFrameworkTests(RoomTransportFrameworkTests):
         def sent(value):
             row = choices[int(value["prepare_id"], 16) - 1]
             self.jumped.append(row)
-            del rows[: rows.index(row) + 1]
+            rows[:] = range(row + 1, 10)
 
-        self.jumped = []
+        self.jumped, self.queue_passed_offered = [], False
         self.queue_corrupt_state, self.queue_corrupt_prepare, self.queue_corrupt_ack = state, prepared, sent
         return rows
 
@@ -1034,6 +1037,39 @@ class RoomQueueFrameworkTests(RoomTransportFrameworkTests):
                 self.assertEqual(result["outcome"], "accepted", result)
         self.assertEqual(coordinator.poll_sequence, poll)
         self.assertEqual((self.jumped, rows), ([5, 7, 9], []))
+
+    async def test_queue_row_the_last_jump_passed_can_still_be_chosen(self):
+        self.living_queue()
+        self.assertFalse({"passed", "playing"} & set(await self.queue_read()))  # Older Speakers say nothing of it.
+        self.queue_passed_offered = True
+        self.assertEqual((await self.send(*await self.choose(8)))["outcome"], "accepted")
+        shown = await self.queue_read()
+        self.assertEqual(shown["playing"], f"{8:024x}")
+        self.assertEqual(shown["passed"], [f"{row:024x}" for row in range(7, 0, -1)])
+        body, refused = await self.choose(8, shown)  # The playing row itself is no choice.
+        self.assertFalse(refused["ok"])
+        self.assertEqual((await self.send(*await self.choose(3)))["outcome"], "accepted")
+        self.assertEqual(self.jumped, [8, 3])
+
+    async def test_queue_shown_read_only_for_a_moment_still_names_the_passed_rows(self):
+        # Just after a jump the speaker may offer no jump: the row is still there, only not to be chosen this second.
+        self.living_queue()
+        self.queue_passed_offered = True
+        await self.send(*await self.choose(8))
+        state = self.queue_corrupt_state
+        self.queue_corrupt_state = lambda value: (state(value), value.update(route=None, actions=[]))
+        shown = await self.queue_read()
+        self.assertEqual((shown["ok"], shown["actions"]), (True, []))
+        self.assertEqual(shown["passed"], [f"{row:024x}" for row in range(7, 0, -1)])
+
+    async def test_queue_passed_rows_must_be_other_rows(self):
+        self.living_queue()
+        state = self.queue_corrupt_state
+        for wrong in ({"passed": "x"}, {"passed": [f"{2:024x}"]}, {"passed": [f"{1:024x}"] * 2}, {"playing": None}):
+            self.queue_corrupt_state = lambda value, wrong=wrong: (state(value), value["queue"].update(wrong))
+            with self.subTest(wrong):
+                value = await self.queue_read()
+                self.assertEqual((value["ok"], value["error_kind"]), (False, "room_queue_unavailable"))
 
     async def test_queue_newer_press_puts_an_unused_older_one_aside(self):
         self.living_queue()
