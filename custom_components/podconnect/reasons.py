@@ -41,6 +41,7 @@ CODES = {
     "profile_plays_elsewhere": "the account plays on somebody's own device; name says whose (Huset for the home's)",
     "profile_unconfirmed": "Spotify did not say whether somebody listens on the account, so nothing was sent",
     "profile_login_failed": "the speaker could not log in as the chosen profile",
+    "home_cannot_play": "Spotify does not let the home's own profile play what somebody hears elsewhere",
     "no_answer": "sent, but no answer came; the outcome is unknown",
 }
 NOTHING_HAPPENED, UNKNOWN = "nothing_happened", "unknown"

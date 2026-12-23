@@ -130,6 +130,9 @@
     "profile_login_failed": {
       "message": "The speaker could not log in as the chosen profile. Nothing was started."
     },
+    "home_cannot_play": {
+      "message": "The home's own Spotify profile cannot play that music. Nothing was started."
+    },
     "no_answer": {
       "message": "Not confirmed: no answer came. It is not sent again by itself."
     }

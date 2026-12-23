@@ -38,6 +38,7 @@ from homeassistant.util import dt as dt_util
 
 from .api import LoginNeeded, ProfileRefused, SpotifyApi, SpotifyApiError
 from .const import CONF_HOME_PROFILE, CONF_SPEAKERS_URL, DOMAIN, LOGGER, SPOTIFY_SCOPES
+from .followed import Followed
 from .speakers import SpeakersError
 
 # In a profile's entry data: the home it belongs to. PodVoice reads the same key.
@@ -204,6 +205,7 @@ class Profiles:
         self._loan_left: float | None = None
         self._loan_until = None
         self._speakers_ok = False  # Until the first rooms: only then is it known whose login the speaker has.
+        self.followed = Followed(hass, entry, data, self)
 
     # --- who ---
     @property
@@ -339,6 +341,7 @@ class Profiles:
         if back and self._to_tell():
             self._name_soon()  # It may be another version, or have missed that somebody left.
         self._clock()
+        self.followed.rooms_changed()
 
     # --- the loan ---
     @callback
@@ -385,6 +388,13 @@ class Profiles:
             self._begin(self._fixed, self._sounds_again)
         else:
             self.publish()
+
+    @callback
+    def plays_elsewhere(self, account: Account) -> None:
+        """The music went along with them, and nothing plays here: the loan ends now, not in half an hour."""
+        if self.playing == account.id == self.chosen:
+            self._stop_clock()
+            self._loan_over()
 
     def _sounds_again(self, _account: Account) -> bool:
         """The loan plays again just as it ran out: it goes on. (A home that can't log in stays where it is, says
@@ -739,6 +749,7 @@ class Profiles:
         if self._open == entry_id:
             self._open = None
         account.api.own_engine = None
+        self.followed.forget(account)
         self._guard()
         self._resolve()
         self.publish()
@@ -791,6 +802,7 @@ class Profiles:
         self._trying = None
         self._stop_clock()
         self._forget_failure()
+        self.followed.end()
 
 
 # --- Home Assistant side ---

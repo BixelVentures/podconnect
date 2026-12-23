@@ -520,9 +520,9 @@ class SpotifyApi:
         """GET /me/player (None when nothing is playing)."""
         return await self._request("GET", "/me/player", playback_response=True)
 
-    async def queue(self) -> dict[str, Any]:
+    async def queue(self, *, priority: str | None = None) -> dict[str, Any]:
         """Bounded account-wide queue read; credentials never leave this owner."""
-        return await self._request("GET", "/me/player/queue", max_bytes=262144)
+        return await self._request("GET", "/me/player/queue", max_bytes=262144, priority=priority)
 
     async def devices(self) -> list[dict[str, Any]]:
         """GET /me/player/devices."""

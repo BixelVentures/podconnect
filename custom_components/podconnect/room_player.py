@@ -32,6 +32,7 @@ from homeassistant.helpers.update_coordinator import (
 from .accounts import account_id, library_api
 from .api import ProfileRefused, SpotifyApiError
 from .const import DOMAIN, LOGGER
+from .followed import FOLLOWED_PREFIX
 from .reasons import NOT_SENT, explain, may_have_acted
 from .speaker_rules import enforce, own_context, room_account, row_account
 from .speakers import SpeakersError
@@ -81,10 +82,13 @@ class _Start:
 
     def __init__(self, data, room_id: str, media_id: str, list_uri: str | None) -> None:
         self._data = data
-        # Whose login it plays with: the chosen person's; a paused song goes on as whoever it belongs to.
+        # Whose login it plays with: the chosen person's. A paused song goes on as whoever it belongs to, and music that
+        # somebody took along (followed.py) as »Huset«.
         profiles = data.profiles
         self.asked = None if profiles is None else (
-            profiles.playing_account.id if media_id.startswith(RESUME_PREFIX) else profiles.chosen
+            profiles.playing_account.id if media_id.startswith(RESUME_PREFIX)
+            else profiles.home_id if media_id.startswith(FOLLOWED_PREFIX)
+            else profiles.chosen
         )
         self.account = self.asked  # »Huset« instead, when that person listens elsewhere (Profiles.login_for)
         self.logged_in = media_id.startswith(RESUME_PREFIX)  # the engine was that person's when the start needed it
@@ -332,7 +336,8 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
     _attr_has_entity_name = True
     _attr_name = None
     _attr_media_content_type = MediaType.MUSIC
-    _unrecorded_attributes = frozenset({"podconnect_profiles"})  # names and pictures: never in the history
+    # Names, pictures and what somebody listens to: never in the history.
+    _unrecorded_attributes = frozenset({"podconnect_profiles", "podconnect_followed"})
     _attr_supported_features = (
         MediaPlayerEntityFeature.PLAY
         | MediaPlayerEntityFeature.PAUSE
@@ -478,6 +483,9 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
             keys = ("uri", "title", "artists", "position_ms", "duration_ms", "artwork_url")
             track = hint["track"]
             attributes["podconnect_interrupted"] = {"id": hint["id"], **{k: track[k] for k in keys if k in track}}
+        followed = None if owner is None else owner.followed.offer(self.room_id)
+        if followed is not None:
+            attributes["podconnect_followed"] = followed
         context, _ = own_context(self._entry, row)
         if context is not None:
             attributes["podconnect_context"] = context
@@ -666,6 +674,9 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
         if media_id.startswith(RESUME_PREFIX):
             self._allowed("resume")
             song = True
+        elif media_id.startswith(FOLLOWED_PREFIX):
+            self._allowed("play_context")
+            song = True
         elif media_id.startswith("spotify:"):
             song = media_id.startswith(("spotify:track:", "spotify:episode:"))
         else:
@@ -685,6 +696,8 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
                 self._tell_withdrawn(running, extra)
                 return
         data.start = start
+        if data.profiles is not None:
+            data.profiles.followed.chosen(media_id)
         self._intent += 1
         self._pressed += 1
         try:
@@ -716,7 +729,10 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
             if media_id.startswith(RESUME_PREFIX):
                 await self._continue_interrupted(media_id.removeprefix(RESUME_PREFIX), start)
                 return
-            uri = media_id if media_id.startswith("spotify:") else None
+            followed = None
+            if media_id.startswith(FOLLOWED_PREFIX) and data.profiles is not None:
+                followed = data.profiles.followed.take(media_id.removeprefix(FOLLOWED_PREFIX))
+            uri = followed.uri if followed else media_id if media_id.startswith("spotify:") else None
             if uri is None:
                 uri = await _search_top_uri(library_api(data), media_id, media_type)
             kind = uri.split(":")[1] if uri.count(":") >= 2 else ""
@@ -735,6 +751,11 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
                 await speakers.move(self.room_id, catalog, start=True)
             engine = await speakers.start_identity()
             start.check()
+            if followed:
+                await data.profiles.followed.play(followed, api, engine, start)
+                data.profiles.followed.end()
+                self.coordinator.acknowledge(self.room_id)
+                return
             if list_uri:
                 content = {"context_uri": list_uri, "offset_uri": uri}
             else:
