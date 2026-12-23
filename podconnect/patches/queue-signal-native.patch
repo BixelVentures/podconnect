@@ -1,0 +1,113 @@
+diff --git a/daemon/api_server.go b/daemon/api_server.go
+index 8834850..1787b6b 100644
+--- a/daemon/api_server.go
++++ b/daemon/api_server.go
+@@ -104,6 +104,7 @@ const (
+ 	ApiEventTypeRepeatContext  ApiEventType = "repeat_context"
+ 	ApiEventTypeShuffleContext ApiEventType = "shuffle_context"
+ 	ApiEventTypePlaybackReady  ApiEventType = "playback_ready"
++	ApiEventTypeQueue          ApiEventType = "queue"
+ )
+ 
+ type ApiRequest struct {
+diff --git a/daemon/player.go b/daemon/player.go
+index 6c488bf..a19fb53 100644
+--- a/daemon/player.go
++++ b/daemon/player.go
+@@ -93,6 +93,7 @@ type AppPlayer struct {
+ 	secondaryStream *player.Stream
+ 
+ 	prefetchTimer *time.Timer
++	signalled     queueMark // Player loop only.
+ 	stateRetryAt  time.Time // Player loop only. No pending command or saved payload.
+ 
+ 	aliasMu             sync.Mutex
+@@ -1198,6 +1199,7 @@ func (p *AppPlayer) Run(ctx context.Context, apiRecv <-chan ApiRequest, mprisRec
+ 	volumeTimer.Stop() // don't emit a volume change event at start
+ 
+ 	for {
++		p.signalQueue()
+ 		select {
+ 		case <-ctx.Done():
+ 			go p.Close()
+diff --git a/daemon/queue_signal.go b/daemon/queue_signal.go
+new file mode 100644
+index 0000000..f6a3944
+--- /dev/null
++++ b/daemon/queue_signal.go
+@@ -0,0 +1,20 @@
++package daemon
++
++import "github.com/devgianlu/go-librespot/tracks"
++
++type queueMark struct {
++	list     *tracks.List
++	revision uint64
++}
++
++// signalQueue tells listeners that the queue changed, whoever changed it. What it holds now is read as a queue.
++func (p *AppPlayer) signalQueue() {
++	mark := queueMark{}
++	if p.state != nil {
++		mark = queueMark{p.state.tracks, p.state.tracks.TransportRevision()}
++	}
++	if mark != p.signalled {
++		p.signalled = mark
++		p.app.server.Emit(&ApiEvent{Type: ApiEventTypeQueue})
++	}
++}
+diff --git a/daemon/queue_signal_test.go b/daemon/queue_signal_test.go
+new file mode 100644
+index 0000000..a85734e
+--- /dev/null
++++ b/daemon/queue_signal_test.go
+@@ -0,0 +1,49 @@
++package daemon
++
++import (
++	"testing"
++
++	connectpb "github.com/devgianlu/go-librespot/proto/spotify/connectstate"
++	"github.com/devgianlu/go-librespot/tracks"
++)
++
++type queueSignals struct {
++	*StubApiServer
++	sent int
++}
++
++func (s *queueSignals) Emit(ev *ApiEvent) {
++	if ev.Type == ApiEventTypeQueue {
++		if ev.Data != nil {
++			panic("the signal carries what is queued")
++		}
++		s.sent++
++	}
++}
++
++// A song added from a phone changes no playing song: listeners are told that the queue did.
++func TestQueueSignalFollowsEveryChangeOnce(t *testing.T) {
++	server := &queueSignals{}
++	p := &AppPlayer{app: &App{server: server}}
++	p.signalQueue()
++	if server.sent != 0 {
++		t.Fatal("a signal without a queue")
++	}
++	p.state = &State{tracks: &tracks.List{}}
++	p.signalQueue()
++	p.signalQueue()
++	if server.sent != 1 {
++		t.Fatal("a new queue is told once", server.sent)
++	}
++	p.state.tracks.AddToQueue(&connectpb.ContextTrack{Uri: "spotify:track:0000000000000000000001"})
++	p.signalQueue()
++	p.signalQueue()
++	if server.sent != 2 {
++		t.Fatal("an added song is told once", server.sent)
++	}
++	p.state.tracks = nil
++	p.signalQueue()
++	if server.sent != 3 {
++		t.Fatal("a queue that ended is told once", server.sent)
++	}
++}

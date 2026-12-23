@@ -471,6 +471,10 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
         context, _ = own_context(self._entry, row)
         if context is not None:
             attributes["podconnect_context"] = context
+        mark = row.get("queue_mark")
+        if row.get("source") == "spotify" and isinstance(mark, str) and 0 < len(mark) <= 40:
+            # Another word every time the queue changed, whoever did it: get_room_queue_controls tells what it is now.
+            attributes["podconnect_queue"] = mark
         return {
             **attributes,
             "podconnect_source": row.get("source") or None,

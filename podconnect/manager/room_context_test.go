@@ -290,3 +290,48 @@ func TestAWaitingReadHearsThatOnlyTheListChanged(t *testing.T) {
 		seen = w.Header().Get(roomsRevisionHeader)
 	}
 }
+
+// A song added from a phone changes nothing the room shows, so the room says that its queue is another now.
+func TestTheRoomSaysThatItsQueueChanged(t *testing.T) {
+	f := newContextFixture(t)
+	mark := func() string {
+		t.Helper()
+		found := ""
+		for _, row := range roomRows(httptest.NewRequest(http.MethodGet, "/api/rooms", nil), false) {
+			if row.QueueMark != "" && row.ID != "r7" {
+				t.Fatal("a room that does not play has a queue", row.ID)
+			}
+			found += row.QueueMark
+		}
+		return found
+	}
+	f.start(xmasPlaylist, listSong)
+	if mark() != "" {
+		t.Fatal("an engine that never tells of its queue is trusted to")
+	}
+	seen := map[string]bool{"": true}
+	next := func(when string) {
+		t.Helper()
+		now := mark()
+		if seen[now] || now != mark() {
+			t.Fatal(when, now)
+		}
+		seen[now] = true
+	}
+	rows := roomRows(httptest.NewRequest(http.MethodGet, "/api/rooms", nil), false)
+	before, answered := roomsRevision(rows), f.rt.live.answered
+	f.event("queue", "", "")
+	next("added")
+	if roomsRevision(roomRows(httptest.NewRequest(http.MethodGet, "/api/rooms", nil), false)) == before {
+		t.Fatal("whoever waits for a change of the rooms is not told")
+	}
+	if f.rt.live.answered != answered {
+		t.Fatal("the song that plays was forgotten")
+	}
+	f.want(t, "the list stays", xmasPlaylist, false)
+	f.event("queue", "", "")
+	next("added again")
+	f.reconnect() // a change may have been missed meanwhile
+	f.poll()
+	next("the engine came back")
+}

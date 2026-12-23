@@ -2,7 +2,9 @@ package main
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // Where a room's song comes from: the playlist or album, or Spotify's own choice after it. The engine names the
@@ -72,6 +74,18 @@ func (s glStatus) incarnation() string {
 		return ""
 	}
 	return s.AliasBinding.Incarnation
+}
+
+var queueMarkProcess = strconv.FormatInt(time.Now().UnixMilli(), 36)
+
+// queueMark is another word every time the queue changes, whoever changed it, and "" when the engine does not say.
+func (l *glLive) queueMark() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.queueChanges == 0 {
+		return ""
+	}
+	return queueMarkProcess + "-" + strconv.FormatUint(l.queueChanges, 36)
 }
 
 // shownContext is the list the song in st comes from, or that Spotify chose it itself; neither when it is not known.

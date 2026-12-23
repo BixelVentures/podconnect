@@ -32,6 +32,7 @@ type glLive struct {
 	trackURI             string
 	contextURI           string // the playing context, from the engine's own playback events
 	context              songContext
+	queueChanges         uint64   // how often this engine said that its queue changed; 0: it never says so
 	contextEvents        uint64   // playback events seen: an older /status says nothing about a newer song's context
 	answered             glStatus // the engine's last answer to /status while nothing changed since; kept when it dies
 	answeredAt           time.Time
@@ -219,6 +220,9 @@ func (l *glLive) beginPhase(run glSource) (glSource, bool) {
 	l.acceptedRequest = 0
 	l.sourceRetired = false
 	l.playbackItem = playbackRevisionItem{}
+	if l.queueChanges > 0 {
+		l.queueChanges++ // One may have been missed.
+	}
 	l.signalPlaybackRevisionLocked()
 	return glSource{run: run.run, phase: l.phaseEpoch, stop: run.stop}, true
 }
@@ -355,6 +359,11 @@ func (l *glLive) applySourceEvent(source glSource, typ string, data map[string]a
 	if l.sourceCurrent(source) {
 		if typ == "connect_transfer" {
 			l.acceptConnectRecoveryLocked(data)
+			return
+		}
+		if typ == "queue" { // Says nothing about what plays.
+			l.queueChanges++
+			roomsChanged.signal()
 			return
 		}
 		l.applyEventLocked(typ, data)
