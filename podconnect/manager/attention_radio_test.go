@@ -64,7 +64,7 @@ func TestRadioInAnotherRoomIsNotDucked(t *testing.T) {
 	talk := beginDuck(t, "r0", testConversationA)
 	time.Sleep(700 * time.Millisecond)
 	if actions, level := h.attention("107"); len(actions) != 0 || level != 20 {
-		t.Fatalf("kitchen conversation touched Frida's radio: %v %d", actions, level)
+		t.Fatalf("kitchen conversation touched Freja's radio: %v %d", actions, level)
 	}
 	if s := talk.state(); s.Ducked || !s.Active {
 		t.Fatalf("answer without music in the room: %+v", s)

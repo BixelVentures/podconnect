@@ -105,7 +105,7 @@ func TestFetchOutputsRealisticOwnTone(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"outputs":[
-			{"id":"227114848637555","name":"Frida's HomePod","type":"AirPlay 2","selected":true,"needs_auth_key":false,"volume":2},
+			{"id":"227114848637555","name":"Freja's HomePod","type":"AirPlay 2","selected":true,"needs_auth_key":false,"volume":2},
 			{"id":"72873779386105","name":"MacBook Pro","type":"AirPlay 2","selected":false,"requires_auth":true,"volume":50},
 			{"id":47226606268305,"name":"Numeric Id HomePod","type":"AirPlay","selected":false},
 			{"id":"9","name":"HTTP Stream","type":"stream","selected":false}
@@ -122,7 +122,7 @@ func TestFetchOutputsRealisticOwnTone(t *testing.T) {
 		t.Fatalf("expected 3 AirPlay devices (stream filtered out), got %d: %+v", len(devs), devs)
 	}
 	// "AirPlay 2" type must be accepted (the bug that blanked the picker).
-	if devs[0].ID != "227114848637555" || devs[0].Name != "Frida's HomePod" || !devs[0].Selected {
+	if devs[0].ID != "227114848637555" || devs[0].Name != "Freja's HomePod" || !devs[0].Selected {
 		t.Fatalf("device[0] wrong (AirPlay 2 case): %+v", devs[0])
 	}
 	// requires_auth must surface as NeedsAuth.

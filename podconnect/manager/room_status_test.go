@@ -32,8 +32,8 @@ func roomsReadFrom(t *testing.T, status func() string, outputs, playerState stri
 	t.Cleanup(func() { dataDir, store, http.DefaultTransport = oldDir, oldStore, oldTransport })
 	rooms := `{"next_idx":8,"rooms":[` +
 		`{"id":"r0","idx":0,"name":"Køkkenalrum","homepod_name":"Køkken HomePod","homepod_id":"101","released":false},` +
-		`{"id":"r6","idx":6,"name":"Svends","homepod_name":"Svends HomePod","homepod_id":"47226606268305","released":false},` +
-		`{"id":"r7","idx":7,"name":"Fridas","homepod_name":"Fridas HomePod","homepod_id":"226915153478190","released":false}]}`
+		`{"id":"r6","idx":6,"name":"Sofuss","homepod_name":"Sofuss HomePod","homepod_id":"47226606268305","released":false},` +
+		`{"id":"r7","idx":7,"name":"Frejas","homepod_name":"Frejas HomePod","homepod_id":"226915153478190","released":false}]}`
 	if err := os.WriteFile(filepath.Join(dataDir, "rooms.json"), []byte(rooms), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -72,20 +72,20 @@ const (
 	playingEngine = `{"username":"u","volume":40,"volume_steps":100,"paused":false,"stopped":false,` +
 		`"selected_alias_id":1,"track":{"uri":"spotify:track:abc","name":"Song","artist_names":["Artist"],` +
 		`"album_name":"Album","album_cover_url":"https://i.scdn.co/image/x","position":61000,"duration":200000}}`
-	fridaSelected = `{"outputs":[` +
+	frejaSelected = `{"outputs":[` +
 		`{"id":"101","name":"Køkken HomePod","type":"AirPlay 2","selected":false,"volume":30},` +
-		`{"id":"47226606268305","name":"Svends HomePod","type":"AirPlay 2","selected":false,"volume":12},` +
-		`{"id":"226915153478190","name":"Fridas HomePod","type":"AirPlay 2","selected":true,"volume":8}]}`
+		`{"id":"47226606268305","name":"Sofuss HomePod","type":"AirPlay 2","selected":false,"volume":12},` +
+		`{"id":"226915153478190","name":"Frejas HomePod","type":"AirPlay 2","selected":true,"volume":8}]}`
 	noneSelected = `{"outputs":[` +
 		`{"id":"101","name":"Køkken HomePod","type":"AirPlay 2","selected":false,"volume":30},` +
-		`{"id":"47226606268305","name":"Svends HomePod","type":"AirPlay 2","selected":false,"volume":12},` +
-		`{"id":"226915153478190","name":"Fridas HomePod","type":"AirPlay 2","selected":false,"volume":8}]}`
+		`{"id":"47226606268305","name":"Sofuss HomePod","type":"AirPlay 2","selected":false,"volume":12},` +
+		`{"id":"226915153478190","name":"Frejas HomePod","type":"AirPlay 2","selected":false,"volume":8}]}`
 )
 
 // After move_existing_session routes the r0 Spotify session to r7's HomePod,
 // /api/rooms must name r7 as playing (with r7's own output volume), not r0.
 func TestRoomsReportTheRoomThatActuallyOutputsAfterMove(t *testing.T) {
-	byID := roomsRead(t, playingEngine, fridaSelected, "play")
+	byID := roomsRead(t, playingEngine, frejaSelected, "play")
 	r7 := byID["r7"]
 	if !r7.Playing || r7.Volume != 8 || r7.NowPlaying != "Artist — Song" || r7.Source != "spotify" || r7.State != "playing" {
 		t.Fatalf("r7 should be the playing room: %+v", r7)
@@ -107,12 +107,12 @@ func TestRoomsReportTheRoomThatActuallyOutputsAfterMove(t *testing.T) {
 	}
 }
 
-// Green 12 Nov: /api/rooms said r6 played while Svend's HomePod was silent. The
+// Green 12 Nov: /api/rooms said r6 played while Sofus's HomePod was silent. The
 // engine playing is not enough: OwnTone must play to the room's selected HomePod.
 func TestRoomIsNotPlayingWhileItsHomePodIsSilent(t *testing.T) {
 	for name, tc := range map[string]struct{ outputs, player string }{
-		"owntone stopped":    {fridaSelected, "stop"},
-		"owntone paused":     {fridaSelected, "pause"},
+		"owntone stopped":    {frejaSelected, "stop"},
+		"owntone paused":     {frejaSelected, "pause"},
 		"no output selected": {noneSelected, "play"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -123,7 +123,7 @@ func TestRoomIsNotPlayingWhileItsHomePodIsSilent(t *testing.T) {
 			}
 		})
 	}
-	byID := roomsRead(t, playingEngine, fridaSelected, "stop")
+	byID := roomsRead(t, playingEngine, frejaSelected, "stop")
 	if byID["r7"].Source != "spotify" || byID["r7"].State != "connecting" {
 		t.Fatalf("Spotify plays but the HomePod is silent: %+v", byID["r7"])
 	}
@@ -131,7 +131,7 @@ func TestRoomIsNotPlayingWhileItsHomePodIsSilent(t *testing.T) {
 
 func TestPausedSpotifyRoomIsPausedNotPlaying(t *testing.T) {
 	paused := strings.Replace(playingEngine, `"paused":false`, `"paused":true`, 1)
-	r7 := roomsRead(t, paused, fridaSelected, "pause")["r7"]
+	r7 := roomsRead(t, paused, frejaSelected, "pause")["r7"]
 	if r7.Playing || r7.Source != "spotify" || r7.State != "paused" || r7.NowPlaying != "Artist — Song" {
 		t.Fatalf("paused room: %+v", r7)
 	}
@@ -197,7 +197,7 @@ func TestRadioRoomReportsTheRadiosVolume(t *testing.T) {
 	}
 	// Radio stopped, Spotify plays in r7 again: Spotify's output volume.
 	setRadio("none", "stopped", "", nil)
-	byID = roomsRead(t, playingEngine, fridaSelected, "play")
+	byID = roomsRead(t, playingEngine, frejaSelected, "play")
 	if r7 := byID["r7"]; r7.Source != "spotify" || r7.Volume != 8 {
 		t.Fatalf("Spotify after radio: %+v", r7)
 	}
@@ -212,7 +212,7 @@ func TestActiveRouteFallsBackToSelectedAlias(t *testing.T) {
 	if got := activeRouteRoomID(rooms, nil, gl); got != "r7" {
 		t.Fatalf("alias fallback %q", got)
 	}
-	devs := []device{{ID: "101", Name: "Køkken HomePod", Selected: true}, {ID: "107", Name: "Fridas HomePod", Selected: true}}
+	devs := []device{{ID: "101", Name: "Køkken HomePod", Selected: true}, {ID: "107", Name: "Frejas HomePod", Selected: true}}
 	if got := activeRouteRoomID(rooms, devs, gl); got != "r7" {
 		t.Fatalf("ambiguous selection must prefer the engine's alias: %q", got)
 	}
@@ -225,7 +225,7 @@ func TestActiveRouteFallsBackToSelectedAlias(t *testing.T) {
 // PodView shows "anden konto" only from a real comparison: the Spotify room carries the
 // digest of the engine's logged-in username (never the raw name); other rooms carry none.
 func TestSpotifyRoomCarriesEngineAccountDigestOnly(t *testing.T) {
-	byID := roomsRead(t, playingEngine, fridaSelected, "play")
+	byID := roomsRead(t, playingEngine, frejaSelected, "play")
 	if got, want := byID["r7"].AccountSHA256, canonicalUsernameDigest("u"); got == "" || got != want {
 		t.Fatalf("r7 account digest = %q, want %q", got, want)
 	}
@@ -245,7 +245,7 @@ func TestSpotifyRoomCarriesEngineAccountDigestOnly(t *testing.T) {
 func TestRoomsPlayingRequiresEmissionOnBoundOutput(t *testing.T) {
 	for _, word := range []string{"none", "gated", "starting", "unowned", "failed", "route_lost", "open"} {
 		t.Run(word, func(t *testing.T) {
-			outputs := strings.Replace(fridaSelected, `"selected":true`, `"selected":true,"emission":"`+word+`"`, 1)
+			outputs := strings.Replace(frejaSelected, `"selected":true`, `"selected":true,"emission":"`+word+`"`, 1)
 			outputs = strings.Replace(outputs, `"selected":false`, `"selected":false,"emission":"open"`, 1)
 			got := roomsRead(t, playingEngine, outputs, "play")["r7"]
 			want := "connecting"
@@ -260,7 +260,7 @@ func TestRoomsPlayingRequiresEmissionOnBoundOutput(t *testing.T) {
 }
 
 func TestRoomsPlayingRejectsSameNameWithDifferentOutputID(t *testing.T) {
-	outputs := strings.Replace(fridaSelected, `"id":"226915153478190"`, `"id":"909","emission":"open"`, 1)
+	outputs := strings.Replace(frejaSelected, `"id":"226915153478190"`, `"id":"909","emission":"open"`, 1)
 	for id, got := range roomsRead(t, playingEngine, outputs, "play") {
 		if got.Playing || got.State == "playing" {
 			t.Fatalf("different HomePod with the same name reported playing in %s", id)
@@ -273,9 +273,9 @@ func TestRoomsPlayingRejectsSameNameWithDifferentOutputID(t *testing.T) {
 func TestRoomAvailabilityFollowsOnlyBoundAirPlayOutput(t *testing.T) {
 	for name, outputs := range map[string]string{
 		"ambiguous": strings.Replace(noneSelected, `{"outputs":[`, `{"outputs":[{"id":"226915153478190","type":"AirPlay 2"},`, 1),
-		"missing":   strings.Replace(noneSelected, `,{"id":"226915153478190","name":"Fridas HomePod","type":"AirPlay 2","selected":false,"volume":8}`, "", 1),
+		"missing":   strings.Replace(noneSelected, `,{"id":"226915153478190","name":"Frejas HomePod","type":"AirPlay 2","selected":false,"volume":8}`, "", 1),
 		"same name": strings.Replace(noneSelected, "226915153478190", "909", 1),
-		"only RAOP": strings.Replace(noneSelected, `"Fridas HomePod","type":"AirPlay 2"`, `"Fridas HomePod","type":"AirPlay 1"`, 1),
+		"only RAOP": strings.Replace(noneSelected, `"Frejas HomePod","type":"AirPlay 2"`, `"Frejas HomePod","type":"AirPlay 1"`, 1),
 	} {
 		t.Run(name, func(t *testing.T) {
 			rows := roomsRead(t, `{}`, outputs, "stop")
@@ -285,7 +285,7 @@ func TestRoomAvailabilityFollowsOnlyBoundAirPlayOutput(t *testing.T) {
 				t.Fatalf("missing HomePod or wrong peers: %+v", rows)
 			}
 			// A changed display name and unknown volume are no reason to lose the bound output.
-			back := strings.Replace(noneSelected, `"Fridas HomePod","type":"AirPlay 2","selected":false,"volume":8`, `"Renamed","type":"AirPlay 2","selected":false`, 1)
+			back := strings.Replace(noneSelected, `"Frejas HomePod","type":"AirPlay 2","selected":false,"volume":8`, `"Renamed","type":"AirPlay 2","selected":false`, 1)
 			found := roomsRead(t, `{}`, back, "stop")["r7"]
 			if !found.OwntoneUp || found.OutputMissing || found.HomepodID != got.HomepodID || found.Volume != -1 || found.Playing ||
 				roomsRevision([]roomInfo{got}) == roomsRevision([]roomInfo{found}) {
@@ -306,7 +306,7 @@ func TestRoomUsesOneStatusSnapshotAcrossTrackChange(t *testing.T) {
 		}
 		return `{"username":"other","paused":true,"track":{"uri":"spotify:track:new","name":"Other"}}`
 	}
-	room := roomsReadFrom(t, status, fridaSelected, "play")["r7"]
+	room := roomsReadFrom(t, status, frejaSelected, "play")["r7"]
 	if reads != 1 || room.State != "playing" || room.AccountSHA256 != canonicalUsernameDigest("u") ||
 		room.NowPlaying != "Artist — Song" || room.Track == nil || room.Track.URI != "spotify:track:abc" {
 		t.Fatalf("engine reads=%d, playing=%t, label=%q, track=%+v", reads, room.Playing, room.NowPlaying, room.Track)

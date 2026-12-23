@@ -289,7 +289,7 @@ class TargetTests(unittest.IsolatedAsyncioTestCase):
         )
         hass, _, entries, reg = services(speakers=speakers)
         entry = entries[0]
-        area = SimpleNamespace(id="frida", name="Frida's Room", aliases={"Fridas værelse"})
+        area = SimpleNamespace(id="freja", name="Freja's Room", aliases={"Frejas værelse"})
         hass.area_registry[area.id] = area
         before = {n: await invoke(reg, n) for n in ("get_targets", "get_targets_with_context")}
         entry.options = {"room_areas": {"B": {"homepod_id": "native-B", "area_id": area.id}}}
@@ -298,7 +298,7 @@ class TargetTests(unittest.IsolatedAsyncioTestCase):
         profile = await invoke(reg, "get_targets_with_room_context")
         row = next(t for t in profile["targets"] if t["target_id"] == "B")
         self.assertEqual(
-            row["ha_area"], {"id": area.id, "name": area.name, "aliases": ["Fridas værelse"]}
+            row["ha_area"], {"id": area.id, "name": area.name, "aliases": ["Frejas værelse"]}
         )
         self.assertEqual(
             reg["get_targets_with_room_context"][1], reg["get_targets_with_context"][1]

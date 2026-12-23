@@ -703,7 +703,7 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
                 start.check()
                 # Always, also when the engine is already this room's: Speakers answers only once this
                 # room's HomePod is the engine's only output, so the start can sound nowhere else
-                # (Green 30 Nov 15:08: a start in Køkkenalrum played on Frida's still-selected HomePod).
+                # (Green 30 Nov 15:08: a start in Køkkenalrum played on Freja's still-selected HomePod).
                 await speakers.move(self.room_id, catalog)
             engine = await speakers.start_identity()
             start.check()

@@ -74,7 +74,7 @@ type controlFixture struct {
 	selectedAtPlay []map[string]bool
 }
 
-// newControlFixture: Spotify plays on Frida's HomePod (r7) through the one engine.
+// newControlFixture: Spotify plays on Freja's HomePod (r7) through the one engine.
 func newControlFixture(t *testing.T) *controlFixture {
 	t.Helper()
 	oldDir, oldStore, oldTransport := dataDir, store, http.DefaultTransport
@@ -83,8 +83,8 @@ func newControlFixture(t *testing.T) *controlFixture {
 	t.Cleanup(func() { dataDir, store, http.DefaultTransport = oldDir, oldStore, oldTransport })
 	rooms := `{"next_idx":8,"rooms":[` +
 		`{"id":"r0","idx":0,"name":"Køkkenalrum","homepod_name":"Køkken HomePod","homepod_id":"101"},` +
-		`{"id":"r6","idx":6,"name":"Svends","homepod_name":"Svends HomePod","homepod_id":"106"},` +
-		`{"id":"r7","idx":7,"name":"Fridas","homepod_name":"Fridas HomePod","homepod_id":"107"}]}`
+		`{"id":"r6","idx":6,"name":"Sofuss","homepod_name":"Sofuss HomePod","homepod_id":"106"},` +
+		`{"id":"r7","idx":7,"name":"Frejas","homepod_name":"Frejas HomePod","homepod_id":"107"}]}`
 	if err := os.WriteFile(filepath.Join(dataDir, "rooms.json"), []byte(rooms), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -125,8 +125,8 @@ func newControlFixture(t *testing.T) *controlFixture {
 			body = `{"state":"` + f.ownTone + `"}`
 		case r.Method == http.MethodGet && r.URL.Path == "/api/outputs":
 			body = fmt.Sprintf(`{"outputs":[{"id":"101","name":"Køkken HomePod","type":"AirPlay 2","selected":%t,"volume":%d},`+
-				`{"id":"106","name":"Svends HomePod","type":"AirPlay 2","selected":%t,"volume":%d},`+
-				`{"id":"107","name":"Fridas HomePod","type":"AirPlay 2","selected":%t,"volume":%d}]}`,
+				`{"id":"106","name":"Sofuss HomePod","type":"AirPlay 2","selected":%t,"volume":%d},`+
+				`{"id":"107","name":"Frejas HomePod","type":"AirPlay 2","selected":%t,"volume":%d}]}`,
 				f.selected["101"], f.volumes["101"], f.selected["106"], f.volumes["106"], f.selected["107"], f.volumes["107"])
 		case r.Method != http.MethodGet:
 			sent := ""
@@ -499,7 +499,7 @@ func TestRoomControlOnARadioRoomControlsTheRadio(t *testing.T) {
 // before play. A quiet room always accepts its volume: it goes on its HomePod
 // output, and that output volume is the room's start level.
 func TestRoomControlVolumeOnAQuietRoomIsAcceptedAndSetOnItsHomePod(t *testing.T) {
-	f := newControlFixture(t) // Spotify plays in Fridas (r7); Køkkenalrum (r0) is quiet
+	f := newControlFixture(t) // Spotify plays in Frejas (r7); Køkkenalrum (r0) is quiet
 	code, reply := roomControl(t, `{"room_id":"r0","action":"volume","volume":8}`)
 	if code != 200 || !reply.OK || reply.Source != "idle" {
 		t.Fatalf("quiet room refused its volume: %d %+v", code, reply)
@@ -512,7 +512,7 @@ func TestRoomControlVolumeOnAQuietRoomIsAcceptedAndSetOnItsHomePod(t *testing.T)
 		t.Fatalf("Køkkenalrum start level %d, want 8", got)
 	}
 	if got := startLevelForRoom("r7"); got != 35 {
-		t.Fatalf("Fridas (output 40 %%) start level %d, want the 35 %% ceiling", got)
+		t.Fatalf("Frejas (output 40 %%) start level %d, want the 35 %% ceiling", got)
 	}
 }
 

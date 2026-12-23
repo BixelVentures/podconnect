@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-// The radio-era stack persisted holds for Svend's and Frida's HomePods that made
+// The radio-era stack persisted holds for Sofus's and Freja's HomePods that made
 // OwnTone answer every /radio-handoff/reacquire with 409. Startup must drop them
 // (and every other radio custody artifact) before any engine starts.
 func TestStartupCleanupDropsLegacyRadioHoldsFromOwnToneDatabase(t *testing.T) {

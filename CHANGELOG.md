@@ -1,6 +1,9 @@
-## Control 0.10.68 — En fortrudt sang meldes ikke som startet
+## Speakers 0.26.143 / Control 0.10.68 — Hjemmets faste Spotify, og hvor køen kommer fra
 
-- Fortryder nogen en sang, mens højttaleren skifter Spotify-profil, får PodVoice det at vide. Chad siger ikke længere, at den startede. Speakers er uændret.
+- Hjemmets faste Spotify kan være en anden konto end den første. Køkkenets skærm får sin egen konto, og de andre er lån, der går tilbage til den.
+- Køen fortæller, om en sang er sat i kø, kommer fra listen eller er foreslået af Spotify, og hvilken liste musikken spiller fra.
+- Fortryder nogen en sang, mens højttaleren skifter Spotify-profil, får PodVoice det at vide. Chad siger ikke længere, at den startede.
+- Speakers har den matchende Control med og lægger den selv i Home Assistant. Derefter beder en besked om én genstart. HACS er ikke længere nødvendigt.
 
 ## Speakers 0.26.142 / Control 0.10.67 — Skift Spotify-profil, og musik, der holder
 
@@ -121,7 +124,7 @@
 
 ## Speakers 0.26.121 — en start lyder kun i det valgte rum
 
-- Rettet: når et rum havde spillet og var gået i ro, kunne dets HomePod forblive valgt i baggrunden. Startede man så musik i et andet rum, lød den et par sekunder i det gamle rum (3. december: Fridas værelse, da Køkkenalrum blev startet), indtil vagthunden valgte det rigtige. Nu gør Speakers rummets HomePod til den eneste valgte, før starten svarer, men kun når motoren selv bekræfter, at den ikke har nogen session at flytte. Så kan den gamle fejl med et tavst køkken (0.26.115) ikke komme igen. Svarer motoren noget andet, skrives intet, som før.
+- Rettet: når et rum havde spillet og var gået i ro, kunne dets HomePod forblive valgt i baggrunden. Startede man så musik i et andet rum, lød den et par sekunder i det gamle rum (3. december: Frejas værelse, da Køkkenalrum blev startet), indtil vagthunden valgte det rigtige. Nu gør Speakers rummets HomePod til den eneste valgte, før starten svarer, men kun når motoren selv bekræfter, at den ikke har nogen session at flytte. Så kan den gamle fejl med et tavst køkken (0.26.115) ikke komme igen. Svarer motoren noget andet, skrives intet, som før.
 
 ## Speakers 0.26.120 — lydstyrken følger fingeren uden efterslæb
 
@@ -153,7 +156,7 @@
 ## Speakers 0.26.116 — Køkkenalrum spiller igen
 
 - En start i et rum giver igen lyd. 0.26.115 valgte rummets HomePod med et almindeligt udgangsvalg i OwnTone, før Spotify spillede. Når motoren har en Native-rute (som på Green), flytter motoren selv ruten ved starten, og det ekstra valg kom uden om den: starten i Køkkenalrum blev stum (Green 30/11 16:10: »alias_conflict«, »START state rejected: move_source«, og flytningens tilstand blev afvist hvert sekund). Nu vælger Speakers kun rummet (alias), og motoren flytter ruten. En frigivet HomePod sættes som før til rummets startniveau og vælges, før motoren spiller.
-- Sikkerheden fra 0.26.115 bevares: Afspil i et rum genoptager aldrig musik, der står på pause på et andet rums Native-rute (fx Fridas), og sender da intet; kommandoen fejler pænt. Uden Native-rute vælges rummets HomePod som eneste udgang først, som i 0.26.115.
+- Sikkerheden fra 0.26.115 bevares: Afspil i et rum genoptager aldrig musik, der står på pause på et andet rums Native-rute (fx Frejas), og sender da intet; kommandoen fejler pænt. Uden Native-rute vælges rummets HomePod som eneste udgang først, som i 0.26.115.
 
 ## Control 0.10.58 — »Mest spillet« får et antal, og 0.10.57's start-regel udgives
 
@@ -162,7 +165,7 @@
 
 ## Speakers 0.26.115 — musik spiller kun i det rum, den er sendt til
 
-- Et play, en genoptagelse eller en start, der er sendt til et rum, giver nu kun lyd i det rums HomePod. Før motoren spiller, er rummet motorens rum, rummets HomePod er den eneste valgte udgang (alle andre fravalgt, en ny udgang først sat til rummets startniveau), og valget er læst tilbage. Lykkes det ikke, spilles der intet, og kommandoen fejler (rum-kontrol svarer `409 room_output_unavailable`). Før kunne Afspil på Køkkenalrum genoptage motoren på den HomePod, den sidst havde: Green 30/11 15:08 spillede »Last Christmas« i 33 s på Fridas HomePod, indtil watchdog'en nulstillede motoren.
+- Et play, en genoptagelse eller en start, der er sendt til et rum, giver nu kun lyd i det rums HomePod. Før motoren spiller, er rummet motorens rum, rummets HomePod er den eneste valgte udgang (alle andre fravalgt, en ny udgang først sat til rummets startniveau), og valget er læst tilbage. Lykkes det ikke, spilles der intet, og kommandoen fejler (rum-kontrol svarer `409 room_output_unavailable`). Før kunne Afspil på Køkkenalrum genoptage motoren på den HomePod, den sidst havde: Green 30/11 15:08 spillede »Last Christmas« i 33 s på Frejas HomePod, indtil watchdog'en nulstillede motoren.
 - Musik, der står på pause i et andet rum, flyttes med til det rum, der trykkes Afspil i (én motor), i stedet for at blive afvist. Musik, der spiller i et andet rum, tages ikke.
 - Ét sted gør det for alle veje til lyd: rum-kontrollens resume, `/api/room-switch` (første halvdel af en start fra Control), `/api/play` (uden rum: kun motorens eget rum, aldrig alle rum) og watchdog'ens genoptagelse efter en nulstilling. Den særskilte forberedelse af en frigivet HomePod er erstattet af den samme vej.
 
@@ -313,14 +316,14 @@
 
 ## Speakers 0.26.98 — ærlig rumstatus, enkel betjening, ingen låsning efter flyt
 
-- `/api/rooms` siger kun "spiller", når rummets HomePod faktisk får lyd (Spotify-motoren spiller, OwnTone spiller, og HomePod'en er valgt). Hvert rum har nu `source` (spotify/radio) og `state` (playing/paused/connecting/idle), og det spillende rum har sporet (titel, kunstnere, album, cover, position, varighed). Før kunne Svends rum stå som spillende med en tavs HomePod.
+- `/api/rooms` siger kun "spiller", når rummets HomePod faktisk får lyd (Spotify-motoren spiller, OwnTone spiller, og HomePod'en er valgt). Hvert rum har nu `source` (spotify/radio) og `state` (playing/paused/connecting/idle), og det spillende rum har sporet (titel, kunstnere, album, cover, position, varighed). Før kunne Sofuss rum stå som spillende med en tavs HomePod.
 - Nyt `POST /api/room-control`: pause, fortsæt, næste, forrige, spol og lydstyrke på et rum i ét kald. Sidste kommando vinder; radio og Spotify styres ens. Det gamle prepare/commit findes stadig for ældre PodView.
 - Spotify-motoren låser ikke længere, når en flytning eller radio efterlader overdragelsen usikker: næste kommando går igennem (før: "alias registry unavailable" og afviste knapper indtil genstart). Overdragelsen til OwnTone forsøges som før.
 - Supervisoren læser ikke længere motorens log for at genstarte den; låsningen, den reddede, findes ikke mere.
 
 ## Control 0.10.44 — én afspiller pr. rum
 
-- Home Assistant har nu én `media_player` pr. PodConnect-rum (Køkkenalrum, Svend, Frida). Tilstanden kommer fra Speakers (spiller/pause/buffering/ledig, Spotify eller radio, med cover og tidslinje), og knapperne er hver ét direkte kald – ens, uanset om musikken blev startet fra PodView, stemmen eller Spotify-appen. `play_media` vælger rummet og spiller dér.
+- Home Assistant har nu én `media_player` pr. PodConnect-rum (Køkkenalrum, Sofus, Freja). Tilstanden kommer fra Speakers (spiller/pause/buffering/ledig, Spotify eller radio, med cover og tidslinje), og knapperne er hver ét direkte kald – ens, uanset om musikken blev startet fra PodView, stemmen eller Spotify-appen. `play_media` vælger rummet og spiller dér.
 - Telefoner, computere, biler og gamle Spotify-id'er bliver ikke længere HA-entiteter, og dem, ældre versioner har efterladt, slettes ved opstart. De kan stadig vælges som mål for flytning.
 - Den gamle samlede Spotify-entitet er skjult (ikke slettet), indtil PodView er gået over til rum-afspillerne.
 - Spiller egen konto på en anden enhed (fx iPhone), kan der nu også spoles derfra (`get_playback_controls`/`control_playback` tilbyder `seek`), så pause, næste, forrige og spol alle virker, uanset enhed.
@@ -355,8 +358,8 @@
 
 - Radio er nu en almindelig DR-stream på sin egen afspiller. Sidste kommando vinder (som Spotify Connect/AirPlay): radio-start tager den valgte højttaler (Spotify pauses kun, hvis Spotify spiller netop dér), og enhver Spotify-kommando eller Spotify-afspilning på den højttaler stopper radioen først. Radioen holder kun en højttaler, mens den faktisk spiller; en mislykket start efterlader intet. Radio starter (også ved flyt) altid på den fælles startlydstyrke 35 %, samme regel som Spotify; kun en senere lydstyrke-handling ændrer den.
 - Al radio-custody er fjernet fra Spotify-motoren (Native) og OwnTone: ingen radio-holds, parks, handoff, primary-readiness, reacquire eller primary-owner-lås. Pause, lydstyrke, prepare og flyt fungerer som i 0.26.64. Spotify-rettelserne efter 0.26.64 (kø, autoplay, diagnose, transfer) er bevaret.
-- Ved hver opstart slettes alle gemte radio-holds/parks/custody-rækker i OwnTone-databasen og radio-filer fra tidligere versioner, inden motorerne starter (fx de gamle holds på Svends og Fridas HomePods, der gav 409-reacquire hvert 2. sekund).
-- `/api/rooms` viser nu det rum, der faktisk spiller (OwnTone-rutens ejer): efter en flytning fra Køkkenalrum til Fridas står Fridas som spillende og Køkkenalrum ikke. Lydstyrken er højttalerens egen output-lydstyrke.
+- Ved hver opstart slettes alle gemte radio-holds/parks/custody-rækker i OwnTone-databasen og radio-filer fra tidligere versioner, inden motorerne starter (fx de gamle holds på Sofuss og Frejas HomePods, der gav 409-reacquire hvert 2. sekund).
+- `/api/rooms` viser nu det rum, der faktisk spiller (OwnTone-rutens ejer): efter en flytning fra Køkkenalrum til Frejas står Frejas som spillende og Køkkenalrum ikke. Lydstyrken er højttalerens egen output-lydstyrke.
 - Radio-API'et (`/api/radio/state`, `/api/radio/action`, `/api/radio/result`) har samme form. Nyt: `expected_*`-felter afviser ikke længere (sidste kommando vinder). `/api/radio/native-preempt` er fjernet (blev kun brugt internt).
 
 ## Speakers 0.26.94 — hver afvisning siger hvorfor (#140)
@@ -1150,8 +1153,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## Speakers 0.24.7 — 2026-06-26  (Harden: reclaim→route + avahi dbus object-leak noise)
 - **Reclaim-vs-route:** after a 3-min grace-release + resume, the bridge re-selected the PRIMARY room's
-  HomePod (Frida) — now, in alias mode, it immediately re-routes to the *selected* alias's HomePod so
-  resume lands on the chosen room, not Frida.
+  HomePod (Freja) — now, in alias mode, it immediately re-routes to the *selected* alias's HomePod so
+  resume lands on the chosen room, not Freja.
 - **avahi "Too many objects for client" flood:** raised `objects-per-client-max=65536` in
   avahi-daemon.conf. OwnTone's AirPlay browsing creates many avahi objects (resolvers/browsers per
   discovered device) and hit the default cap → failed dbus requests + log spam. Lifting the ceiling
@@ -1161,7 +1164,7 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/).
 ## Speakers 0.24.6 — 2026-06-26  (BREAKTHROUGH: alias selection decoded → room routing works)
 - The raw dump proved Spotify DOES send the pick — `"target_alias_id": 2` sits at the **payload TOP
   level** (sibling of `message_id`/`command`), not inside `command`/`command.options` where we looked.
-  And the device advertises both aliases (`aliases=[1="Frida…",2="Køkkenalrum…"]`). So it was never
+  And the device advertises both aliases (`aliases=[1="Freja…",2="Køkkenalrum…"]`). So it was never
   gated — just the wrong field path.
 - **Fix:** `RequestPayload.TargetAliasId` (top level) is now read → sets `device.SelectedAliasId` →
   exposed on `/status` → the manager's `routeAliasOutput` moves the single OwnTone output to the chosen

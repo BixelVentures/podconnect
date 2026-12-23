@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-// duckHouse is a two-room house (kitchen r0 = output 101, Frida r7 = output 107)
+// duckHouse is a two-room house (kitchen r0 = output 101, Freja r7 = output 107)
 // on one fake OwnTone that answers the native attention contract per output.
 type duckHouse struct {
 	gone     string // an output whose HomePod has no power
@@ -57,7 +57,7 @@ func (h *duckHouse) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.Method == http.MethodGet && r.URL.Path == "/api/outputs":
 		rows := []map[string]any{}
-		for _, o := range [][2]string{{"101", "Køkken HomePod"}, {"107", "Fridas HomePod"}} {
+		for _, o := range [][2]string{{"101", "Køkken HomePod"}, {"107", "Frejas HomePod"}} {
 			rows = append(rows, map[string]any{"id": o[0], "name": o[1], "type": "AirPlay 2", "selected": h.selected[o[0]],
 				"volume": h.base[o[0]], "attention_identity": h.identity(o[0])})
 		}
@@ -167,18 +167,18 @@ func duckHouseFixture(t *testing.T, h *duckHouse, musicRoom string) *releasedSta
 	_ = os.Remove(releasedPath(f.room))
 	http.DefaultTransport = &http.Transport{}
 	f.room.Name, f.room.HomepodID, f.room.HomepodName = "Kitchen", "101", "Køkken HomePod"
-	frida := &Room{ID: "r7", Idx: 7, Name: "Frida", HomepodID: "107", HomepodName: "Fridas HomePod"}
-	frida.fill()
+	freja := &Room{ID: "r7", Idx: 7, Name: "Freja", HomepodID: "107", HomepodName: "Frejas HomePod"}
+	freja.fill()
 	backend := httptest.NewServer(h)
 	t.Cleanup(backend.Close)
 	f.room.OwnTone = backend.URL
 	store.mu.Lock()
-	err := store.saveLocked(&roomsFile{NextIdx: 8, Rooms: []*Room{f.room, frida}})
+	err := store.saveLocked(&roomsFile{NextIdx: 8, Rooms: []*Room{f.room, freja}})
 	store.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)
 	}
-	entries, _ := aliasEntriesForRooms([]*Room{f.room, frida}, []string{"Kitchen", "Frida"})
+	entries, _ := aliasEntriesForRooms([]*Room{f.room, freja}, []string{"Kitchen", "Freja"})
 	binding := f.rt.live.Get().AliasBinding
 	binding.Registry, binding.Ready = aliasRegistryHash(entries), true
 	alias := 1
@@ -288,14 +288,14 @@ func TestConversationDucksOnlyItsOwnRoom(t *testing.T) {
 				return level == 35 && talk.state().Outcome == "released"
 			})
 		},
-		"frida_music_kitchen_talk": func(t *testing.T) {
+		"freja_music_kitchen_talk": func(t *testing.T) {
 			h := newDuckHouse("107")
 			f := duckHouseFixture(t, h, "r7")
 			go roomBridge(f.room, &boolFlag{}, &f.rt.live, &f.rt.att)
 			talk := beginDuck(t, "r0", testConversationA)
 			time.Sleep(900 * time.Millisecond)
 			if actions, level := h.attention("107"); len(actions) != 0 || level != 20 {
-				t.Fatalf("talking in the kitchen changed Frida's speaker: %v level=%d", actions, level)
+				t.Fatalf("talking in the kitchen changed Freja's speaker: %v level=%d", actions, level)
 			}
 			talk.release()
 			eventually(t, "released", func() bool { return talk.state().Outcome == "released" })
@@ -303,14 +303,14 @@ func TestConversationDucksOnlyItsOwnRoom(t *testing.T) {
 				t.Fatalf("a conversation without music in the room wrote %v %v", h.writes, h.other)
 			}
 		},
-		"frida_music_frida_talk": func(t *testing.T) {
+		"freja_music_freja_talk": func(t *testing.T) {
 			h := newDuckHouse("107")
 			f := duckHouseFixture(t, h, "r7")
 			go roomBridge(f.room, &boolFlag{}, &f.rt.live, &f.rt.att)
 			talk := beginDuck(t, "r7", testConversationA)
-			eventually(t, "Frida ducked", func() bool { _, level := h.attention("107"); return level == 0 })
+			eventually(t, "Freja ducked", func() bool { _, level := h.attention("107"); return level == 0 })
 			talk.release()
-			eventually(t, "Frida restored", func() bool {
+			eventually(t, "Freja restored", func() bool {
 				_, level := h.attention("107")
 				return level == 20 && talk.state().Outcome == "released"
 			})
@@ -319,20 +319,20 @@ func TestConversationDucksOnlyItsOwnRoom(t *testing.T) {
 			h := newDuckHouse("107")
 			f := duckHouseFixture(t, h, "r7")
 			go roomBridge(f.room, &boolFlag{}, &f.rt.live, &f.rt.att)
-			kitchen, frida := beginDuck(t, "r0", testConversationA), beginDuck(t, "r7", testConversationB)
-			eventually(t, "Frida ducked", func() bool { _, level := h.attention("107"); return level == 0 })
+			kitchen, freja := beginDuck(t, "r0", testConversationA), beginDuck(t, "r7", testConversationB)
+			eventually(t, "Freja ducked", func() bool { _, level := h.attention("107"); return level == 0 })
 			kitchen.release()
 			eventually(t, "kitchen done", func() bool { return kitchen.state().Outcome == "released" })
 			if _, level := h.attention("107"); level != 0 {
-				t.Fatalf("the kitchen's end restored Frida mid-conversation: %d", level)
+				t.Fatalf("the kitchen's end restored Freja mid-conversation: %d", level)
 			}
-			frida.release()
-			eventually(t, "Frida restored", func() bool { _, level := h.attention("107"); return level == 20 })
+			freja.release()
+			eventually(t, "Freja restored", func() bool { _, level := h.attention("107"); return level == 20 })
 		},
 	})
 }
 
-// The power went during a conversation in Frida's room and her HomePod does not come back. The kitchen still listens.
+// The power went during a conversation in Freja's room and her HomePod does not come back. The kitchen still listens.
 func TestARoomWithoutPowerDoesNotHoldTheOthers(t *testing.T) {
 	afterPowerCut := func(t *testing.T, musicRoom string) *duckHouse {
 		h := newDuckHouse("107")
@@ -340,7 +340,7 @@ func TestARoomWithoutPowerDoesNotHoldTheOthers(t *testing.T) {
 		beginDuck(t, "r7", testConversationA)
 		attentionFor("r7").nativeReconcile(f.room.OwnTone, "107", false)
 		if _, level := h.attention("107"); level != 0 {
-			t.Fatal("Frida is not ducked")
+			t.Fatal("Freja is not ducked")
 		}
 		h.expire("107")
 		h.mu.Lock()
@@ -356,7 +356,7 @@ func TestARoomWithoutPowerDoesNotHoldTheOthers(t *testing.T) {
 		mgr.aliasDucks = nil // a new manager reads the journals
 		mgr.mu.Unlock()
 		if !mgr.aliasAttention("r7").custodyBlocked() {
-			t.Fatal("Frida's journal has nothing unfinished")
+			t.Fatal("Freja's journal has nothing unfinished")
 		}
 		go roomBridge(f.room, &boolFlag{}, &f.rt.live, &f.rt.att)
 		return h
@@ -375,14 +375,14 @@ func TestARoomWithoutPowerDoesNotHoldTheOthers(t *testing.T) {
 			talk := beginDuck(t, "r7", testConversationA)
 			owners := roomAttentions(f.room, &f.rt.att)
 			if held, settled := reconcileRoomDucks(f.room, &f.rt.live, f.rt.live.Get(), owners); !held || !settled {
-				t.Fatalf("Frida is not ducked: held=%v settled=%v", held, settled)
+				t.Fatalf("Freja is not ducked: held=%v settled=%v", held, settled)
 			}
 			h.mu.Lock()
 			h.gone = "107"
 			h.mu.Unlock()
 			talk.release()
 			if _, settled := reconcileRoomDucks(f.room, &f.rt.live, f.rt.live.Get(), owners); settled {
-				t.Fatal("the bridge touches Frida's room before her speaker answered")
+				t.Fatal("the bridge touches Freja's room before her speaker answered")
 			}
 			h.mu.Lock()
 			h.selected = map[string]bool{"101": true}
@@ -391,14 +391,14 @@ func TestARoomWithoutPowerDoesNotHoldTheOthers(t *testing.T) {
 			binding.RoomID = "r0"
 			f.rt.live.set(glStatus{Active: true, HasVol: true, VolPct: 35, SelAlias: 1, AliasBinding: &binding})
 			if _, settled := reconcileRoomDucks(f.room, &f.rt.live, f.rt.live.Get(), owners); !settled {
-				t.Fatal("the kitchen waits for Frida's speaker")
+				t.Fatal("the kitchen waits for Freja's speaker")
 			}
 		},
 		"her_own_room_waits_for_its_speaker": func(t *testing.T) {
 			h := afterPowerCut(t, "r7")
 			time.Sleep(600 * time.Millisecond)
 			if len(h.other) != 0 || !attentionFor("r7").custodyBlocked() {
-				t.Fatalf("Frida's unfinished journal was passed over: %v", h.other)
+				t.Fatalf("Freja's unfinished journal was passed over: %v", h.other)
 			}
 			h.mu.Lock()
 			h.gone = ""

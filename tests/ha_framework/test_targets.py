@@ -609,7 +609,7 @@ class TargetFrameworkTests(unittest.IsolatedAsyncioTestCase):
     async def test_real_room_options_save_clear_and_stale_alias_replacement(self):
         async with asyncio.timeout(20):
             area = area_registry.async_get(self.hass).async_create(
-                "Frida's Room", aliases={"Fridas værelse"}
+                "Freja's Room", aliases={"Frejas værelse"}
             )
             entry = self.entries[1]
             before = entry.data
@@ -762,7 +762,7 @@ class TargetFrameworkTests(unittest.IsolatedAsyncioTestCase):
             device = devices.async_get(entity.device_id)
             self.assertEqual(device.config_entry_id, "account-beta")
             self.assertIn((DOMAIN, "spotify-one"), device.identifiers)
-            room = areas.async_create("Frida's Værelse", aliases={"Fridas værelse"})
+            room = areas.async_create("Freja's Værelse", aliases={"Frejas værelse"})
             override = areas.async_create("Study", aliases={"Office"})
             devices.async_update_device(
                 device.id, area_id=room.id, name_by_user="Bedside"
@@ -825,8 +825,8 @@ class TargetFrameworkTests(unittest.IsolatedAsyncioTestCase):
                 context["area"],
                 {
                     "id": room.id,
-                    "name": "Frida's Værelse",
-                    "aliases": ["Fridas værelse"],
+                    "name": "Freja's Værelse",
+                    "aliases": ["Frejas værelse"],
                 },
             )
             self.assertTrue(

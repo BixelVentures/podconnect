@@ -535,9 +535,9 @@ func TestEngineResetResumesTheSamePlayback(t *testing.T) {
 		t.Fatalf("room not re-selected before playing: %v", engine.aliases)
 	}
 	// The fresh engine proves it is idle (no session, no custody): nothing a
-	// start could move. It plays only on the room's HomePod: Svend's (selected
+	// start could move. It plays only on the room's HomePod: Sofus's (selected
 	// before the reset) is deselected before any audio, the kitchen seated at
-	// its level first (Green 3 Dec 13:06: a stale selection sounded in Frida's
+	// its level first (Green 3 Dec 13:06: a stale selection sounded in Freja's
 	// room).
 	outputs.mu.Lock()
 	if !outputs.selected["101"] || outputs.selected["106"] || strings.Join(outputs.effects, "|") != "level 101|select 101" {

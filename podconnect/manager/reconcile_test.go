@@ -183,7 +183,7 @@ func TestDesiredStateLastCommandWins(t *testing.T) {
 	logs := &reconcileLog{}
 	s := newDesiredStore(filepath.Join(t.TempDir(), "d.json"), clock.now, logs.logf)
 
-	// One engine: Spotify started in Fridas no longer plays in the kitchen.
+	// One engine: Spotify started in Frejas no longer plays in the kitchen.
 	s.command("r0", sourceSpotify, true, "room-control")
 	s.command("r7", sourceSpotify, true, "room-switch")
 	if got := s.get("r0").String(); got != "spotify/paused/vol=-" {
@@ -355,7 +355,7 @@ func TestOwnToneCacheReadsOnlyWhenNotified(t *testing.T) {
 	}
 }
 
-// The production observation of a kitchen start whose audio went to Fridas'
+// The production observation of a kitchen start whose audio went to Frejas'
 // HomePod (K1): shadow mode plans the selection, logs it and sends nothing to
 // the engine or OwnTone. A press on the HomePod's volume becomes the wish.
 func TestReconcileShadowSendsNothing(t *testing.T) {
@@ -369,7 +369,7 @@ func TestReconcileShadowSendsNothing(t *testing.T) {
 	})
 	rooms := `{"next_idx":8,"rooms":[` +
 		`{"id":"r0","idx":0,"name":"Køkkenalrum","homepod_name":"Køkken HomePod","homepod_id":"101","released":false},` +
-		`{"id":"r7","idx":7,"name":"Fridas","homepod_name":"Fridas HomePod","homepod_id":"226915153478190","released":false}]}`
+		`{"id":"r7","idx":7,"name":"Frejas","homepod_name":"Frejas HomePod","homepod_id":"226915153478190","released":false}]}`
 	if err := os.WriteFile(filepath.Join(dataDir, "rooms.json"), []byte(rooms), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -384,7 +384,7 @@ func TestReconcileShadowSendsNothing(t *testing.T) {
 			t.Errorf("shadow mode sent %s %s", r.Method, r.URL.Path)
 		case r.URL.Path == "/api/outputs":
 			mu.Lock()
-			body = fmt.Sprintf(`{"outputs":[{"id":"101","name":"Køkken HomePod","type":"AirPlay 2","selected":false,"volume":%d},{"id":"226915153478190","name":"Fridas HomePod","type":"AirPlay 2","selected":true,"volume":30}]}`, kitchenVolume)
+			body = fmt.Sprintf(`{"outputs":[{"id":"101","name":"Køkken HomePod","type":"AirPlay 2","selected":false,"volume":%d},{"id":"226915153478190","name":"Frejas HomePod","type":"AirPlay 2","selected":true,"volume":30}]}`, kitchenVolume)
 			mu.Unlock()
 		case r.URL.Path == "/api/player":
 			body = `{"state":"play","item_progress_ms":1000}`
