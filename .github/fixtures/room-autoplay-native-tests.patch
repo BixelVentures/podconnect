@@ -154,7 +154,7 @@ index 0000000..f6e615d
 +		var observed queueStateResponse
 +		var fields map[string]json.RawMessage
 +		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &observed) != nil ||
-+			json.Unmarshal(response.Body.Bytes(), &fields) != nil || (count == 0 && len(fields) != 11) ||
++			json.Unmarshal(response.Body.Bytes(), &fields) != nil || (count == 0 && (len(fields) != 12 || len(observed.Playing) != 24)) ||
 +			observed.Schema != "podconnect.native_room_queue_state.v1" ||
 +			observed.Owner != owner || len(observed.Items) != count {
 +			t.Fatalf("bound empty queue read %d", response.Code)
