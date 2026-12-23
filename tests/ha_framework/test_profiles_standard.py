@@ -28,12 +28,13 @@ class AddingTests(world.World):
     people = ()
 
     async def asyncSetUp(self):
-        self.who, self.me_status, self.exchanged = USERS[NORA], 200, 0
+        self.who, self.me_status, self.exchanged, self.codes = USERS[NORA], 200, 0, 1
         self.exchange_gate = None
         await super().asyncSetUp()
         for target, name, value in (
             (config_flow, "SPOTIFY_API", self.base + "/spotify"),
-            (config_flow, "PAGE_S", 0.1),
+            (config_flow, "CALL_S", 0.05),
+            (config_flow, "STAY_S", 0.2),
         ):
             self.stack.enter_context(patch.object(target, name, value, create=True))
         self.stack.enter_context(patch.object(
@@ -45,7 +46,7 @@ class AddingTests(world.World):
             self.exchanged += 1
             if self.exchange_gate is not None:
                 await self.exchange_gate.wait()
-            if self.exchanged > 1:
+            if self.exchanged > self.codes:
                 return web.json_response({"error": "invalid_grant"}, status=400)  # A code can be used only once.
             return web.json_response({"access_token": self.who, "refresh_token": "new", "expires_in": 3600,
                                       "token_type": "Bearer", "scope": " ".join(SPOTIFY_SCOPES)})
@@ -84,28 +85,76 @@ class AddingTests(world.World):
         self.assertEqual([(p["name"], p["home"], p["state"]) for p in self.wall()["profiles"]],
                          [("Account Alpha", True, "ready"), ("Nora", False, "ready")])
         self.assertNotIn("home_profile", self.home.options)
-        self.assertEqual(self.flows.async_progress(), [])
-        self.assertEqual(self.exchanged, 1)
-
-    async def test_a_page_that_is_there_gets_the_answer_itself(self):
-        step = await self.to_spotify()
-        await self.back(step)
-        done = await self.flows.async_configure(step["flow_id"])
-        self.assertEqual((done["type"], done["title"]), (FlowResultType.CREATE_ENTRY, "Nora"))
-        await asyncio.sleep(0.3)
+        await self.until(lambda: not self.flows.async_progress())
         self.assertEqual((len(self.added()), self.exchanged), (1, 1))
 
-    async def test_a_page_that_comes_back_late_is_told_that_the_account_is_saved(self):
+    async def test_a_page_that_is_there_waits_for_the_answer(self):
         self.exchange_gate = asyncio.Event()
         step = await self.to_spotify()
         await self.back(step)
-        await self.until(lambda: self.exchanged)
         page = self._task(self.flows.async_configure(step["flow_id"]))
-        await asyncio.sleep(0.05)
+        await self.until(lambda: self.exchanged)
         self.exchange_gate.set()
-        done = await page
-        self.assertEqual((done["type"], done["reason"]), (FlowResultType.ABORT, "account_saved"))
-        self.assertEqual((len(self.added()), self.exchanged), (1, 1))
+        self.assert_saved(await page)
+
+    def assert_saved(self, told):
+        self.assertEqual((told["type"], told["reason"]), (FlowResultType.ABORT, "account_saved"))
+        self.assertEqual((len(self.added()), self.exchanged, self.flows.async_progress()), (1, 1, []))
+
+    async def test_closing_the_dialog_after_the_login_never_loses_it(self):
+        for when in ("at once", "while Spotify answers", "while the page waits"):
+            with self.subTest(when=when):
+                self.exchanged, self.exchange_gate = 0, asyncio.Event()
+                step = await self.to_spotify()
+                await self.back(step)
+                page = None
+                if when != "at once":
+                    await self.until(lambda: self.exchanged)
+                if when == "while the page waits":
+                    page = self._task(self.flows.async_configure(step["flow_id"]))
+                    await asyncio.sleep(0.02)
+                self.flows.async_abort(step["flow_id"])
+                self.exchange_gate.set()
+                await self.until(self.added)
+                await self.settled()
+                if page is not None:
+                    await page
+                self.assertEqual((len(self.added()), self.exchanged), (1, 1))
+                self.assertEqual([p["name"] for p in self.wall()["profiles"]], ["Account Alpha", "Nora"])
+                await self.hass.config_entries.async_remove(self.added()[0].entry_id)
+                await self.settled()
+
+    async def test_closing_the_dialog_before_the_login_adds_nothing(self):
+        step = await self.to_spotify()
+        self.flows.async_abort(step["flow_id"])
+        await asyncio.sleep(0.1)
+        self.assertEqual((self.added(), self.exchanged), ([], 0))
+
+    async def test_a_page_that_slept_is_called_until_it_asks_also_after_a_second_trip(self):
+        # Nothing else in Home Assistant's page moves that dialog on.
+        self.stack.enter_context(patch.object(config_flow, "STAY_S", 5))
+        step = await self.to_spotify()
+        await self.back(step)
+        await self.until(self.added)
+        await self.back(step, code="another")  # Pressed »Open website« again: no error page.
+        called = []
+        self.addCleanup(self.hass.bus.async_listen("data_entry_flow_progressed", lambda e: called.append(e.data)))
+        await self.until(lambda: called)
+        self.assert_saved(await self.flows.async_configure(called[0]["flow_id"]))
+
+    async def test_the_same_person_twice_is_one_account_and_the_second_page_is_told(self):
+        self.codes = 3  # Every trip to Spotify has its own.
+        first, second = await self.to_spotify(), await self.to_spotify()
+        await self.back(first)
+        await self.back(second)
+        told = [await self.flows.async_configure(step["flow_id"]) for step in (first, second)]
+        third = await self.to_spotify()
+        await self.back(third)
+        told.append(await self.flows.async_configure(third["flow_id"]))
+        self.assertEqual(told[0]["reason"], "account_saved")
+        self.assertIn(told[1]["reason"], ("already_configured", "already_in_progress"))
+        self.assertEqual(told[2]["reason"], "already_configured")
+        self.assertEqual(len(self.added()), 1)
 
     async def test_a_renewed_login_is_kept_too(self):
         self.who = USERS[HOME]
@@ -113,9 +162,10 @@ class AddingTests(world.World):
         await self.hass.async_block_till_done()
         flow = next(iter(self.home.async_get_active_flows(self.hass, {SOURCE_REAUTH})))
         await self.back(await self.leave(await self.flows.async_configure(flow["flow_id"])))
+        self.flows.async_abort(flow["flow_id"])  # Closed at once.
         await self.until(lambda: self.home.data["token"].get("refresh_token") == "new")
         await self.settled()
-        self.assertEqual(self.flows.async_progress(), [])
+        self.assertEqual((self.flows.async_progress(), self.wall()), ([], None))
 
     async def test_a_login_that_nobody_sees_fail_is_said_in_the_log(self):
         self.me_status = 403
@@ -130,6 +180,12 @@ class AddingTests(world.World):
         await self.back(await self.to_spotify(), error="access_denied")
         await self.until(lambda: not self.flows.async_progress())
         self.assertEqual((self.added(), self.exchanged), ([], 0))
+
+    async def test_somebody_who_says_no_and_then_yes_is_added(self):
+        step = await self.to_spotify()
+        await self.back(step, error="access_denied")
+        await self.back(step)
+        self.assert_saved(await self.flows.async_configure(step["flow_id"]))
 
 
 class BrokenAccountTests(world.World):

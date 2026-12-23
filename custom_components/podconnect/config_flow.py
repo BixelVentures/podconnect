@@ -14,7 +14,7 @@ import voluptuous as vol
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigFlowResult, OptionsFlow
 from homeassistant.core import callback
 from homeassistant.const import CONF_ACCESS_TOKEN, CONF_NAME, CONF_TOKEN
-from homeassistant.data_entry_flow import FlowResultType, UnknownFlow
+from homeassistant.data_entry_flow import AbortFlow, FlowResultType, UnknownFlow
 from homeassistant.helpers import area_registry as ar, config_entry_oauth2_flow
 from homeassistant.helpers.selector import AreaSelector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -46,9 +46,10 @@ from .targets import configured_alias_targets
 # promises that Spotify spells both alike, but letter case and escaping cannot change a name of these characters.
 _SAME_NAME = re.compile(r"[a-z0-9._-]+")
 
-# Home Assistant finishes a login only when the page that began it asks for the rest. A page that was closed, or that
-# fell asleep on the way to Spotify and back, never does: this long after the login it is finished without the page.
-PAGE_S = 10
+# A page that fell asleep on the way to Spotify and back missed Home Assistant's call and would show the old step for
+# ever. It is called this often, for this long, until it asks how the login went.
+CALL_S = 2
+STAY_S = 300
 
 
 def _home_profile_schema(chosen: bool) -> vol.Schema:
@@ -66,8 +67,8 @@ class PodConnectFlowHandler(config_entry_oauth2_flow.AbstractOAuth2FlowHandler, 
     # The newest version PodConnect loads: an added person. A home is made, and stays, version 1 (__init__).
     VERSION = 2
 
-    _finishing = False  # the login is being saved: Spotify's code can be used only once
-    _alone: asyncio.Task | None = None  # saves it when no page asks for it
+    _saving: asyncio.Task[ConfigFlowResult] | None = None  # keeps the login; its answer is what the page is told
+    _calling: asyncio.Task[None] | None = None
 
     @staticmethod
     @callback
@@ -95,35 +96,49 @@ class PodConnectFlowHandler(config_entry_oauth2_flow.AbstractOAuth2FlowHandler, 
         return await super().async_step_user(user_input)
 
     async def async_step_auth(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        """The trip to Spotify; with the answer in hand the login is kept, also when nobody comes back to the page."""
+        """The trip to Spotify. Whoever says yes there has added the account: it is saved at once, whether the page is
+        there, asleep or closed. Home Assistant alone would wait for the page, and lose the login with it."""
+        if user_input is not None and self._saving is not None:  # A second trip: the first one's login is kept.
+            return self.async_external_step_done(next_step_id="creation")
         result = await super().async_step_auth(user_input)
-        if user_input is not None and self._alone is None:
-            self._alone = self.hass.async_create_background_task(
-                self._finish_alone(), "podconnect login", eager_start=False
-            )
+        if user_input is not None:
+            if "code" in user_input:
+                self._saving = self.hass.async_create_background_task(self._save(), "podconnect login")
+            if self._calling is None:
+                self._calling = self.hass.async_create_background_task(self._call_page(), "podconnect login page")
         return result
 
-    async def _finish_alone(self) -> ConfigFlowResult | None:
-        await asyncio.sleep(PAGE_S)
-        if self._finishing:
-            return None
-        with suppress(UnknownFlow):  # The page has finished it, or somebody closed it.
-            result = await self.hass.config_entries.flow.async_configure(self.flow_id)
-            if result["type"] is FlowResultType.ABORT and result["reason"] != "reauth_successful":
-                self.logger.warning("login event=not_saved reason=%s", result["reason"])
-            return result
-        return None
+    async def _save(self) -> ConfigFlowResult:
+        """Finish the login without the page; the dialog may be closed before or while this runs."""
+        try:
+            result = await super().async_step_creation()
+            if result["type"] is FlowResultType.CREATE_ENTRY:
+                result = await self.hass.config_entries.flow.async_finish_flow(self, result)
+        except AbortFlow as err:
+            result = self.async_abort(reason=err.reason)
+        if result["type"] is FlowResultType.CREATE_ENTRY:
+            result = self.async_abort(reason="account_saved")
+        elif result["reason"] != "reauth_successful":
+            self.logger.warning("login event=not_saved reason=%s", result["reason"])
+        await self.async_set_unique_id(None)  # Nothing is on its way any more: the same person can begin again.
+        return result
+
+    async def _call_page(self) -> None:
+        flows = self.hass.config_entries.flow
+        with suppress(UnknownFlow):  # The page has asked, or somebody closed it.
+            for _ in range(int(STAY_S // CALL_S)):
+                await asyncio.sleep(CALL_S)
+                flows.async_get(self.flow_id)
+                self.async_notify_flow_changed()
+            flows.async_abort(self.flow_id)
 
     async def async_step_creation(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        if self._finishing and self._alone is not None and asyncio.current_task() is not self._alone:
-            # The page came back while the login was being saved without it: it gets that answer.
-            await asyncio.wait({self._alone})
-            done = None if self._alone.cancelled() or self._alone.exception() else self._alone.result()
-            if done is not None and done["type"] is FlowResultType.CREATE_ENTRY:
-                return self.async_abort(reason="account_saved")
-            return self.async_abort(reason="already_in_progress" if done is None else done["reason"])
-        self._finishing = True
-        return await super().async_step_creation(user_input)
+        """The page asks how it went."""
+        return await (asyncio.shield(self._saving) if user_input is None else self.async_step_auth(user_input))
+
+    async def async_step_authorize_rejected(self, data: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """The page asks after a no; or somebody went to Spotify again."""
+        return await (super().async_step_authorize_rejected() if data is None else self.async_step_auth(data))
 
     async def async_oauth_create_entry(self, data: dict[str, Any]) -> ConfigFlowResult:
         """Create or update the entry, keyed on the Spotify account. An added person begins as a guest: which account
