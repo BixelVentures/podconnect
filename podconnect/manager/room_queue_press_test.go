@@ -363,6 +363,29 @@ func TestQueueAppendAndPressPushEachOtherOutHonestly(t *testing.T) {
 	}
 }
 
+// »Add to queue« while a next is on its way to the engine: the engine would refuse the queue it was chosen from, and the
+// caller could not know that nothing was added. It is refused before the engine is asked, and may be made again.
+func TestQueueAppendWaitsForARunningSkip(t *testing.T) {
+	e := newJumpEngine(t)
+	if e.read(t).Code != 200 {
+		t.Fatal("read")
+	}
+	id := preparedID(t, e.choose(t, "4"))
+	roomQueueStore.Lock()
+	roomQueueStore.Prepared.Append = true
+	roomQueueStore.Unlock()
+	roomControlOrder.gen.Add(1)
+	roomControlOrder.mu.Lock()
+	roomControlMoves()
+	time.AfterFunc(100*time.Millisecond, func() {
+		e.revision++
+		roomControlOrder.mu.Unlock()
+	})
+	if out := commitID(id); out.Code != 409 || !strings.Contains(out.Body.String(), "engine moved") || e.commits != 0 {
+		t.Fatalf("%d %s, sent %d", out.Code, out.Body.String(), e.commits)
+	}
+}
+
 // Six quick presses on next or previous reach the engine as six, one at a time, however slowly it loads each song.
 func TestSixQuickSkipsAreSentOnceEachInTurn(t *testing.T) {
 	for _, action := range []string{"next", "previous"} {

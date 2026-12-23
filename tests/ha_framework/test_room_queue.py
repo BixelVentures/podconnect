@@ -1051,6 +1051,17 @@ class RoomQueueFrameworkTests(RoomTransportFrameworkTests):
         self.assertEqual((await self.send(*await self.choose(3)))["outcome"], "accepted")
         self.assertEqual(self.jumped, [8, 3])
 
+    async def test_queue_shown_read_only_for_a_moment_still_names_the_passed_rows(self):
+        # Just after a jump the speaker may offer no jump: the row is still there, only not to be chosen this second.
+        self.living_queue()
+        self.queue_passed_offered = True
+        await self.send(*await self.choose(8))
+        state = self.queue_corrupt_state
+        self.queue_corrupt_state = lambda value: (state(value), value.update(route=None, actions=[]))
+        shown = await self.queue_read()
+        self.assertEqual((shown["ok"], shown["actions"]), (True, []))
+        self.assertEqual(shown["passed"], [f"{row:024x}" for row in range(7, 0, -1)])
+
     async def test_queue_passed_rows_must_be_other_rows(self):
         self.living_queue()
         state = self.queue_corrupt_state

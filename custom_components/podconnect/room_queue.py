@@ -715,7 +715,7 @@ class RoomQueue:
                 "expires_in_ms": int(remaining * 1000),
             },
             "items": items,
-            **({"passed": list(passed)} if passed and ACTION in value["actions"] and latest["status"] == "ready" else {}),
+            **({"passed": list(passed)} if passed else {}),
             **({"playing": playing} if playing is not None else {}),
             "returned_count": len(queue["items"]),
             "truncated": queue["truncated"],

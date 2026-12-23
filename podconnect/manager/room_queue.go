@@ -891,25 +891,27 @@ func roomQueueCommitHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithDeadline(r.Context(), prepared.Expires)
 	defer cancel()
-	if !prepared.Append { // Adding to the queue changes nothing that plays: it takes no place.
-		place, ok := prepared.takePlace()
+	var place healTicket
+	if !prepared.Append { // Adding to the queue changes nothing that plays: it takes no place, only its turn.
+		mine, ok := prepared.takePlace()
 		if !ok {
 			refuse(prepared.overtaken(prepared.Order))
 			return
 		}
-		if !waitRoomQueue(ctx, prepared.Expires, roomControlOrder.mu.TryLock) {
-			refuse("busy")
-			return
-		}
-		defer roomControlOrder.mu.Unlock()
-		if place.superseded() {
-			refuse(prepared.overtaken(uint64(place)))
-			return
-		}
-		if roomControlOrder.sent.Load() != prepared.Sent {
-			refuse("engine_moved")
-			return
-		}
+		place = mine
+	}
+	if !waitRoomQueue(ctx, prepared.Expires, roomControlOrder.mu.TryLock) {
+		refuse("busy")
+		return
+	}
+	defer roomControlOrder.mu.Unlock()
+	if !prepared.Append && place.superseded() {
+		refuse(prepared.overtaken(uint64(place)))
+		return
+	}
+	if roomControlOrder.sent.Load() != prepared.Sent {
+		refuse("engine_moved")
+		return
 	}
 	if !waitRoomQueue(ctx, prepared.Expires, acquireRoomQueue) {
 		refuse("busy")
