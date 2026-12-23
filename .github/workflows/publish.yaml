@@ -46,6 +46,10 @@ jobs:
     env:
       # A stalled cache download falls back to building instead of hanging.
       SEGMENT_DOWNLOAD_TIMEOUT_MINS: "3"
+      # A public package can never be made private again, so a private repository uses a new package name.
+      ADDON_IMAGE: ghcr.io/bixelventures/${{ matrix.arch }}-podconnect${{ github.event.repository.private && '-privat' || '' }}
+      # Build records are uploaded as artifacts, which a private repository pays for.
+      DOCKER_BUILD_RECORD_UPLOAD: "false"
     steps:
       - uses: actions/checkout@v4
         timeout-minutes: 3
@@ -65,6 +69,11 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: The private package is closed before code is uploaded
+        if: github.event.repository.private
+        timeout-minutes: 3
+        run: bash scripts/privat_pakke.sh "$ADDON_IMAGE"
+
       - name: Read add-on version
         id: ver
         timeout-minutes: 1
@@ -79,6 +88,7 @@ jobs:
         run: |
           for attempt in 1 2 3; do
             python3 scripts/native_image_promotion.py \
+              --image "$ADDON_IMAGE" \
               --arch '${{ matrix.arch }}' \
               --version '${{ steps.ver.outputs.version }}' \
               --output "$GITHUB_OUTPUT" && exit 0
@@ -93,13 +103,14 @@ jobs:
         timeout-minutes: 30
         with:
           context: ./podconnect
+          build-contexts: integration=./custom_components/podconnect
           file: ./podconnect/Dockerfile
           platforms: ${{ matrix.platform }}
           cache-from: type=gha,version=2,scope=podconnect-${{ matrix.arch }}
           push: true
           provenance: false
           sbom: false
-          tags: ghcr.io/bixelventures/${{ matrix.arch }}-podconnect:${{ steps.ver.outputs.version }}
+          tags: ${{ env.ADDON_IMAGE }}:${{ steps.ver.outputs.version }}
           labels: |
             io.bixelventures.podconnect.source-tree=${{ steps.promotion.outputs.source_tree }}
             io.bixelventures.podconnect.arch=${{ matrix.arch }}
@@ -117,6 +128,7 @@ jobs:
         continue-on-error: true
         with:
           context: ./podconnect
+          build-contexts: integration=./custom_components/podconnect
           file: ./podconnect/Dockerfile
           platforms: ${{ matrix.platform }}
           cache-from: type=gha,version=2,scope=podconnect-${{ matrix.arch }}
@@ -128,3 +140,29 @@ jobs:
           build-args: |
             BUILD_FROM=${{ matrix.base }}
             BUILD_ARCH=${{ matrix.arch }}
+
+  butik:
+    # The source repository is private: Home Assistant reads the new version in the small public repository that
+    # holds the old name (scripts/butik.py). It changes only after both images are in place.
+    if: github.ref == 'refs/heads/main' && github.event.repository.private
+    needs: [publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: BixelVentures/podconnect
+          token: ${{ secrets.BUTIK_NOEGLE }}
+          path: .butik
+      - name: Show the new version to Home Assistant
+        run: |
+          python3 scripts/butik.py .butik
+          cd .butik
+          git add --all
+          if git diff --cached --quiet; then echo "Already shown."; exit 0; fi
+          git -c user.name=BixelVentures -c user.email=noreply@github.com \
+            commit --quiet -m "$(sed -n 's/^version: //p' podconnect/config.yaml | tr -d '"')"
+          git push --quiet origin HEAD:main

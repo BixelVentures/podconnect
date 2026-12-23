@@ -13,4 +13,6 @@ for i in $(seq 1 30); do
   sleep 0.5
 done
 export HOME=/root
+# PodConnect Control in this image goes to Home Assistant beside the manager: it can neither delay nor stop it.
+(podconnect-manager integration &)
 exec podconnect-manager

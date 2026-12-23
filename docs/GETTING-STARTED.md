@@ -3,7 +3,8 @@
 PodConnect is **two parts**, installed once:
 
 1. **PodConnect Speakers** — a Home Assistant **add-on** (the audio engine + the speaker panel).
-2. **PodConnect Control** — a **HACS integration** (Spotify control + media_player entities).
+2. **PodConnect Control** — a Home Assistant **integration** that comes with Speakers
+   (Spotify control + media_player entities).
 
 You need: **Spotify Premium**, your HomePod(s) on the **same network** as HA, and (for Control) your
 own **Spotify developer app**.
@@ -27,9 +28,8 @@ Open the **PodConnect Speakers** panel:
 - **⏏ Release HomePod** frees a HomePod for other AirPlay apps (Mofibo, Apple Music); **⏹ Stop music**
   stops whatever's playing regardless of account.
 
-## 3. Install Control (Spotify) via HACS
-1. **HACS → ⋮ → Custom repositories** → add the repo (type **Integration**) → install
-   **PodConnect Control** → restart HA.
+## 3. Set up Control (Spotify)
+1. Speakers puts **PodConnect Control** into Home Assistant when it starts → restart HA when the notification asks.
 2. **Settings → Devices & Services → Add Integration → PodConnect Control** → enter your Spotify
    **Client ID/Secret** (your developer app) and sign in.
 3. You get a `media_player` per Spotify Connect device, plus **search / browse / shuffle / repeat**.
@@ -60,7 +60,7 @@ removed: [`MULTI-ACCOUNT.md`](MULTI-ACCOUNT.md).)
 
 ## Updating
 - **Speakers:** the Add-on Store shows **Update** when a new version ships. No reconfig.
-- **Control:** HACS shows **Update** on each release.
+- **Control:** comes with Speakers. After an update a notification asks for a Home Assistant restart.
 
 ## More
 Install detail: [`../podconnect/DOCS.md`](../podconnect/DOCS.md) · Test checklist:

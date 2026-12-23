@@ -22,6 +22,11 @@ panel_title: "PodConnect Speakers"
 map:
   - type: addon_config
     read_only: false
+  # At start the add-on puts its own matching integration into custom_components/podconnect
+  # (manager/integration_install.go) and touches nothing else there.
+  - type: homeassistant_config
+    read_only: false
+homeassistant_api: true   # only to show "restart Home Assistant to finish the update"
 options:
   # Radio is a plain DR stream on its own player. Last command wins: a radio start takes the
   # chosen speaker, and any Spotify command for that speaker stops the radio.

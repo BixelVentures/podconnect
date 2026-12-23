@@ -1543,6 +1543,9 @@ func startRoomBridge(room *Room) {
 }
 
 func main() {
+	if integrationCommand(os.Args[1:]) {
+		return
+	}
 	signals, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 	store = newRoomStore()

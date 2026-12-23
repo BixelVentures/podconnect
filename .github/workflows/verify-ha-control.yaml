@@ -69,7 +69,8 @@ jobs:
   publish-control:
     timeout-minutes: 5
     needs: [boundary-tests, framework-tests]
-    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.boundary-tests.result == 'success' && needs.framework-tests.result == 'success'
+    # HACS cannot read a private repository, so there is nothing to publish to there.
+    if: ${{ !github.event.repository.private && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.boundary-tests.result == 'success' && needs.framework-tests.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

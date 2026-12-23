@@ -113,9 +113,8 @@ config are saved, so speakers stay paired across restarts.
 
 ## Troubleshooting
 
-- **Install can't pull the image** → the GHCR package must be **public**:
-  github.com/BixelVentures → **Packages** → `aarch64-podconnect` → **Package settings** →
-  **Change visibility → Public**.
+- **Install or update can't pull the image** → the image is private: **Settings → Apps → App store → ⋮ →
+  Registry credentials** must hold `ghcr.io` with a valid GitHub token (classic, only `read:packages`).
 - **HomePod not in the panel's scan** → on a different network/VLAN than the Green, or AirPlay access
   isn't "Anyone on the Same Network" (Apple Home app).
 - **Speaker missing in Spotify** → add-on started? Spotify Premium? Same network? Check the Log.
