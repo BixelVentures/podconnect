@@ -351,6 +351,34 @@ def resolved_context(candidate, value):
     return projected
 
 
+def project_context(uri, value):
+    """One playlist's or album's name, maker and picture. What Spotify does not say is null, never invented."""
+    kind = uri.split(":")[1]
+    found = resolved_context(
+        {"type": kind, "uri": uri, "played_at": None, "play_count": 0}, value
+    )
+    if found is None:
+        raise _malformed("context")
+    if kind == "album":
+        byline = _artist_text(value.get("artists"))
+    else:
+        maker = value.get("owner")
+        byline = maker.get("display_name") if isinstance(maker, dict) else None
+    artwork = found.get("artwork")
+    return _bounded(
+        {
+            "ok": True,
+            "item": {
+                "uri": found["uri"],
+                "type": kind,
+                "name": found["name"],
+                "byline": byline if _name(byline, 512) and byline.strip() else None,
+                "image": artwork["url"] if artwork else None,
+            },
+        }
+    )
+
+
 def project_recent_contexts(contexts, account, epoch, limit, scanned, dropped):
     return _bounded(
         {
@@ -524,6 +552,20 @@ def register_library_shelves(hass, library_owner):
         )
         return project_collection_tracks(raw, account, epoch, uri, offset, limit)
 
+    async def get_context(call):
+        account, uri = (call.data[k] for k in ("config_entry_id", "uri"))
+        owner, _epoch, check, send = _owner_scope(
+            hass, library_owner, account, "Context"
+        )
+        _, kind, identifier = uri.split(":")
+        path, params, max_bytes = _RESOLVE[kind]
+        if kind == "playlist":
+            params = {"fields": params["fields"] + ",owner(display_name)"}
+        raw = await _read(
+            owner, check, send, "context", path + identifier, params, max_bytes
+        )
+        return project_context(uri, raw)
+
     async def saved_shows(call):
         account, limit = (call.data[k] for k in ("config_entry_id", "limit"))
         owner, epoch, check, send = _owner_scope(
@@ -593,6 +635,13 @@ def register_library_shelves(hass, library_owner):
                 vol.Required("uri"): _collection_uri,
                 vol.Optional("offset", default=0): _collection_offset,
                 shelf_limit: _limit(SHELF_MAX_LIMIT),
+            },
+        ),
+        "get_context": (
+            get_context,
+            {
+                vol.Required("config_entry_id"): account_field,
+                vol.Required("uri"): _collection_uri,
             },
         ),
         "saved_shows": (

@@ -1427,6 +1427,10 @@ type roomInfo struct {
 	Source      string                 `json:"source"`          // "spotify", "radio" or ""
 	State       string                 `json:"state"`           // "playing", "paused", "connecting" or "idle"
 	Track       *roomTrack             `json:"track,omitempty"` // the Spotify item on this room
+	// ContextURI is the playlist or album Track comes from; ContextAutoplay: it is Spotify's own choice after a list.
+	// Neither is set when that is not known.
+	ContextURI      string `json:"context_uri,omitempty"`
+	ContextAutoplay bool   `json:"context_autoplay,omitempty"`
 	// The engine answered but there is no unique AirPlay 2 output for the bound id.
 	OutputMissing bool `json:"output_missing,omitempty"`
 	// AccountSHA256 is the sha256 of the Spotify engine's logged-in canonical username, set only

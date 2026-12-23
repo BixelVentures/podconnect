@@ -213,6 +213,16 @@ def context(value, target, args, *, action, prepared=False):
     )
 
 
+def _origin(row, autoplay, context):
+    """Where one row of the queue comes from: somebody queued it, Spotify chose it, or the list that plays."""
+    list_uri, autoplay_plays = context
+    if row["queued"]:
+        return "queued"
+    if autoplay_plays or row["id"] in (autoplay or {}).get("display_ids", {}):
+        return "autoplay"
+    return "context" if list_uri is not None else None
+
+
 def _fingerprint(request):
     return hashlib.sha256(
         json.dumps(request, sort_keys=True, allow_nan=False).encode()
@@ -403,6 +413,15 @@ class RoomQueue:
             "homepod_id": homepod,
         }
 
+    def _context(self, hass, entry, room):
+        """(the list the room plays, or None; whether Spotify itself chooses the songs), from Speakers' room row."""
+        from .speaker_rules import own_context, room_row
+
+        if not getattr(self.commands.data.rooms, "last_update_success", False):
+            return None, False  # Speakers' last answer may be an earlier list's.
+        config = hass.config_entries.async_get_entry(entry)
+        return own_context(config, room_row(config, room))
+
     def _fresh(self, hass, request, scope):
         from .commands import CommandRejected
 
@@ -447,6 +466,7 @@ class RoomQueue:
             for key in [k for k, v in self.observations.items() if v["deadline"] <= now]:
                 del self.observations[key]
             started = time.monotonic()
+            context_before = self._context(hass, entry, room)
             reason = "speakers_unavailable"
             # Autoplay previews and old readers keep their read/jump-only contract.
             edit = queue_edit and not autoplay_preview
@@ -617,8 +637,13 @@ class RoomQueue:
                     else None
                 )
                 metadata[uri] = {"name": name, "artists": [artist], "artwork": artwork}
+        # Another list started during the read: the rows are of one of them, and it is not known which.
+        context = self._context(hass, entry, room)
+        if context != context_before:
+            context = (None, False)
         items = []
         for row in queue["items"]:
+            origin = _origin(row, autoplay, context)
             label = metadata.get(row["uri"], {})
             name = label.get("name")
             metadata_known = isinstance(name, str) and 1 <= len(name) <= 256 and bool(name.strip())
@@ -640,6 +665,7 @@ class RoomQueue:
                     "metadata_known": metadata_known,
                     "artist": artist,
                     "artwork": artwork["url"] if artwork else None,
+                    **({"origin": origin} if origin is not None else {}),
                 }
             )
         # Account metadata can label an existing Native occurrence, but it
@@ -667,6 +693,7 @@ class RoomQueue:
             },
             "schema": "podconnect.room_queue_controls.v1",
             **({"autoplay": copy.deepcopy(autoplay)} if autoplay is not None else {}),
+            **({"context": {"uri": context[0], "type": context[0].split(":")[1]}} if context[0] is not None else {}),
             "purpose": PURPOSE,
             "native": copy.deepcopy(value["native"]),
             "route": copy.deepcopy(value["route"]),

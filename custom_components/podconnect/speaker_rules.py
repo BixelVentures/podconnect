@@ -302,6 +302,20 @@ def row_account(entry, row: dict | None) -> str:
     return "unknown" if account == "other" and of_the_home(entry, row["account_sha256"]) else account
 
 
+_LIST = re.compile(r"spotify:(playlist|album):[A-Za-z0-9]{22}")
+
+
+def own_context(entry, row: dict | None) -> tuple[str | None, bool]:
+    """Where our own account's song in this room comes from, as Speakers says: its playlist or album, or that Spotify
+    chose it itself after a list. ``(None, False)`` when that is not known (also with an older Speakers)."""
+    if row is None or row.get("source") != "spotify" or row_account(entry, row) != "own":
+        return None, False
+    uri = row.get("context_uri")
+    if isinstance(uri, str) and _LIST.fullmatch(uri):
+        return uri, False
+    return None, row.get("context_autoplay") is True
+
+
 def room_account_of(entry, room_id: str | None) -> str:
     return row_account(entry, room_row(entry, room_id))
 

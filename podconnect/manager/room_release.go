@@ -375,6 +375,9 @@ func roomRows(r *http.Request, includeRelease bool) []roomInfo {
 			if info.Source == "spotify" {
 				info.Track = track
 				info.AccountSHA256 = gl.accountSHA
+				if track != nil && live != nil {
+					info.ContextURI, info.ContextAutoplay = live.live.shownContext(gl)
+				}
 			}
 		}
 		if info.Source == "radio" {

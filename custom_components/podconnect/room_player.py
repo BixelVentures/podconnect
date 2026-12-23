@@ -33,7 +33,7 @@ from .accounts import account_id, library_api
 from .api import ProfileRefused, SpotifyApiError
 from .const import DOMAIN, LOGGER
 from .reasons import NOT_SENT, explain, may_have_acted
-from .speaker_rules import enforce, room_account, row_account
+from .speaker_rules import enforce, own_context, room_account, row_account
 from .speakers import SpeakersError
 
 _LOGGER = logging.getLogger(__name__)
@@ -463,6 +463,9 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
             keys = ("uri", "title", "artists", "position_ms", "duration_ms", "artwork_url")
             track = hint["track"]
             attributes["podconnect_interrupted"] = {"id": hint["id"], **{k: track[k] for k in keys if k in track}}
+        context, _ = own_context(self._entry, row)
+        if context is not None:
+            attributes["podconnect_context"] = context
         return {
             **attributes,
             "podconnect_source": row.get("source") or None,
