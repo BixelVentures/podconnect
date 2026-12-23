@@ -17,6 +17,7 @@ from homeassistant.util import dt as dt_util
 from .accounts import account_id
 from .artwork import validate_spotify_artwork
 from .observations import PLAYBACK_MAX_AGE_S, QUEUE_CACHE_S, current
+from .reasons import may_have_acted
 from .room_transport import _NATIVE, valid_identity
 from .speakers import SpeakersError
 
@@ -234,6 +235,7 @@ class RoomQueue:
         self.commands = commands
         self.observations = {}
         self.preparations = {}
+        self._aside = {}  # prepare_id -> why an unused preparation no longer counts
         self._queue_read_log_after = {}
         self._metadata_task = None
         self._engine = None
@@ -250,7 +252,8 @@ class RoomQueue:
 
         commands = self.commands
         try:
-            return commands.controls(entry, target, for_command=for_command)
+            # A press right after another one waits neither for Spotify's own reading nor for that one to finish.
+            return commands.controls(entry, target, for_command=for_command, room_queue=True)
         except CommandRejected as exc:
             kind = str(exc)
             if kind == "target_not_current":
@@ -262,7 +265,7 @@ class RoomQueue:
         if not commands._refresh_owner_current(hass, entry):
             raise CommandRejected("owner_replaced")
         capacity = for_command or commands.command_sequence < 2**53 - 1
-        ready = capacity and (for_command or not commands.busy)
+        ready = capacity
         return {
             "ok": True,
             "schema": "podconnect.controls.v1",
@@ -712,7 +715,7 @@ class RoomQueue:
         }
 
     async def prepare(self, hass, request):
-        from .commands import CommandRejected
+        from .commands import ROOM_QUEUE_TURN_S, CommandRejected
 
         rejected = {
             "ok": False,
@@ -739,6 +742,8 @@ class RoomQueue:
             return rejected
 
         try:
+            if not await commands.idle(ROOM_QUEUE_TURN_S):
+                return reject("control_busy", logging.INFO)
             ctx = {
                 k: request[k]
                 for k in ("room_id", "homepod_id", "native", "route", "purpose")
@@ -757,7 +762,6 @@ class RoomQueue:
                     request["request_id"] != f"{request['owner_epoch']}:{sequence}",
                     "request_id_invalid",
                 ),
-                (commands.busy, "control_busy"),
                 (len(self.preparations) >= 64, "preparations_full"),
             )
             if reason:
@@ -799,6 +803,13 @@ class RoomQueue:
             staged = await commands.data.speakers.prepare_room_queue(
                 scope, ctx["native"], ctx["route"], request["args"]
             )
+            # Speakers and the engine hold one preparation: this one took the place of any unused older one.
+            for prepare_id, old in self.preparations.items():
+                jumps = action == ACTION and old["request"]["action"] == ACTION
+                self._aside[prepare_id] = "room_queue_superseded" if jumps else "room_queue_not_sent"
+            self.preparations = {}
+            while len(self._aside) > 64:
+                del self._aside[next(iter(self._aside))]
             stage = "fresh_after_speakers"
             self._fresh(hass, request, scope)
             keys = {
@@ -886,8 +897,12 @@ class RoomQueue:
             if active:
                 commands.busy = False
 
+    def put_aside(self, prepare_id):
+        """Why a preparation that a newer one replaced must not be sent, or None."""
+        return self._aside.get(prepare_id)
+
     async def commit(self, hass, request, ctx, guard, sending):
-        from .commands import CommandRejected
+        from .commands import CommandNotSent, CommandRejected
 
         record = self.preparations.pop(ctx["prepare_id"], None)
         original = {**request, **{k: v for k, v in ctx.items() if k != "prepare_id"}}
@@ -913,7 +928,15 @@ class RoomQueue:
         self._fresh(hass, request, record["scope"])
         guard()
         sending()
-        ack = await self.commands.data.speakers.commit_room_queue(ctx["prepare_id"])
+        try:
+            ack = await self.commands.data.speakers.commit_room_queue(ctx["prepare_id"])
+        except SpeakersError as err:
+            if may_have_acted(err):
+                raise
+            jump = request["action"] == ACTION
+            raise CommandNotSent(
+                "room_queue_superseded" if jump and err.reason == "superseded" else "room_queue_not_sent"
+            ) from err
         keys = {
             "schema",
             "ok",

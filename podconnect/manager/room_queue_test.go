@@ -59,7 +59,7 @@ func newRoomQueueFixture(t *testing.T) *roomQueueFixture {
 	roomTransportStore.Busy = false
 	roomTransportStore.Unlock()
 	roomQueueStore.Lock()
-	roomQueueStore.Read = nil
+	roomQueueStore.Read, roomQueueStore.Earlier = nil, nil
 	roomQueueStore.Prepared = nil
 	roomQueueStore.Unlock()
 	t.Cleanup(func() {
@@ -68,8 +68,8 @@ func newRoomQueueFixture(t *testing.T) *roomQueueFixture {
 		roomTransportStore.Busy = oldTransportBusy
 		roomTransportStore.Unlock()
 		roomQueueStore.Lock()
-		roomQueueStore.Read = nil
-		roomQueueStore.Prepared = nil
+		roomQueueStore.Read, roomQueueStore.Earlier = nil, nil
+		roomQueueStore.Prepared, roomQueueStore.Replaced = nil, ""
 		roomQueueStore.Unlock()
 	})
 	roomQueueClaim = func(room, target string) (startClaim, bool) {
@@ -347,7 +347,10 @@ func TestRoomQueueRefreshCannotErasePreparedCommit(t *testing.T) {
 		t.Fatal("refresh erased prepared selection", committed.Code, committed.Body.String())
 	}
 }
-func TestRoomQueueNewReadCannotReplaceUnconsumedPreparation(t *testing.T) {
+
+// A read alone leaves an unused preparation in place; the newest press replaces it (it used to block every press
+// until it expired, which lost the second of two quick presses).
+func TestRoomQueueOnlyANewChoiceReplacesAnUnusedPreparation(t *testing.T) {
 	f := newRoomQueueFixture(t)
 	if f.read(t).Code != 200 || f.prepare(t, strings.Repeat("2", 24)).Code != 200 {
 		t.Fatal("prepare")
@@ -355,11 +358,17 @@ func TestRoomQueueNewReadCannotReplaceUnconsumedPreparation(t *testing.T) {
 	if refreshed := f.read(t); refreshed.Code != 200 {
 		t.Fatal("observational refresh", refreshed.Code)
 	}
-	if next := f.prepare(t, strings.Repeat("2", 24)); next.Code != 409 {
-		t.Fatal("new staging replaced unconsumed preparation", next.Code)
+	roomQueueStore.Lock()
+	kept := roomQueueStore.Prepared
+	roomQueueStore.Unlock()
+	if kept == nil {
+		t.Fatal("a read put the preparation aside")
+	}
+	if next := f.prepare(t, strings.Repeat("2", 24)); next.Code != 200 {
+		t.Fatal("the newest press was refused", next.Code)
 	}
 	if committed := roomQueueCommit(t); committed.Code != 200 || !strings.Contains(committed.Body.String(), `"outcome":"accepted"`) {
-		t.Fatal("original preparation lost", committed.Code, committed.Body.String())
+		t.Fatal("the newest press was lost", committed.Code, committed.Body.String())
 	}
 }
 func TestRoomQueuePrepareBoundsReportedLifetimeByCLease(t *testing.T) {
@@ -601,14 +610,14 @@ func TestRoomQueuePrepareRejectionNamesFirstFailedCheck(t *testing.T) {
 	if f.read(t).Code != 200 || f.prepare(t, strings.Repeat("2", 24)).Code != 200 {
 		t.Fatal("prepare")
 	}
-	if f.read(t).Code != 200 || f.prepare(t, strings.Repeat("2", 24)).Code != 409 {
-		t.Fatal("second preparation admitted")
+	if f.read(t).Code != 200 || f.prepare(t, strings.Repeat("2", 24)).Code != 200 {
+		t.Fatal("second preparation refused")
 	}
 	logged := out.String()
 	for _, want := range []string{
 		"room_queue_prepare event=rejected stage=no_current_read status=409",
 		"room_queue_prepare event=rejected stage=selection_not_in_read status=409",
-		"room_queue_prepare event=rejected stage=unconsumed_preparation status=409",
+		"room_queue_prepare event=superseded reason=newer_choice",
 	} {
 		if !strings.Contains(logged, want) {
 			t.Fatalf("missing %q in %q", want, logged)

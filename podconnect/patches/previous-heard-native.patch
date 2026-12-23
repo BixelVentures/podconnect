@@ -1,0 +1,276 @@
+diff --git a/tracks/heard.go b/tracks/heard.go
+new file mode 100644
+index 0000000..96988b3
+--- /dev/null
++++ b/tracks/heard.go
+@@ -0,0 +1,52 @@
++package tracks
++
++import (
++	"slices"
++
++	connectpb "github.com/devgianlu/go-librespot/proto/spotify/connectstate"
++	"google.golang.org/protobuf/proto"
++)
++
++const maxHeard = 100
++
++// heardSong is one song this list has played: the place in the context, and the song somebody added when that was it.
++// The place is the context's own, so shuffling does not move it.
++type heardSong struct {
++	page, item int
++	added      *connectpb.ContextTrack
++}
++
++// leave remembers the playing song before the list goes on to another one.
++func (tl *List) leave() {
++	if tl.tracks == nil || tl.tracks.pos < 0 {
++		return
++	}
++	here := tl.tracks.get()
++	song := heardSong{page: here.pageIdx, item: here.itemIdx}
++	if tl.playingQueue {
++		song.added = tl.queue[0]
++	}
++	// A prepared copy shares the earlier songs with the list it was made from: never write into them.
++	tl.heard = append(slices.Clone(tl.heard[max(0, len(tl.heard)-maxHeard+1):]), song)
++}
++
++// backToHeard goes to the song heard before this one. What played stays next when somebody added it.
++func (tl *List) backToHeard() bool {
++	for len(tl.heard) > 0 {
++		song := tl.heard[len(tl.heard)-1]
++		tl.heard = tl.heard[:len(tl.heard)-1]
++		at := slices.IndexFunc(tl.tracks.list, func(row pagedListItem[*connectpb.ContextTrack]) bool {
++			return row.pageIdx == song.page && row.itemIdx == song.item
++		})
++		if at < 0 {
++			continue // The list was read again and does not hold it any more.
++		}
++		tl.tracks.pos = at
++		tl.playingQueue = song.added != nil
++		if song.added != nil {
++			tl.queue = append([]*connectpb.ContextTrack{proto.Clone(song.added).(*connectpb.ContextTrack)}, tl.queue...)
++		}
++		return true
++	}
++	return false
++}
+diff --git a/tracks/heard_test.go b/tracks/heard_test.go
+new file mode 100644
+index 0000000..39cf3b7
+--- /dev/null
++++ b/tracks/heard_test.go
+@@ -0,0 +1,140 @@
++package tracks
++
++import (
++	"context"
++	"fmt"
++	"strings"
++	"testing"
++
++	librespot "github.com/devgianlu/go-librespot"
++	connectpb "github.com/devgianlu/go-librespot/proto/spotify/connectstate"
++)
++
++func namedURI(name string) string {
++	return "spotify:track:" + strings.Repeat("0", 22-len(name)) + name
++}
++
++// heardList plays the first of the named songs; the same name twice is the same song twice.
++func heardList(t *testing.T, names string) *List {
++	t.Helper()
++	return openedList(t, names, "c0")
++}
++
++// openedList starts a context the way every start does: one seek to the chosen row.
++func openedList(t *testing.T, names, uid string) *List {
++	t.Helper()
++	rows := []*connectpb.ContextTrack{}
++	for i, name := range strings.Split(names, "") {
++		rows = append(rows, &connectpb.ContextTrack{Uri: namedURI(name), Uid: fmt.Sprintf("c%d", i)})
++	}
++	tl, err := NewTrackListFromContext(context.Background(), &librespot.NullLogger{}, nil, &connectpb.Context{Uri: "spotify:playlist:0000000000000000000000", Pages: []*connectpb.ContextPage{{Tracks: rows}}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := tl.TrySeek(context.Background(), func(track *connectpb.ContextTrack) bool { return track.Uid == uid }); err != nil {
++		t.Fatal(err)
++	}
++	return tl
++}
++
++// playing: the song, then the queue; a song somebody added has a star.
++func playing(t *testing.T, tl *List) string {
++	t.Helper()
++	name := func(uri string) string { return strings.TrimLeft(strings.TrimPrefix(uri, "spotify:track:"), "0") }
++	observed, err := tl.ObserveUpcoming(context.Background())
++	if err != nil {
++		t.Fatal(err)
++	}
++	out := name(tl.CurrentTrack().Uri) + ":"
++	for _, item := range observed.Items {
++		out += name(item.URI)
++		if item.Queued {
++			out += "*"
++		}
++	}
++	return out
++}
++
++// press: > next, < previous, + adds X, Y, Z, 1-9 jumps to that row, s and u shuffle and unshuffle.
++func press(t *testing.T, tl *List, keys string) *List {
++	t.Helper()
++	ctx, added := context.Background(), 0
++	for _, key := range keys {
++		var err error
++		switch {
++		case key == '>':
++			tl, err = tl.PrepareTransport(ctx, false, 0)
++		case key == '<':
++			tl, err = tl.PrepareTransport(ctx, true, 500)
++		case key == '+':
++			tl.AddToQueue(&connectpb.ContextTrack{Uri: namedURI(string(rune('X' + added))), Uid: fmt.Sprintf("q%d", added)})
++			added++
++		case key == 's' || key == 'u':
++			err = tl.ToggleShuffle(ctx, key == 's')
++		default:
++			tl, err = tl.PrepareQueueOccurrence(ctx, tl.TransportRevision(), int(key-'1'))
++		}
++		if err != nil {
++			t.Fatalf("%q at %q: %v", keys, key, err)
++		}
++	}
++	return tl
++}
++
++// Previous is the song last heard: also after a jump, and to or from a song somebody added.
++func TestPreviousIsTheSongLastHeard(t *testing.T) {
++	for _, test := range []struct{ name, songs, keys, want string }{
++		{"next and back", "ABCDEFGH", ">>>>>><<<<<<", "A:BCDEFGH"},
++		{"six back after six next", "ABCDEFGHIJ", ">>>>>><<<", "D:EFGHIJ"},
++		{"after a jump", "ABCDEFGH", "3<", "A:BCDEFGH"},
++		{"after two jumps", "ABCDEFGH", "32<<", "A:BCDEFGH"},
++		{"next after going back", "ABCDEFGH", "3<><<", "A:BCDEFGH"},
++		{"from an added song", "ABCDE", ">+><", "B:X*CDE"},
++		{"and on again", "ABCDE", ">+><>>", "C:DE"},
++		{"back to an added song", "ABCDE", "+>><", "X:BCDE"},
++		{"back past an added song", "ABCDE", "+>><<", "A:X*BCDE"},
++		{"added songs keep their order", "ABCDE", "++>><<", "A:X*Y*BCDE"},
++		{"the same song twice", "AABBC", ">>><<", "A:BBC"},
++		{"nothing heard before", "ABC", "<<<", "A:BC"},
++		{"back after shuffle and its end", "ABCDEFGH", ">>>su<<<", "A:BCDEFGH"},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			if got := playing(t, press(t, heardList(t, test.songs), test.keys)); got != test.want {
++				t.Fatalf("%s %s: got %s, want %s", test.songs, test.keys, got, test.want)
++			}
++		})
++	}
++}
++
++// A list that was opened in the middle has heard nothing before it: previous is then the row above, as before.
++func TestPreviousWithoutHistoryFollowsTheList(t *testing.T) {
++	tl := openedList(t, "ABCDE", "c3")
++	if got := playing(t, press(t, tl, "<<")); got != "B:CDE" {
++		t.Fatal(got)
++	}
++}
++
++// While shuffled, back still gives the songs that were heard, in turn.
++func TestPreviousWhileShuffledGivesWhatWasHeard(t *testing.T) {
++	tl := press(t, heardList(t, "ABCDEFGH"), "s")
++	heard := []string{}
++	for i := 0; i < 5; i++ {
++		heard = append(heard, tl.CurrentTrack().Uri)
++		tl = press(t, tl, ">")
++	}
++	for i := len(heard) - 1; i >= 0; i-- {
++		if tl = press(t, tl, "<"); tl.CurrentTrack().Uri != heard[i] {
++			t.Fatalf("step %d went to another song", i)
++		}
++	}
++}
++
++// A preparation that is never sent changes nothing in what previous gives.
++func TestPreparedPressLeavesHistoryAlone(t *testing.T) {
++	tl := press(t, heardList(t, "ABCDE"), ">>")
++	_ = press(t, tl, "1")
++	_ = press(t, tl, "<<")
++	if got := playing(t, press(t, tl, "<<")); got != "A:BCDE" {
++		t.Fatal(got)
++	}
++}
+diff --git a/tracks/queue_occurrence.go b/tracks/queue_occurrence.go
+index fe51e22..3a4cb4a 100644
+--- a/tracks/queue_occurrence.go
++++ b/tracks/queue_occurrence.go
+@@ -139,6 +139,7 @@ func (tl *List) SelectUpcoming(ctx context.Context, revision uint64, position in
+ 			return err
+ 		}
+ 		tl.invalidateQueueObservation()
++		tl.leave()
+ 		tl.queue = tl.queue[start+position:]
+ 		tl.playingQueue = true
+ 		return nil
+@@ -155,6 +156,7 @@ func (tl *List) SelectUpcoming(ctx context.Context, revision uint64, position in
+ 		return err
+ 	}
+ 	tl.invalidateQueueObservation()
++	tl.leave()
+ 	tl.tracks.move(iter)
+ 	tl.queue = nil
+ 	tl.playingQueue = false
+diff --git a/tracks/tracks.go b/tracks/tracks.go
+index fa22065..3b83138 100644
+--- a/tracks/tracks.go
++++ b/tracks/tracks.go
+@@ -30,6 +30,8 @@ type List struct {
+ 
+ 	playingQueue bool
+ 	queue        []*connectpb.ContextTrack
++
++	heard []heardSong // what this list played before the current song, oldest first
+ }
+ 
+ func NewTrackListFromContext(ctx context.Context, log_ librespot.Logger, sp *spclient.Spclient, spotCtx *connectpb.Context) (_ *List, err error) {
+@@ -51,6 +53,7 @@ func (tl *List) Metadata() map[string]string {
+ }
+ 
+ func (tl *List) TrySeek(ctx context.Context, f func(track *connectpb.ContextTrack) bool) error {
++	tl.leave()
+ 	if err := tl.Seek(ctx, f); err != nil {
+ 		tl.log.WithError(err).Warnf("failed seeking to track in context %s", tl.ctx.Uri())
+ 
+@@ -286,6 +289,8 @@ func (tl *List) GoNext(ctx context.Context) bool {
+ // GoNextWithError keeps exhaustion distinct from a failed page read.
+ func (tl *List) GoNextWithError(ctx context.Context) (bool, error) {
+ 	tl.invalidateQueueObservation()
++	heard := tl.heard
++	tl.leave() // Also at the end of the list: the caller goes to its start.
+ 	if tl.playingQueue {
+ 		tl.queue = tl.queue[1:]
+ 	}
+@@ -304,6 +309,7 @@ func (tl *List) GoNextWithError(ctx context.Context) (bool, error) {
+ 	}
+ 
+ 	if err := iter.error(); err != nil {
++		tl.heard = heard
+ 		return false, err
+ 	}
+ 
+@@ -312,8 +318,13 @@ func (tl *List) GoNextWithError(ctx context.Context) (bool, error) {
+ 
+ func (tl *List) GoPrev() bool {
+ 	tl.invalidateQueueObservation()
++	if tl.backToHeard() {
++		return true
++	}
+ 	if tl.playingQueue {
++		// The added song was the first one heard here: the song before it is where the list stands.
+ 		tl.playingQueue = false
++		return true
+ 	}
+ 
+ 	iter := tl.tracks.iterHere()

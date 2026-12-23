@@ -1,0 +1,398 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// jumpEngine stands in for the engine and OwnTone behind the room queue: rows, a revision every jump moves, only its
+// latest preparation, a load that takes time, and a refusal of every selection made before the engine moved.
+type jumpEngine struct {
+	*roomQueueFixture
+	rows     []string // the last digit of each row's id
+	playing  string
+	revision uint64
+	offer    string // the one preparation the engine holds: "<n>:<row>"
+	prepared int
+	load     time.Duration
+	commits  int
+}
+
+func rowID(row string) string { return strings.Repeat(row, 24) }
+
+func newJumpEngine(t *testing.T) *jumpEngine {
+	e := &jumpEngine{roomQueueFixture: newRoomQueueFixture(t), rows: strings.Split("23456789", ""), playing: "1", revision: 7}
+	rpc := roomQueueRPC
+	roomQueueRPC = func(ctx context.Context, base, method, path string, body []byte, autoplay bool) ([]byte, error) {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		switch {
+		case strings.HasPrefix(path, "/player/room_transport/bound-queue?"):
+			state := nativeRoomQueueState{Schema: "podconnect.native_room_queue_state.v1", Ready: true, Purpose: roomQueuePurpose, Owner: e.Owner,
+				Observation: fmt.Sprintf("%032x", e.revision), Revision: e.revision, Expires: 10000, Items: []queueNativeItem{}, Writer: e.Writer}
+			for i, row := range e.rows {
+				state.Items = append(state.Items, queueNativeItem{rowID(row), i, "spotify:track:AAAAAAAAAAAAAAAAAAAAA" + row, false})
+			}
+			return json.Marshal(state)
+		case path == "/player/room_transport/bound-prepare":
+			var request struct {
+				Queue queueSelection `json:"queue"`
+			}
+			_ = json.Unmarshal(body, &request)
+			if request.Queue.Revision != e.revision {
+				return nil, fmt.Errorf("the engine moved")
+			}
+			e.prepared++
+			e.offer = fmt.Sprintf("%032x", e.prepared) + ":" + request.Queue.Occurrence[:1]
+			e.LastSelection = request.Queue
+			return json.Marshal(nativeRoomQueuePrepare{"podconnect.native_room_queue_prepare.v1", roomQueuePurpose, e.offer[:32], e.Owner, fmt.Sprint(e.prepared), "queue", 0, strings.Repeat("c", 64), 5000, request.Queue, e.Writer})
+		case path == "/api/outputs/42/transport/bound-prepare":
+			return json.Marshal(outputRoomQueuePrepare{"podconnect.output_queue_prepare.v1", true, roomQueuePurpose, strings.Repeat("d", 32), e.Route, e.Owner, fmt.Sprint(e.prepared), e.offer[:32], strings.Repeat("c", 64), e.LastSelection, e.Writer, 10000})
+		case path == "/player/room_transport/bound-commit":
+			var request struct {
+				PrepareID string `json:"prepare_id"`
+			}
+			_ = json.Unmarshal(body, &request)
+			e.commits++
+			time.Sleep(e.load)
+			if !strings.HasPrefix(e.offer, request.PrepareID+":") || e.LastSelection.Revision != e.revision {
+				return nil, fmt.Errorf("the engine answered 409")
+			}
+			row := e.offer[33:]
+			e.offer = ""
+			for i, candidate := range e.rows {
+				if candidate == row {
+					e.playing, e.rows = row, e.rows[i+1:]
+					break
+				}
+			}
+			e.revision++
+			return json.Marshal(map[string]any{"schema": "podconnect.native_room_queue_commit.v1", "accepted_native": true, "purpose": roomQueuePurpose, "prepare_id": request.PrepareID, "observation_id": e.LastSelection.Observation, "occurrence_id": e.LastSelection.Occurrence, "queue_revision": e.LastSelection.Revision, "native_owner": e.Owner, "native_revision": fmt.Sprint(e.prepared), "args_digest": strings.Repeat("c", 64), "physical_result_verified": false})
+		}
+		return rpc(ctx, base, method, path, body, autoplay)
+	}
+	return e
+}
+
+func (e *jumpEngine) choose(t *testing.T, row string) *httptest.ResponseRecorder {
+	t.Helper()
+	return e.prepareSelection(t, queueSelection{fmt.Sprintf("%032x", e.revision), "session", e.revision, rowID(row)})
+}
+
+func preparedID(t *testing.T, out *httptest.ResponseRecorder) string {
+	t.Helper()
+	var reply struct {
+		PrepareID string `json:"prepare_id"`
+	}
+	if out.Code != 200 || json.Unmarshal(out.Body.Bytes(), &reply) != nil {
+		t.Fatalf("preparation refused: %d %s", out.Code, out.Body.String())
+	}
+	return reply.PrepareID
+}
+
+func commitID(id string) *httptest.ResponseRecorder {
+	out := httptest.NewRecorder()
+	roomQueueCommitHandler(out, httptest.NewRequest(http.MethodPost, "/api/room-queue/commit", strings.NewReader(`{"prepare_id":"`+id+`"}`)))
+	return out
+}
+
+func accepted(out *httptest.ResponseRecorder) bool {
+	return out.Code == 200 && strings.Contains(out.Body.String(), `"outcome":"accepted"`)
+}
+
+func whileReading(t *testing.T, f *roomQueueFixture, hold time.Duration, during func()) {
+	t.Helper()
+	inside, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	rpc, first := roomQueueRPC, true
+	roomQueueRPC = func(ctx context.Context, base, method, path string, body []byte, autoplay bool) ([]byte, error) {
+		if first && strings.HasPrefix(path, "/player/room_transport/bound-queue?") {
+			first = false
+			close(inside)
+			<-release
+		}
+		return rpc(ctx, base, method, path, body, autoplay)
+	}
+	go func() { defer close(done); f.read(t) }()
+	<-inside
+	time.AfterFunc(hold, func() { close(release) })
+	during()
+	<-done
+}
+
+// The owner's story: row 8, at once the new number 2 in the queue, and once more. Each press plays its own row.
+func TestQueuePressesInARowEachPlayTheirRow(t *testing.T) {
+	e := newJumpEngine(t)
+	for _, want := range []string{"4", "6", "8"} {
+		if e.read(t).Code != 200 {
+			t.Fatal("read")
+		}
+		if out := commitID(preparedID(t, e.choose(t, want))); !accepted(out) || e.playing != want {
+			t.Fatalf("press on row %s: %d %s, playing %s", want, out.Code, out.Body.String(), e.playing)
+		}
+	}
+	if fmt.Sprint(e.rows) != "[9]" || e.commits != 3 {
+		t.Fatal("the queue after the presses is wrong", e.rows, e.commits)
+	}
+}
+
+// A commit that meets another screen's read waits for it: the press is neither lost nor left blocking the next one.
+func TestQueueCommitWaitsForAConcurrentRead(t *testing.T) {
+	e := newJumpEngine(t)
+	if e.read(t).Code != 200 {
+		t.Fatal("read")
+	}
+	id := preparedID(t, e.choose(t, "4"))
+	whileReading(t, e.roomQueueFixture, 200*time.Millisecond, func() {
+		if out := commitID(id); !accepted(out) || e.playing != "4" {
+			t.Errorf("press lost to a read: %d %s", out.Code, out.Body.String())
+		}
+	})
+}
+
+// The newest press wins: a new preparation replaces an unused one, which can then not be sent.
+func TestQueueNewerPreparationReplacesAnUnusedOne(t *testing.T) {
+	e := newJumpEngine(t)
+	if e.read(t).Code != 200 {
+		t.Fatal("read")
+	}
+	older := preparedID(t, e.choose(t, "8"))
+	if e.read(t).Code != 200 {
+		t.Fatal("read")
+	}
+	newer := preparedID(t, e.choose(t, "2"))
+	if out := commitID(older); out.Code != 409 || e.commits != 0 {
+		t.Fatalf("the older press was still sent: %d %s", out.Code, out.Body.String())
+	}
+	if out := commitID(newer); !accepted(out) || e.playing != "2" {
+		t.Fatalf("the newest press lost: %d %s", out.Code, out.Body.String())
+	}
+}
+
+// Two screens read the same queue: the first one's press still counts.
+func TestQueueChoiceSurvivesAnotherScreensRead(t *testing.T) {
+	f := newRoomQueueFixture(t)
+	reads := 0
+	rpc := roomQueueRPC
+	roomQueueRPC = func(ctx context.Context, base, method, path string, body []byte, autoplay bool) ([]byte, error) {
+		raw, err := rpc(ctx, base, method, path, body, autoplay)
+		if strings.HasPrefix(path, "/player/room_transport/bound-queue?") {
+			reads++
+			raw = bytes.Replace(raw, []byte(strings.Repeat("a", 32)), []byte(fmt.Sprintf("%032x", reads)), 1)
+		}
+		return raw, err
+	}
+	for i := 0; i < 3; i++ {
+		if f.read(t).Code != 200 {
+			t.Fatal("read")
+		}
+	}
+	mine := queueSelection{fmt.Sprintf("%032x", 1), "session", 7, rowID("2")}
+	if out := f.prepareSelection(t, mine); out.Code != 200 {
+		t.Fatalf("another screen's read made the press invalid: %d %s", out.Code, out.Body.String())
+	}
+	if out := f.prepareSelection(t, mine); out.Code != 409 {
+		t.Fatal("one read was used for two choices", out.Code)
+	}
+}
+
+// A press takes its place among the room's other commands when it is sent: a resume still healing stops for it, and a
+// command that came after the choice wins over it. Nothing is then sent to the engine.
+func TestQueuePressHasAPlaceAmongTheRoomsCommands(t *testing.T) {
+	e := newJumpEngine(t)
+	if e.read(t).Code != 200 {
+		t.Fatal("read")
+	}
+	heal := currentHeal()
+	if !accepted(commitID(preparedID(t, e.choose(t, "4")))) || !heal.superseded() {
+		t.Fatal("a resume lives on after a newer queue press")
+	}
+	if e.read(t).Code != 200 {
+		t.Fatal("read")
+	}
+	id := preparedID(t, e.choose(t, "6"))
+	roomControlOrder.gen.Add(1) // next, previous, pause or a start pressed after the row
+	if out := commitID(id); out.Code != 409 || !strings.Contains(out.Body.String(), "superseded") || e.commits != 1 {
+		t.Fatalf("an older press was sent over a newer command: %d %s", out.Code, out.Body.String())
+	}
+}
+
+// The press waits for a next or previous still being sent. That one moved the engine after the choice, so the choice
+// is refused before the engine is asked: the caller knows nothing was sent, and may choose again.
+func TestQueuePressAfterARunningSkipIsNotSentOnAnOldQueue(t *testing.T) {
+	e := newJumpEngine(t)
+	if e.read(t).Code != 200 {
+		t.Fatal("read")
+	}
+	roomControlOrder.gen.Add(1) // a skip pressed before the row ...
+	roomControlOrder.mu.Lock()  // ... and still being sent
+	id := preparedID(t, e.choose(t, "4"))
+	time.AfterFunc(100*time.Millisecond, func() {
+		e.revision++
+		roomControlOrder.sent.Add(1)
+		roomControlOrder.mu.Unlock()
+	})
+	if out := commitID(id); out.Code != 409 || strings.Contains(out.Body.String(), "superseded") || e.commits != 0 {
+		t.Fatalf("a press on the old queue was sent: %d %s", out.Code, out.Body.String())
+	}
+	if e.read(t).Code != 200 || !accepted(commitID(preparedID(t, e.choose(t, "4")))) || e.playing != "4" {
+		t.Fatal("the press could not be made again on the new queue")
+	}
+}
+
+// Every refusal of a commit comes before the engine is asked; every answer after it is accepted or unknown.
+func TestQueueCommitRefusalMeansNothingWasSent(t *testing.T) {
+	e := newJumpEngine(t)
+	if e.read(t).Code != 200 {
+		t.Fatal("read")
+	}
+	id := preparedID(t, e.choose(t, "4"))
+	roomQueueStore.Lock()
+	roomQueueStore.Prepared.Expires = time.Now().Add(80 * time.Millisecond)
+	roomQueueStore.Unlock()
+	if !acquireRoomQueue() {
+		t.Fatal("admission")
+	}
+	out := commitID(id)
+	releaseRoomQueue()
+	if out.Code != 409 || e.commits != 0 {
+		t.Fatal("an expired press was sent", out.Code, e.commits)
+	}
+	if e.read(t).Code != 200 {
+		t.Fatal("read")
+	}
+	id = preparedID(t, e.choose(t, "4"))
+	e.revision++ // the engine itself refuses: it was asked, so the outcome is unknown
+	if out := commitID(id); out.Code != 200 || !strings.Contains(out.Body.String(), `"outcome":"unknown"`) {
+		t.Fatalf("%d %s", out.Code, out.Body.String())
+	}
+}
+
+// Adding to the queue reads and prepares; a screen's own read in between does not refuse it.
+func TestQueueAppendSurvivesAnotherScreensRead(t *testing.T) {
+	f := newRoomQueueFixture(t)
+	f.AppendURI = "spotify:track:BBBBBBBBBBBBBBBBBBBBBB"
+	f.PrepareOccurrence = queueAppendID(rowID("a")+"aaaaaaaa", f.AppendURI)
+	edit := httptest.NewRequest(http.MethodGet, "/api/room-queue/state?account_user_id="+f.Scope.Account+"&target_id="+f.Scope.Target+"&room_id=r0&homepod_id=42", nil)
+	edit.Header.Set("X-PodConnect-Queue-Edit", "1")
+	out := httptest.NewRecorder()
+	roomQueueStateHandler(out, edit)
+	if out.Code != 200 || !strings.Contains(out.Body.String(), "enqueue_track") {
+		t.Fatal(out.Code, out.Body.String())
+	}
+	rpc := roomQueueRPC
+	roomQueueRPC = func(ctx context.Context, base, method, path string, body []byte, autoplay bool) ([]byte, error) {
+		raw, err := rpc(ctx, base, method, path, body, autoplay)
+		if strings.HasPrefix(path, "/player/room_transport/bound-queue?") {
+			raw = bytes.Replace(raw, []byte(strings.Repeat("a", 32)), []byte(strings.Repeat("e", 32)), 1)
+		}
+		return raw, err
+	}
+	if f.read(t, "1").Code != 200 { // the wall's own read
+		t.Fatal("read")
+	}
+	body, _ := json.Marshal(map[string]any{"scope": f.Scope, "native": f.Owner, "route": f.Route,
+		"queue": map[string]any{"observation_id": strings.Repeat("a", 32), "session_id": "session", "queue_revision": 7, "track_uri": f.AppendURI}})
+	out = httptest.NewRecorder()
+	roomQueuePrepareHandler(out, httptest.NewRequest(http.MethodPost, "/api/room-queue/prepare", bytes.NewReader(body)))
+	if out.Code != 200 {
+		t.Fatalf("adding to the queue was refused: %d %s", out.Code, out.Body.String())
+	}
+	heal := currentHeal()
+	if !accepted(roomQueueCommit(t)) || heal.superseded() {
+		t.Fatal("adding to the queue stopped what plays, or was lost")
+	}
+}
+
+// A press that is never sent leaves the radio playing; one that is sent takes the speaker from it.
+func TestQueuePressStopsTheRadioOnlyWhenSent(t *testing.T) {
+	p, _, spotify := newTestRadio(t)
+	spotify.route = "r0"
+	if err := radioStart(t, p, "press-1", "p1", "r0", nil); err != nil {
+		t.Fatal(err)
+	}
+	e := newJumpEngine(t)
+	if out := e.choose(t, "4"); out.Code != 409 || !p.playingOn("r0") {
+		t.Fatal("a refused choice stopped the radio", out.Code)
+	}
+	if e.read(t).Code != 200 {
+		t.Fatal("read")
+	}
+	older := preparedID(t, e.choose(t, "4"))
+	heal := currentHeal()
+	if err := radioStart(t, p, "press-2", "p1", "r0", nil); err != nil {
+		t.Fatal(err)
+	}
+	if !heal.superseded() {
+		t.Fatal("a resume lives on after the radio took the speaker")
+	}
+	if out := commitID(older); out.Code != 409 || e.commits != 0 || !p.playingOn("r0") {
+		t.Fatal("an older press took the speaker from a newer radio start", out.Code)
+	}
+	if e.read(t).Code != 200 || !accepted(commitID(preparedID(t, e.choose(t, "4")))) || p.playingOn("r0") {
+		t.Fatal("the newest press did not take the speaker")
+	}
+}
+
+// Adding a song and pressing a row use the same single preparation: whichever is pushed out was not sent, and is not
+// told that a newer wish won.
+func TestQueueAppendAndPressPushEachOtherOutHonestly(t *testing.T) {
+	for _, append := range []bool{false, true} {
+		e := newJumpEngine(t)
+		if e.read(t).Code != 200 {
+			t.Fatal("read")
+		}
+		id := preparedID(t, e.choose(t, "4"))
+		roomQueueStore.Lock()
+		roomQueueStore.Prepared.Append = append
+		putAsideRoomQueuePrepared("newer_choice", !append)
+		roomQueueStore.Unlock()
+		if out := commitID(id); out.Code != 409 || strings.Contains(out.Body.String(), "superseded") || e.commits != 0 {
+			t.Fatalf("%d %s", out.Code, out.Body.String())
+		}
+	}
+}
+
+// Six quick presses on next or previous reach the engine as six, one at a time, however slowly it loads each song.
+func TestSixQuickSkipsAreSentOnceEachInTurn(t *testing.T) {
+	for _, action := range []string{"next", "previous"} {
+		t.Run(action, func(t *testing.T) {
+			f := newControlFixture(t)
+			f.bindingRoom = "r7"
+			engine := http.DefaultTransport
+			var running, most, sent atomic.Int32
+			http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/player/next" || r.URL.Path == "/player/prev" {
+					most.Store(max(most.Load(), running.Add(1)))
+					time.Sleep(30 * time.Millisecond)
+					running.Add(-1)
+					sent.Add(1)
+				}
+				return engine.RoundTrip(r)
+			})
+			var presses sync.WaitGroup
+			for i := 0; i < 6; i++ {
+				presses.Add(1)
+				go func() {
+					defer presses.Done()
+					if code, reply := roomControl(t, `{"room_id":"r7","action":"`+action+`"}`); code != 200 || !reply.OK {
+						t.Errorf("press lost: %d %+v", code, reply)
+					}
+				}()
+			}
+			presses.Wait()
+			if sent.Load() != 6 || most.Load() != 1 {
+				t.Fatalf("sent %d, at once %d", sent.Load(), most.Load())
+			}
+		})
+	}
+}

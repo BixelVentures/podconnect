@@ -73,6 +73,10 @@ func roomControlHandler(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, roomControlReply{OK: true})
 		return
 	}
+	if q.Action == "volume" {
+		roomControlVolume(w, r, primary, room, *q.Volume, fail)
+		return
+	}
 	cancelInterruption()
 	desiredFromRoomControl(room.ID, q.Action, q.Volume, radioOwner.playingOn(room.ID))
 	if radioOwner.playingOn(room.ID) || q.Action == "pause" && radioOwner.startingOn(room.ID) {
@@ -80,13 +84,6 @@ func roomControlHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	var wish roomVolumeWish
-	if q.Action == "volume" {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 8*time.Second)
-		defer cancel()
-		wish = newRoomVolumeWish(primary, room.ID)
-	}
 	beforeRead := roomControlOrder.gen.Load()
 	gl, statusKnown := librespotStatusContext(ctx, primary.Librespot)
 	devs, known := fetchOutputsContext(ctx, primary.OwnTone)
@@ -103,45 +100,15 @@ func roomControlHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if q.Action == "volume" {
-		if wish.superseded() {
-			writeJSON(w, roomControlReply{OK: true})
-			return
-		}
-		if !statusKnown || !known || ctx.Err() != nil || wish.generation != roomControlOrder.gen.Load() || radioOwner.playingOn(room.ID) {
-			fail(http.StatusConflict, "", "room_output_unavailable", "room_output_unavailable")
-			return
-		}
-		// An old selection during transfer cannot turn a bound command into
-		// a quiet-room write, or grant control of the new room's engine.
-		if gl.Active && !gl.Stopped && gl.AliasBinding != nil &&
-			(gl.AliasBinding.RoomID == room.ID) != (activeRouteRoomID(rooms, devs, gl) == room.ID) {
-			fail(http.StatusConflict, "spotify", "room_output_unavailable", "room_output_unavailable")
-			return
-		}
-	}
 	// A resume of the paused session plays in the addressed room: playInRoom
 	// moves it there first, never resumes it in place on another room's HomePod.
 	pausedResume := q.Action == "resume" && gl.Active && gl.Paused && !gl.Stopped
 	if !pausedResume && (!gl.Active || gl.Stopped || activeRouteRoomID(rooms, devs, gl) != room.ID) {
-		if q.Action == "volume" {
-			// A quiet room always accepts its volume: it goes on the room's
-			// HomePod output, which is also the room's start level (max 35 %).
-			if err := setQuietRoomVolume(ctx, primary, room, *q.Volume); err != nil {
-				fail(http.StatusBadGateway, "", "speaker_unavailable", roomControlCause(err))
-				return
-			}
-			setRoomSessionLevel(room.ID, *q.Volume)
-			writeJSON(w, roomControlReply{OK: true, Source: "idle"})
-			return
-		}
 		fail(http.StatusConflict, "", "room_not_playing", "room_not_playing")
 		return
 	}
 	var err error
-	if q.Action == "volume" {
-		err = wish.send(ctx, primary, room, gl, *q.Volume)
-	} else if q.Action == "next" || q.Action == "previous" {
+	if q.Action == "next" || q.Action == "previous" {
 		err = roomControlSkip(ctx, primary, room, q.Action, gl, beforeRead)
 	} else {
 		err = roomControlSpotify(primary, room, q)
@@ -150,8 +117,7 @@ func roomControlHandler(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, errRoomOutput) {
 			reason := "room_output_unavailable"
 			switch stage := roomOutputStage(err); stage {
-			case "skip_expired", "skip_route_changed", "skip_session_changed", "volume_owner", "volume_binding",
-				"volume_retired", "volume_timeout", "volume_output_changed", "volume_session_changed", "volume_route":
+			case "skip_expired", "skip_route_changed", "skip_session_changed":
 				reason = stage
 			}
 			fail(http.StatusConflict, "spotify", "room_output_unavailable", reason)
@@ -265,20 +231,23 @@ func roomControlSkip(ctx context.Context, primary, room *Room, action string, in
 	if action == "previous" {
 		action = "prev"
 	}
+	roomControlMoves()
 	return librespotTransportContext(ctx, primary.Librespot, action)
 }
 
-// roomVolumeSent is guarded by roomControlOrder.mu.
-var roomVolumeSent time.Time
-
-// roomVolumeGap is the least time between two volume levels sent to the engine.
-const roomVolumeGap = 300 * time.Millisecond
-
-// roomControlOrder serialises the Spotify room controls; gen is the latest command's place.
+// roomControlOrder is the one order of wishes for what Spotify plays: every way in takes a place in gen (room controls
+// and queue presses, starts, moves, the radio), and work begun for an older place stops before its next step. mu lets
+// one command at a time reach the engine; sent counts those that moved it in its queue.
 var roomControlOrder struct {
-	mu  sync.Mutex
-	gen atomic.Uint64
+	mu   sync.Mutex
+	gen  atomic.Uint64
+	sent atomic.Uint64
 }
+
+// roomControlMoves is said just before a command that moves the engine in its queue (a skip, a jump, a track loaded
+// again): what was chosen from the queue before it is out of date. A pause, a seek and a command that was never sent
+// move nothing, and cost no press already chosen.
+func roomControlMoves() { roomControlOrder.sent.Add(1) }
 
 // roomControlPausePoll bounds how long a pause waits for the engine to report
 // it: the engine confirms a pause a moment after the command (Green 13 Nov).
@@ -363,15 +332,12 @@ func resumeOutcome(err error) error {
 }
 
 // roomControlRadio maps the room command onto the radio: pause stops the
-// station, volume sets it, resume keeps it playing. Tracks do not exist on radio.
+// station, resume keeps it playing. Tracks do not exist on radio (its volume: roomControlVolume).
 func roomControlRadio(w http.ResponseWriter, r *http.Request, q roomControlRequest, fail func(int, string, string, string)) {
 	command := radioCommand{ActionID: roomControlActionID()}
 	switch q.Action {
 	case "pause":
 		command.Action = "stop"
-	case "volume":
-		command.Action = "volume"
-		command.VolumePercent = q.Volume
 	case "resume":
 		writeJSON(w, roomControlReply{OK: true, Source: "radio"})
 		return
@@ -419,7 +385,7 @@ func librespotPostJSONContext(ctx context.Context, base, path string, body any) 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("go-librespot %s returned HTTP %d", path, resp.StatusCode)
+		return playerRefusal{"go-librespot " + path, resp.StatusCode}
 	}
 	return nil
 }

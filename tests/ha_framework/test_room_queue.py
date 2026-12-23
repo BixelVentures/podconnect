@@ -6,7 +6,7 @@ import time
 import unittest
 from datetime import datetime
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import voluptuous as vol
 from aiohttp import web
@@ -30,6 +30,7 @@ class RoomQueueFrameworkTests(RoomTransportFrameworkTests):
         self.queue_corrupt_prepare = None
         self.queue_corrupt_ack = None
         self.queue_prepare_refused = False
+        self.queue_commit_refusal = None
         self.queue_state_hold = False
         self.queue_state_entered = asyncio.Event()
         self.queue_state_release = asyncio.Event()
@@ -128,6 +129,9 @@ class RoomQueueFrameworkTests(RoomTransportFrameworkTests):
                     self.queue_corrupt_prepare(value)
                 return web.json_response(value)
             self.queue_commit_entered.set()
+            if self.queue_commit_refusal:
+                text, self.queue_commit_refusal = self.queue_commit_refusal, None
+                return web.Response(status=409, text=text + "\n")
             if self.queue_commit_hold:
                 await self.queue_commit_release.wait()
             value = {
@@ -970,6 +974,108 @@ class RoomQueueFrameworkTests(RoomTransportFrameworkTests):
         self.assertFalse(owner.busy)
         self.assertEqual(owner.command_sequence, 0)
         self.assertEqual(self._writes(), [])
+
+    def living_queue(self):
+        """Speakers' queue as it moves: a new observation per read, a new preparation per choice, and a jump that
+        removes the rows up to its own. Returns the rows, first is next."""
+        rows, seen, choices = list(range(2, 10)), [], []
+
+        def state(value):
+            seen.append(None)
+            value["queue"].update(
+                observation_id=f"{len(seen):032x}",
+                queue_revision=12 + len(self.jumped),
+                items=[
+                    {"id": f"{row:024x}", "position": i, "uri": "spotify:track:" + f"{row:022}", "queued": False}
+                    for i, row in enumerate(rows)
+                ],
+            )
+
+        def prepared(value):
+            choices.append(int(value["queue"]["occurrence_id"], 16))
+            value["prepare_id"] = f"{len(choices):032x}"
+
+        def sent(value):
+            row = choices[int(value["prepare_id"], 16) - 1]
+            self.jumped.append(row)
+            del rows[: rows.index(row) + 1]
+
+        self.jumped = []
+        self.queue_corrupt_state, self.queue_corrupt_prepare, self.queue_corrupt_ack = state, prepared, sent
+        return rows
+
+    async def choose(self, row, shown=None):
+        """A press on a row: (the request, its preparation), from what the read just showed."""
+        shown = shown or await self.queue_read()
+        self.assertEqual(shown["actions"], ["play_queue_occurrence"])
+        sequence = shown["next_command_sequence"]
+        body = {
+            **self.queue_request(),
+            "owner_epoch": shown["owner_epoch"],
+            "expected_poll_sequence": shown["poll_sequence"],
+            "command_sequence": sequence,
+            "request_id": f"{shown['owner_epoch']}:{sequence}",
+            "args": {**{k: v for k, v in shown["queue"].items() if k != "expires_in_ms"}, "occurrence_id": f"{row:024x}"},
+        }
+        return body, await self.queue_call("prepare_room_queue", body)
+
+    async def send(self, body, prepared):
+        self.assertTrue(prepared["ok"], prepared)
+        return await self.queue_call("control_room_queue", {**body, "prepare_id": prepared["prepare_id"]})
+
+    async def test_queue_presses_in_a_row_never_wait_for_spotifys_own_reading(self):
+        # Row 8, at once the new number 2 in the queue, and once more. Spotify's own reading lands after none of them.
+        rows = self.living_queue()
+        coordinator = self.entries[0].runtime_data.coordinator
+        poll = coordinator.poll_sequence
+        with patch.object(coordinator, "async_refresh_after_command", new=AsyncMock()):
+            for row in (5, 7, 9):
+                result = await self.send(*await self.choose(row))
+                self.assertEqual(result["outcome"], "accepted", result)
+        self.assertEqual(coordinator.poll_sequence, poll)
+        self.assertEqual((self.jumped, rows), ([5, 7, 9], []))
+
+    async def test_queue_newer_press_puts_an_unused_older_one_aside(self):
+        self.living_queue()
+        shown = await self.queue_read()
+        older, newer = await self.choose(8, shown), await self.choose(3)
+        late = await self.send(*older)
+        self.assertEqual((late["outcome"], late["error_kind"]), ("rejected", "room_queue_superseded"))
+        # The older press took no place in the order: the newest one still counts.
+        result = await self.send(*newer)
+        self.assertEqual(result["outcome"], "accepted", result)
+        self.assertEqual(self.jumped, [3])
+
+    async def test_queue_press_while_the_last_one_is_being_sent_waits_for_it(self):
+        self.living_queue()
+        first = await self.choose(5)
+        self.queue_commit_hold = True
+        running = self._task(self.send(*first))
+        await asyncio.wait_for(self.queue_commit_entered.wait(), 2)
+        shown = await self.queue_read()
+        self.assertEqual(shown["actions"], ["play_queue_occurrence"])
+        second = self._task(self.choose(7, shown))
+        await asyncio.sleep(0.1)
+        self.assertFalse(second.done())
+        self.queue_commit_hold = False
+        self.queue_commit_release.set()
+        self.assertEqual((await running)["outcome"], "accepted")
+        body, prepared = await second
+        self.assertEqual((await self.send(body, prepared))["outcome"], "accepted")
+        self.assertEqual(self.jumped, [5, 7])
+
+    async def test_queue_commit_refused_by_speakers_was_not_sent(self):
+        # Speakers refuses a commit (409) only before it asks the engine; the press may be made again.
+        self.living_queue()
+        for text, kind in (("busy", "room_queue_not_sent"), ("superseded", "room_queue_superseded")):
+            with self.subTest(text=text):
+                self.queue_commit_refusal = text
+                result = await self.send(*await self.choose(5))
+                self.assertEqual((result["outcome"], result["error_kind"]), ("rejected", kind))
+                self.assertFalse(result["accepted_native"] or result["retry_allowed"])
+        self.assertEqual(self.jumped, [])
+        self.assertEqual((await self.send(*await self.choose(5)))["outcome"], "accepted")
+        self.assertEqual(self.jumped, [5])
 
 
 if __name__ == "__main__":
