@@ -1,3 +1,9 @@
+## Speakers 0.26.149 / Control 0.10.74 — Én Spotify er standard, og et login går ikke tabt
+
+- En Spotify-konto er gemt i samme øjeblik, nogen har sagt ja hos Spotify. Siden må lukkes, sove eller blive genindlæst. En ekstra tur til Spotify ender ikke længere i en fejlside.
+- PodView kan vælge, hvilken konto der er Standard på skærmen. De andre er gæster. Fjernes den konto, der er Standard, og tilføjes den igen, er den stadig Standard.
+- Er et Spotify-login udløbet, svarer PodConnect det og siger, hvis det er. Før kunne det ligne, at profilen var optaget.
+
 ## Speakers 0.26.148 / Control 0.10.73 — Spotify-konti, der bliver gemt
 
 - En ny Spotify-konto er gemt, så snart nogen er logget ind, også når siden lukkes eller falder i søvn undervejs. Der er intet ekstra skema bagefter: en ny konto begynder som gæst.
