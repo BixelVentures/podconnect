@@ -167,6 +167,7 @@ class SpeakersClient:
         if queue_metadata:
             headers["X-Podconnect-Queue-Metadata"] = "1"
             headers["X-Podconnect-Queue-Passed"] = "1"
+            headers["X-Podconnect-Queue-Played"] = "1"
         if start:
             headers["X-Podconnect-Start"] = "1"
         if queue_edit:

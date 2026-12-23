@@ -1,3 +1,10 @@
+## Speakers 0.26.146 / Control 0.10.71 — Køen husker, hvad I har hørt
+
+- Skærmens kø kan vise de sange, I har hørt, og en hørt sang kan vælges igen. Kræver PodVoice 2.1.173.
+- Flere tryk på Forrige går længere og længere tilbage og springer aldrig frem.
+- Forrige lander ikke på en sang, Spotify ikke kan afspille.
+- Jeres egne sange er stadig de næste, også efter Forrige, og når I vælger en hørt sang.
+
 ## Speakers 0.26.145 / Control 0.10.70 — Jeres egne sange bliver i køen
 
 - Sange, I selv har sat i kø, overlever et hop og spiller lige efter den sang, I valgte. De overlever også en lang pause.

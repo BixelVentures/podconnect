@@ -529,7 +529,7 @@ class RoomQueue:
         queue = value["queue"]
         if (
             not isinstance(queue, dict)
-            or set(queue) - {"metadata", "passed", "playing"}
+            or set(queue) - {"metadata", "passed", "playing", "played"}
             != {"observation_id", "queue_revision", "expires_after_ms", "items", "truncated"}
             or not _hex(queue["observation_id"], _H32)
             or not _int(queue["queue_revision"], 0, 2**53 - 1)
@@ -562,6 +562,24 @@ class RoomQueue:
             len(others) > 21
             or not all(_hex(row, _H24) for row in others)
             or len({*others, *seen}) != len(others) + len(seen)
+        ):
+            self._trace_read_failure("queue_rows_invalid", latest)
+            raise CommandRejected("room_queue_unavailable")
+        # What was heard before the playing one, oldest first: rows of their own, also when the same song comes again.
+        played = queue.get("played", [])
+        taken = {*others, *seen}
+        if (
+            not isinstance(played, list)
+            or len(played) > 20
+            or not all(
+                isinstance(row, dict)
+                and set(row) == {"id", "uri", "queued"}
+                and _hex(row["id"], _H24)
+                and _hex(row["uri"], _TRACK)
+                and type(row["queued"]) is bool
+                for row in played
+            )
+            or len({*taken, *(row["id"] for row in played)}) != len(taken) + len(played)
         ):
             self._trace_read_failure("queue_rows_invalid", latest)
             raise CommandRejected("room_queue_unavailable")
@@ -629,7 +647,7 @@ class RoomQueue:
                     metadata[row["uri"]] = row
         native_metadata = queue.get("metadata")
         if isinstance(native_metadata, dict):
-            native_uris = {row["uri"] for row in queue["items"]}
+            native_uris = {row["uri"] for row in (*queue["items"], *played)}
             for uri, label in native_metadata.items():
                 if uri not in native_uris or not isinstance(label, dict):
                     continue
@@ -652,9 +670,8 @@ class RoomQueue:
         context = self._context(hass, entry, room)
         if context != context_before:
             context = (None, False)
-        items = []
-        for row in queue["items"]:
-            origin = _origin(row, autoplay, context)
+
+        def shown(row, index, origin):
             label = metadata.get(row["uri"], {})
             name = label.get("name")
             metadata_known = isinstance(name, str) and 1 <= len(name) <= 256 and bool(name.strip())
@@ -667,18 +684,19 @@ class RoomQueue:
                 else ""
             )
             artwork = validate_spotify_artwork(label.get("artwork"))
-            items.append(
-                {
-                    "option_id": row["id"],
-                    "index": row["position"],
-                    "uri": row["uri"],
-                    "name": name,
-                    "metadata_known": metadata_known,
-                    "artist": artist,
-                    "artwork": artwork["url"] if artwork else None,
-                    **({"origin": origin} if origin is not None else {}),
-                }
-            )
+            return {
+                "option_id": row["id"],
+                "index": index,
+                "uri": row["uri"],
+                "name": name,
+                "metadata_known": metadata_known,
+                "artist": artist,
+                "artwork": artwork["url"] if artwork else None,
+                **({"origin": origin} if origin is not None else {}),
+            }
+
+        items = [shown(row, row["position"], _origin(row, autoplay, context)) for row in queue["items"]]
+        heard = [shown(row, index, "queued" if row["queued"] else None) for index, row in enumerate(played)]
         # Account metadata can label an existing Native occurrence, but it
         # cannot supply order, membership, authority, or an action deadline.
         if latest["observation"]["status"] == "speakers_only":
@@ -717,6 +735,7 @@ class RoomQueue:
             "items": items,
             **({"passed": list(passed)} if passed else {}),
             **({"playing": playing} if playing is not None else {}),
+            **({"played": heard} if "played" in queue else {}),
             "returned_count": len(queue["items"]),
             "truncated": queue["truncated"],
             "actions": value["actions"] if latest["status"] == "ready" else [],
@@ -798,7 +817,10 @@ class RoomQueue:
                 (
                     action == ACTION
                     and request["args"]["occurrence_id"]
-                    not in (*(row["id"] for row in value["queue"]["items"]), *value["queue"].get("passed", ())),
+                    not in (
+                        *(row["id"] for key in ("items", "played") for row in value["queue"].get(key, ())),
+                        *value["queue"].get("passed", ()),
+                    ),
                     "occurrence_missing",
                 ),
             )

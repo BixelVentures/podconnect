@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -523,5 +524,101 @@ func TestQueuePressIsNotOvertakenByAResume(t *testing.T) {
 		if out := commitID(id); out.Code != 409 || strings.Contains(out.Body.String(), "superseded") != test.superseded || e.commits != 0 {
 			t.Fatal(test.name, out.Code, out.Body.String())
 		}
+	}
+}
+
+// The heard songs are told to a Control that asks for them, also when there are none, and are chosen like any row.
+func TestQueuePlayedRowCanBeChosen(t *testing.T) {
+	song := "spotify:track:AAAAAAAAAAAAAAAAAAAAAA"
+	for _, heard := range [][]queuePlayedItem{{}, {{rowID("8"), song, false}, {rowID("9"), song, true}}} {
+		f := newRoomQueueFixture(t)
+		f.PrepareOccurrence = rowID("9")
+		rpc := roomQueueRPC
+		wrong := false
+		roomQueueRPC = func(ctx context.Context, base, method, path string, body []byte, autoplay bool) ([]byte, error) {
+			raw, err := rpc(ctx, base, method, path, body, autoplay)
+			var n nativeRoomQueueState
+			if err != nil || !strings.HasPrefix(path, "/player/room_transport/bound-queue?") || json.Unmarshal(raw, &n) != nil {
+				return raw, err
+			}
+			rows := heard
+			if wrong {
+				rows = []queuePlayedItem{{n.Items[0].ID, song, false}}
+			}
+			fields := map[string]any{}
+			if err = json.Unmarshal(raw, &fields); err != nil {
+				return nil, err
+			}
+			fields["played"] = rows // The engine always says it, also when it is none.
+			return json.Marshal(fields)
+		}
+		q := url.Values{"account_user_id": {f.Scope.Account}, "target_id": {f.Scope.Target}, "room_id": {f.Scope.Room}, "homepod_id": {f.Scope.Homepod}}
+		read := func(ask bool) *httptest.ResponseRecorder {
+			request, out := httptest.NewRequest(http.MethodGet, "/api/room-queue/state?"+q.Encode(), nil), httptest.NewRecorder()
+			if ask {
+				request.Header.Set(roomQueuePlayedHeader, "1")
+			}
+			roomQueueStateHandler(out, request)
+			return out
+		}
+		if out := read(false); out.Code != 200 || strings.Contains(out.Body.String(), "played") {
+			t.Fatal("an older Control was told", out.Code, out.Body.String())
+		}
+		var reply struct {
+			Queue struct {
+				Observation string             `json:"observation_id"`
+				Played      *[]queuePlayedItem `json:"played"`
+			} `json:"queue"`
+		}
+		if out := read(true); json.Unmarshal(out.Body.Bytes(), &reply) != nil || reply.Queue.Played == nil || !slices.Equal(*reply.Queue.Played, heard) {
+			t.Fatal(out.Code, out.Body.String())
+		}
+		out := f.prepareSelection(t, queueSelection{reply.Queue.Observation, "session", 7, rowID("9")})
+		if (out.Code == 200) != (len(heard) > 0) {
+			t.Fatal(len(heard), out.Code, out.Body.String())
+		}
+		if wrong = true; read(true).Code != 409 {
+			t.Fatal("a heard row with the id of one to come was believed")
+		}
+	}
+}
+
+// Twenty rows to come and twenty heard, each with a long name, are still one queue.
+func TestQueueWithAllItsNamesIsNotTooLong(t *testing.T) {
+	newRoomQueueFixture(t)
+	song, row := func(n int) string { return fmt.Sprintf("spotify:track:%022d", n) }, func(n int) string { return fmt.Sprintf("%024x", n) }
+	reply := nativeRoomQueueState{}
+	raw, err := roomQueueRPC(context.Background(), "", http.MethodGet, "/player/room_transport/bound-queue?", nil, false)
+	if err != nil || json.Unmarshal(raw, &reply) != nil {
+		t.Fatal(err)
+	}
+	reply.Items, reply.Metadata = nil, map[string]queueDisplayMetadata{}
+	for i := range 20 {
+		reply.Items = append(reply.Items, queueNativeItem{row(i + 1), i, song(i), false})
+		reply.Played = append(reply.Played, queuePlayedItem{row(i + 101), song(i + 20), false})
+		reply.Passed = append(reply.Passed, row(i+201))
+	}
+	for i := range 40 {
+		reply.Metadata[song(i)] = queueDisplayMetadata{Name: strings.Repeat("n", 235), Artist: "a"} // the 12 KB of names the engine allows
+	}
+	if raw, err = json.Marshal(reply); err != nil {
+		t.Fatal(err)
+	}
+	if err = queueClosedJSON(raw, &nativeRoomQueueState{}); err != nil {
+		t.Fatal(len(raw), "bytes:", err)
+	}
+}
+
+// One song plays and Spotify's suggestions come after it: the songs already heard keep their names.
+func TestQueueHeardSongsKeepTheirNamesBeforeSuggestions(t *testing.T) {
+	heard, next, row := "spotify:track:"+strings.Repeat("A", 22), "spotify:track:"+strings.Repeat("B", 22), strings.Repeat("2", 24)
+	side, _ := json.Marshal(nativeQueueAutoplayPreview{Kind: "preview", Observation: strings.Repeat("e", 32), Revision: 7, Expires: 9000,
+		Items: []queueNativeItem{{row, 0, next, false}}, DisplayIDs: map[string]string{row: "display-" + strings.Repeat("c", 24)},
+		Metadata: map[string]queueDisplayMetadata{next: {Name: "Next", Artist: "B"}}})
+	raw := json.RawMessage(side)
+	n := nativeRoomQueueState{Observation: strings.Repeat("a", 32), Revision: 7, Expires: 9000, Items: []queueNativeItem{}, Autoplay: &raw,
+		Played: []queuePlayedItem{{strings.Repeat("8", 24), heard, false}}, Metadata: map[string]queueDisplayMetadata{heard: {Name: "Heard", Artist: "A"}}}
+	if _, ok := projectQueueAutoplay(&n, true); !ok || n.Metadata[next].Name != "Next" || n.Metadata[heard].Name != "Heard" {
+		t.Fatal(ok, n.Metadata)
 	}
 }
