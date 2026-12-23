@@ -7,6 +7,13 @@
       "reauth_confirm": {
         "title": "Log ind i PodConnect igen",
         "description": "PodConnect skal logge ind på din Spotify-konto igen."
+      },
+      "home_profile": {
+        "title": "Spotify for {name}",
+        "description": "Hjemmets faste Spotify hedder »Huset« på væggen. Højttaleren går selv tilbage til den, og den tager over, når nogen trykker play, mens deres egen Spotify er i brug et andet sted.",
+        "data": {
+          "home_profile": "Brug som hjemmets faste Spotify"
+        }
       }
     },
     "abort": {
@@ -36,7 +43,8 @@
         "title": "Forbindelse til Speakers",
         "description": "Valgfri URL til PodConnect Speakers. Lad feltet være tomt for kun at bruge Spotify-enheder. Forbindelsen bruger ikke dine Spotify-loginoplysninger.",
         "data": {
-          "speakers_url": "Speakers-URL"
+          "speakers_url": "Speakers-URL",
+          "home_profile": "Brug som hjemmets faste Spotify"
         }
       },
       "room": {
@@ -44,6 +52,13 @@
         "description": "Vælg højttalerens område. Lad feltet være tomt for at fjerne tilknytningen.",
         "data": {
           "area_id": "Område"
+        }
+      },
+      "home_profile": {
+        "title": "Spotify for {name}",
+        "description": "Hjemmets faste Spotify hedder »Huset« på væggen. Højttaleren går selv tilbage til den, og den tager over, når nogen trykker play, mens deres egen Spotify er i brug et andet sted.",
+        "data": {
+          "home_profile": "Brug som hjemmets faste Spotify"
         }
       }
     },

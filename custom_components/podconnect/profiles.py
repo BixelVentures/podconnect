@@ -2,8 +2,13 @@
 
 The engine is logged in as one person at a time, and that login (Speakers' `engine_account_sha256`) is the only truth
 about who plays: PodConnect follows it, whoever changed it (the wall, a phone, a restart), and keeps no second choice.
-`chosen` is whose lists the wall shows and who the next start plays as. The home entry is »Huset«; every other person
-is a dormant config entry that only keeps a login. A home without added profiles never enters this module's rules.
+`chosen` is whose lists the wall shows and who the next start plays as. The home entry owns the speakers; every added
+account is a dormant config entry that only keeps a login. A home without added profiles never enters this module's
+rules.
+
+»Huset« is the home entry's account, or the one the family has chosen as the home's own (CONF_HOME_PROFILE): every
+other account is a loan that goes back to it. With such a choice, a start by somebody who listens elsewhere plays on
+»Huset« instead. While the chosen one can't play here, the home entry's account takes its place.
 """
 
 from __future__ import annotations
@@ -13,6 +18,7 @@ import hashlib
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
+from functools import partial
 
 import voluptuous as vol
 from aiohttp import ClientError
@@ -30,8 +36,8 @@ from homeassistant.helpers.config_entry_oauth2_flow import (
 )
 from homeassistant.util import dt as dt_util
 
-from .api import LoginNeeded, SpotifyApi
-from .const import CONF_SPEAKERS_URL, DOMAIN, LOGGER, SPOTIFY_SCOPES
+from .api import LoginNeeded, ProfileRefused, SpotifyApi, SpotifyApiError
+from .const import CONF_HOME_PROFILE, CONF_SPEAKERS_URL, DOMAIN, LOGGER, SPOTIFY_SCOPES
 from .speakers import SpeakersError
 
 # In a profile's entry data: the home it belongs to. PodVoice reads the same key.
@@ -48,6 +54,8 @@ ANSWER_S = 31
 
 READY, NEEDS_PHONE, NEEDS_LOGIN, NEEDS_UPDATE = "ready", "needs_phone", "needs_login", "needs_update"
 SUPERSEDED, UNKNOWN, FAILED = "superseded", "unknown", "failed"
+# This account can't be on the speaker before somebody does something about it.
+CANNOT = (NEEDS_PHONE, NEEDS_LOGIN, NEEDS_UPDATE)
 # Speakers' refusals of a login, in the wall's words.
 _REFUSED = {
     "login_missing": NEEDS_PHONE,
@@ -87,7 +95,26 @@ def home_of(hass, entry):
 
 
 def _hash(entry) -> str:
-    return hashlib.sha256((entry.unique_id or "").encode()).hexdigest()
+    return account_hash(entry.unique_id)
+
+
+def account_hash(user: str | None) -> str:
+    return hashlib.sha256((user or "").encode()).hexdigest()
+
+
+def is_home_profile(home, user: str | None) -> bool:
+    """Whether the family has chosen this account as the home's own."""
+    return home.options.get(CONF_HOME_PROFILE) == account_hash(user)
+
+
+def home_profile_options(home, user: str | None, wanted: bool) -> dict:
+    """The home's options after its own profile was switched on or off for this account."""
+    options = dict(home.options)
+    if wanted:
+        options[CONF_HOME_PROFILE] = account_hash(user)
+    elif is_home_profile(home, user):
+        del options[CONF_HOME_PROFILE]
+    return options
 
 
 class ProfileApi(SpotifyApi):
@@ -181,8 +208,31 @@ class Profiles:
         return len(self._accounts) > 1
 
     @property
+    def _agreed(self) -> bool:
+        """The family has said which profile is the home's own; only then may a start change to it."""
+        return bool(self._entry.options.get(CONF_HOME_PROFILE))
+
+    @property
+    def _huset(self) -> Account:
+        """The home's own profile by name, also while it needs a login."""
+        chosen = (a for a in self._accounts.values() if is_home_profile(self._entry, a.entry.unique_id))
+        account = next(chosen, self._home)
+        return account if self.supported and account.entry.disabled_by is None else self._home
+
+    @property
+    def _fixed(self) -> Account:
+        """Where the speaker goes back to: »Huset«, or the home entry's account while that can't play here."""
+        account = self._huset
+        return account if self.state(account) == READY else self._home
+
+    @property
     def home_id(self) -> str:
-        return self._entry.entry_id
+        return self._fixed.id
+
+    def _owner(self, account: Account) -> tuple[str, bool]:
+        """For SpotifyApi.refuse_elsewhere: what to call the account, and whether it was chosen as the home's own."""
+        name = HOME_NAME if account is self._huset else account.entry.title
+        return name, is_home_profile(self._entry, account.entry.unique_id)
 
     @property
     def chosen(self) -> str:
@@ -192,7 +242,7 @@ class Profiles:
 
     @property
     def playing_account(self) -> Account:
-        """Whose login PodConnect uses for what plays; Huset's while a guest is on the speaker."""
+        """Whose login PodConnect uses for what plays; the home entry's while a guest is on the speaker."""
         return self._accounts.get(self.playing, self._home)
 
     def account(self, profile_id: str) -> Account:
@@ -231,22 +281,26 @@ class Profiles:
     def snapshot(self) -> dict | None:
         if not self.on:
             return None
+        huset = self._huset
         return {
-            "home": self.home_id,
+            # The entry that owns the speakers. Lists without a name on them are its account's; »Huset« is the flag.
+            "home": self._home.id,
             "chosen": self.chosen,
             "playing": self.playing,
             "phase": self._phase,
             "reason": self._failed[1] if self._phase == "failed" else None,
             "loan_until": self._loan_until if self.chosen != self.home_id else None,
+            # The next start may have to change to another account: only the room's own start (play_media) can.
+            "gives_way": self._agreed and (self.chosen != huset.id or self.state(huset) != READY),
             "profiles": [
                 {
                     "id": a.id,
-                    "home": a is self._home,
+                    "home": a is huset,
                     "name": a.entry.title,
                     "picture": a.entry.data.get(PICTURE),
                     "state": self.state(a),
                 }
-                for a in self._accounts.values()
+                for a in sorted(self._accounts.values(), key=lambda a: a is not huset)
             ],
         }
 
@@ -325,7 +379,7 @@ class Profiles:
             return
         self._open = None
         if self.playing in self._accounts and self.playing != self.home_id:
-            self._begin(self._home, self._sounds_again)
+            self._begin(self._fixed, self._sounds_again)
         else:
             self.publish()
 
@@ -416,10 +470,13 @@ class Profiles:
                 self._data.start_lock.release()
 
     def _fail(self, profile_id: str, reason: str) -> None:
+        LOGGER.warning("profile event=not_changed reason=%s", reason)
+        self._show_failure(profile_id, reason)
+
+    def _show_failure(self, profile_id: str, reason: str) -> None:
         self._forget_failure()
         self._failed = profile_id, reason
         self._failed_timer = self._hass.loop.call_later(FAILED_SHOWN_S, self._failure_seen)
-        LOGGER.warning("profile event=not_changed reason=%s", reason)
         self.publish()
 
     @callback
@@ -444,9 +501,6 @@ class Profiles:
         account = self._accounts.get(start.account)
         if account is None:
             return
-        if self.playing == account.id:
-            start.logged_in = True
-            return
         if self.playing == GUEST and self._spotify("playing", "paused", "connecting"):
             room = next(row for row in self._data.rooms.data.values() if row.get("source") == "spotify")
             raise ServiceValidationError(
@@ -454,10 +508,27 @@ class Profiles:
                 translation_key=OTHER_ACCOUNT,
                 translation_placeholders={"room": room.get("name") or room["id"], "action": "play_track"},
             )
-        await account.api.refuse_elsewhere()
+        if self._agreed and self.state(self._huset) == NEEDS_PHONE:
+            self._name_soon()  # Perhaps its phone gave the speaker a login that nobody saw: then the next is there.
+        asked, why, before = account, None, self.playing
+        try:
+            await self._ask(account)
+        except ProfileRefused as refused:
+            account, why = self._fixed, refused
+            if not self._agreed or account is asked:
+                raise
+            start.check()
+            try:
+                await account.api.refuse_elsewhere(new_content=True)
+            except ProfileRefused:
+                raise refused from None  # Both are in use: nobody's music is taken.
         start.check()
-        reason = await self._login(account, lambda: start.wanted)
-        start.check()
+        reason = await self._login_unless_there(account, start)
+        if reason in CANNOT and account is self._huset and account is not self._home:
+            account = self._home
+            await self._ask(account)
+            start.check()
+            reason = await self._login_unless_there(account, start)
         if reason == NEEDS_UPDATE and account is self._home:
             return  # An older Speakers: one login, as before.
         if reason is not None:
@@ -469,35 +540,67 @@ class Profiles:
                 code="profile_login_failed",
                 unknown=reason == UNKNOWN,
             )
+        start.account = account.id
         start.logged_in = True  # `_resolve` has closed the choice this login answers; one made meanwhile stands.
+        if why is not None:
+            self._gave_way(asked, why.code)
+        if before == account.id:
+            return
         await self._data.rooms.async_refresh()  # The song the login ended is not shown as somebody else's.
         start.check()
 
+    async def _ask(self, account: Account) -> None:
+        """Whether this person listens elsewhere. A start on the login the speaker has asks itself, just before it is
+        sent; only where it may go to »Huset« instead is it asked before the room is touched."""
+        if self.playing != account.id or (self._agreed and account is not self._huset):
+            await account.api.refuse_elsewhere(new_content=True)
+
+    async def _login_unless_there(self, account: Account, start) -> str | None:
+        if self.playing != account.id:
+            reason = await self._login(account, lambda: start.wanted)
+        else:
+            # The speaker plays as »Huset«, but its login at Spotify has ended: nothing can be started with it.
+            there = account is self._huset and account is not self._home
+            reason = NEEDS_LOGIN if there and await self._token(account) == NEEDS_LOGIN else None
+        start.check()
+        return reason
+
+    def _gave_way(self, asked: Account, reason: str) -> None:
+        """The start plays on »Huset«, and so do the next: the wall says why, and whose choice it was it knows."""
+        if self._open == asked.id:
+            self._open = None
+        self._show_failure(asked.id, reason)
+        LOGGER.info("profile event=gave_way reason=%s", reason)
+
     async def login_for_chosen(self) -> bool:
-        """The same, for a start that does not go through a room (the hidden engine entity). Whether it logged in."""
-        if not self.on or not self.supported or self.playing == self.chosen:
+        """The same, for a start that does not go through a room (the hidden engine entity). Whether it asked, so the
+        account that is in use may be another."""
+        if not self.on or not self.supported:
             return False
-        async with self._data.start_lock:
-            await self.login_for(_EngineStart(self.chosen))
+        if self.playing == self.chosen and not (self._agreed and self.chosen != self._huset.id):
+            return False
+        try:
+            async with self._data.start_lock:
+                await self.login_for(_EngineStart(self.chosen))
+        except SpotifyApiError as err:
+            from .reasons import explain
+
+            raise explain(HomeAssistantError("Nothing was started"), err) from err
         return True
 
     # --- the engine's login ---
     async def _login(self, account: Account, wanted) -> str | None:
         """One login on the engine, never sent twice. None when the engine then says it is this account's."""
-        try:
-            async with asyncio.timeout(SpotifyApi.ANSWER_BUDGET_S):
-                await account.session.async_ensure_token_valid()
-        except OAuth2TokenRequestReauthError:
-            account.entry.async_start_reauth(self._hass)
-            return NEEDS_LOGIN
-        except (ClientError, TimeoutError):
-            return FAILED
+        if (reason := await self._token(account)) is not None:
+            return reason
         if not wanted():
             return SUPERSEDED
         try:
             reply = await self._data.speakers.login_account(_hash(account.entry))
         except SpeakersError as err:
             if err.rejected:
+                if self.playing == account.id:
+                    return None  # Their own phone gave the speaker a login meanwhile: the no is about the one before.
                 if err.reason == "unsupported":
                     self.supported = False
                     self._guard()
@@ -517,6 +620,18 @@ class Profiles:
         self._saved = set(reply["saved"])
         self._engine(reply["account_sha256"])
         return None if self.playing == account.id else SUPERSEDED
+
+    async def _token(self, account: Account) -> str | None:
+        """None when Spotify still takes this person's login."""
+        try:
+            async with asyncio.timeout(SpotifyApi.ANSWER_BUDGET_S):
+                await account.session.async_ensure_token_valid()
+        except OAuth2TokenRequestReauthError:
+            account.entry.async_start_reauth(self._hass)
+            return NEEDS_LOGIN
+        except (ClientError, TimeoutError):
+            return FAILED
+        return None
 
     @callback
     def follow(self, rows: list[dict]) -> None:
@@ -592,7 +707,7 @@ class Profiles:
         """The never-steal rule holds from the moment the home has more than one account Speakers can change to."""
         for account in self._accounts.values():
             account.api.own_engine = self._data.speakers.start_identity if self.on and self.supported else None
-            account.api.owner_name = HOME_NAME if account is self._home else account.entry.title
+            account.api.owner = partial(self._owner, account)
 
     async def _check_login(self, account: Account) -> None:
         """A login lasts six months: ask for a new one before somebody needs it. No Web API call."""
@@ -630,8 +745,10 @@ class Profiles:
         self._entry.async_create_task(self._hass, self._name(), "podconnect accounts")
 
     def _family(self) -> list[str]:
-        """Everybody who belongs to the home, Huset first; also a person whose entry is disabled for now."""
-        return list(dict.fromkeys(_hash(entry) for entry in (self._entry, *self._profile_entries())))
+        """Everybody who belongs to the home, first the one the speaker goes back to by itself; also a person whose
+        entry is disabled for now."""
+        entries = (self._fixed.entry, self._entry, *self._profile_entries())
+        return list(dict.fromkeys(_hash(entry) for entry in entries))
 
     def _gone(self) -> list[str]:
         """Those Speakers was told of who have left the home."""
@@ -648,7 +765,9 @@ class Profiles:
             if self._gone():
                 async with self._data.start_lock:  # A press or a start on its way decides first who is on the speaker.
                     if self._digest in self._gone():
-                        await self._login(self._home, lambda: True)
+                        reason = await self._login(huset := self._fixed, lambda: True)
+                        if reason in CANNOT and huset is not self._home:
+                            await self._login(self._home, lambda: True)
             family = self._family()
             try:
                 reply = await self._data.speakers.name_accounts(family, self._gone())

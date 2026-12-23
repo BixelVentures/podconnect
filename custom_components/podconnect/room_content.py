@@ -611,16 +611,18 @@ class RoomContent:
     async def _may_sound(self) -> None:
         """Our engine starts this itself, so the never-steal rule is asked here (SpotifyApi asks before its own)."""
         from .accounts import other_account_chosen
-        from .api import ProfileRefused
+        from .api import ProfileRefused, SpotifyApiError
         from .commands import CommandRejected
 
         data = self.commands.data
         if other_account_chosen(data):
             raise CommandRejected("profile_changed")
         try:
-            await data.api.refuse_elsewhere()
+            await data.api.refuse_elsewhere(new_content=True)
         except ProfileRefused as err:
             raise CommandRejected(err.code) from err
+        except SpotifyApiError as err:
+            raise CommandRejected("rate_limited") from err
 
     async def start(self, hass, request):
         from .commands import CommandRejected

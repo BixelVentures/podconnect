@@ -817,6 +817,7 @@ class TargetTests(unittest.IsolatedAsyncioTestCase):
             dict(
                 OptionsFlow=Flow,
                 CONF_SPEAKERS_URL="speakers_url",
+                CONF_HOME_PROFILE="home_profile",
                 vol=SimpleNamespace(Optional=lambda key, **kw: key, Schema=lambda s: s),
                 speakers_url=S["speakers_url"],
             ),
@@ -845,6 +846,7 @@ class TargetTests(unittest.IsolatedAsyncioTestCase):
                 json=json,
                 CONF_TOKEN="token",
                 SPEAKER_RULES="speaker_rules",
+                CONF_HOME_PROFILE="home_profile",
                 is_profile=lambda entry: False,
             ),
             names={"async_unload_entry", "_options_updated", "_configuration_identity"},
@@ -946,6 +948,7 @@ class TargetTests(unittest.IsolatedAsyncioTestCase):
                     is_profile=lambda entry: False,
                     Profiles=lambda *args: SimpleNamespace(load=AsyncMock()),
                     SPEAKER_RULES="speaker_rules",
+                    CONF_HOME_PROFILE="home_profile",
                     _options_updated=object(),
                     PLATFORMS=["media_player"],
                 ),

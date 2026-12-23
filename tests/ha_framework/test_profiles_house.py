@@ -34,6 +34,8 @@ class HouseTests(unittest.IsolatedAsyncioTestCase):
         locals()[_name] = getattr(rooms.RoomPlayerFrameworkTests, _name)
     del _name
 
+    huset = HOME  # whose login the speaker goes back to
+
     async def asyncSetUp(self):
         self.user, self.saved, self.family = "huset", {"huset", "nora", "emil"}, None
         self.music = None  # {"room", "state", "uri"}: what the engine plays
@@ -133,7 +135,9 @@ class HouseTests(unittest.IsolatedAsyncioTestCase):
                 uri = (await request.json())["uris"][0]
                 if user != self.user:
                     self.wrong.append(f"{uri} sent as {user}, the engine is {self.user}")
-                if user in self.out:
+                # On the profile the family chose as Huset, only a clear answer from Spotify stops a start.
+                chosen_huset = self.huset != HOME and user == PEOPLE[self.huset]
+                if user in self.out and not (chosen_huset and self.unreadable):
                     self.wrong.append(f"took the music from {user}")
                 self.plays.append((user, uri))
                 self.music, self.radio = {"room": self.room, "state": "playing", "uri": uri}, None
@@ -227,7 +231,7 @@ class HouseTests(unittest.IsolatedAsyncioTestCase):
         self.login, self.wrong = "any", []
         story = []
         for _ in range(14):
-            acts, self.may_end = [], False
+            acts, self.may_end, sent = [], False, len(self.plays)
             self.unreadable = dice.random() < 0.1
             for _ in range(dice.choice((1, 1, 2, 3))):
                 kind = dice.choice(("choose", "choose", "choose", "start", "start", "pause", "phone", "leave", "leave",
@@ -272,6 +276,7 @@ class HouseTests(unittest.IsolatedAsyncioTestCase):
             truth = next((i for i, u in PEOPLE.items() if u == self.user), "guest")
             where = f"seed {seed}, after {story}: engine {self.user}, wall {wall}"
             self.assertEqual(self.wrong, [], where)
+            self.assertLessEqual(len(self.plays) - sent, sum(kind == "start" for kind, *_ in acts), where)
             self.assertEqual(wall["playing"], truth, where)
             self.assertNotEqual(wall["phase"], "switching", where)
             self.assertIn(wall["chosen"], PEOPLE, where)
@@ -281,15 +286,16 @@ class HouseTests(unittest.IsolatedAsyncioTestCase):
         self.login, self.unreadable, self.radio, self.music, self.may_end = "ok", False, None, None, True
         self.out.clear()
         await self.settled()
-        for user in ("huset", "nora"):  # A login that was refused comes back when their phone plays here once.
-            if user not in self.saved:
+        for profile, user in PEOPLE.items():  # Whom the wall asks for their phone plays here once from it.
+            asked = {p["id"] for p in self.wall()["profiles"] if p["state"] == "needs_phone"}
+            if user not in self.saved or profile in asked:
                 await self.phone(user)
                 self.music = None
                 await self.settled()
-        await self.choose("entry-nora")
+        before, answer = self.wall(), await self.choose("entry-nora")
         refused = await self.start("room-beta", "Z")
         await self.settled()
-        where = f"seed {seed}, after {story}, then nora and a song: {self.wall()}"
+        where = f"seed {seed}, after {story}, then {before}, nora {answer} and a song: {self.wall()}"
         self.assertIsNone(refused, where)
         self.assertEqual(self.plays[-1], ("nora", "spotify:track:" + "Z" * 22), where)
         self.assertEqual((self.wall()["chosen"], self.wall()["playing"]), ("entry-nora", "entry-nora"), where)
@@ -298,7 +304,8 @@ class HouseTests(unittest.IsolatedAsyncioTestCase):
         await self.half_an_hour()
         await self.settled()
         where = f"seed {seed}, after {story}, then half an hour of silence: {self.wall()}"
-        self.assertEqual((self.wall()["chosen"], self.wall()["playing"], self.user), (HOME, HOME, "huset"), where)
+        self.assertEqual((self.wall()["chosen"], self.wall()["playing"], self.user),
+                         (self.huset, self.huset, PEOPLE[self.huset]), where)
 
     async def test_a_home_with_one_account_is_asked_and_told_nothing_new(self):
         for entry_id in ("entry-nora", "entry-emil"):
@@ -320,6 +327,26 @@ class HouseTests(unittest.IsolatedAsyncioTestCase):
         for seed in range(first, first + SEEDS):
             with self.subTest(seed=seed):
                 await self.evening(seed)
+
+
+class ChosenHusetTests(HouseTests):
+    """The same evenings where Emil's profile is the kitchen screen's own: »Huset« by the family's choice."""
+
+    huset = "entry-emil"
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        home = self.hass.config_entries.async_get_entry(HOME)
+        self.hass.config_entries.async_update_entry(home, options={**home.options, "home_profile": sha("emil")})
+        await self.settled()
+
+    async def test_nobody_is_refused_while_huset_is_free(self):
+        await self.choose("entry-nora")
+        for out in ({"nora"}, {"huset"}, {"nora", "huset"}):
+            with self.subTest(out=out):
+                self.out = out
+                self.assertIsNone(await self.start("room-alpha", "ABC"[len(self.plays) % 3]))
+                self.assertEqual((self.plays[-1][0], self.wrong), ("emil", []))
 
 
 if __name__ == "__main__":

@@ -83,9 +83,10 @@ class _Start:
         self._data = data
         # Whose login it plays with: the chosen person's; a paused song goes on as whoever it belongs to.
         profiles = data.profiles
-        self.account = None if profiles is None else (
+        self.asked = None if profiles is None else (
             profiles.playing_account.id if media_id.startswith(RESUME_PREFIX) else profiles.chosen
         )
+        self.account = self.asked  # »Huset« instead, when that person listens elsewhere (Profiles.login_for)
         self.logged_in = media_id.startswith(RESUME_PREFIX)  # the engine was that person's when the start needed it
         self.room_id = room_id
         self.content = media_id, list_uri
@@ -94,9 +95,11 @@ class _Start:
         self.done = asyncio.Event()
         self.error: Exception | None = None
 
-    @property
-    def press(self) -> tuple:
-        return self.room_id, self.content, self.account
+    def same_press(self, other: _Start) -> bool:
+        """The same thing, here, for the same person: also when the start has changed the choice to »Huset«."""
+        return (self.room_id, self.content) == (other.room_id, other.content) and (
+            other.asked in (self.asked, self.account)
+        )
 
     @property
     def wanted(self) -> bool:
@@ -642,7 +645,7 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
             self._allowed("play_context")
         data = self._entry.runtime_data
         running, start = data.start, _Start(data, self.room_id, media_id, list_uri)
-        if running is not None and running.press == start.press:
+        if running is not None and running.same_press(start):
             if not running.done.is_set():
                 # A double tap: the same song is already on its way here. One start, one answer.
                 await running.done.wait()

@@ -43,3 +43,7 @@ EVENT_PLAYBACK_CHANGED = "podconnect_playback_changed"
 CONF_SPEAKERS_URL = "speakers_url"
 
 CONF_ROOM_AREAS = "room_areas"
+
+# In the home's options: which of its Spotify accounts (sha256 of the account id) the family uses as the home's own.
+# Without it, it is the home's first account.
+CONF_HOME_PROFILE = "home_profile"

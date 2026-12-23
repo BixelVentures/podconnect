@@ -16,8 +16,25 @@ from homeassistant.helpers import area_registry as ar, config_entry_oauth2_flow
 from homeassistant.helpers.selector import AreaSelector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .const import CONF_ROOM_AREAS, CONF_SPEAKERS_URL, DOMAIN, LOGGER, SPOTIFY_API, SPOTIFY_SCOPES
-from .profiles import PICTURE, PROFILE_OF, home_confirmed, homes, is_profile
+from .const import (
+    CONF_HOME_PROFILE,
+    CONF_ROOM_AREAS,
+    CONF_SPEAKERS_URL,
+    DOMAIN,
+    LOGGER,
+    SPOTIFY_API,
+    SPOTIFY_SCOPES,
+)
+from .profiles import (
+    PICTURE,
+    PROFILE_OF,
+    home_confirmed,
+    home_of,
+    home_profile_options,
+    homes,
+    is_home_profile,
+    is_profile,
+)
 from .speakers import SpeakersClient, SpeakersError, speakers_url
 from .targets import configured_alias_targets
 
@@ -25,6 +42,14 @@ from .targets import configured_alias_targets
 # The speaker knows a person by the hash of the user name it logs in with, PodConnect by the hash of the id. Nothing
 # promises that Spotify spells both alike, but letter case and escaping cannot change a name of these characters.
 _SAME_NAME = re.compile(r"[a-z0-9._-]+")
+
+
+def _home_profile_schema(chosen: bool) -> vol.Schema:
+    return vol.Schema({vol.Required(CONF_HOME_PROFILE, default=chosen): bool})
+
+
+def _choose_home_profile(hass, home, user: str | None, wanted: bool) -> None:
+    hass.config_entries.async_update_entry(home, options=home_profile_options(home, user, wanted))
 
 
 class PodConnectFlowHandler(config_entry_oauth2_flow.AbstractOAuth2FlowHandler, domain=DOMAIN):
@@ -37,7 +62,7 @@ class PodConnectFlowHandler(config_entry_oauth2_flow.AbstractOAuth2FlowHandler, 
     @staticmethod
     @callback
     def async_get_options_flow(config_entry):
-        return PodConnectOptionsFlow(config_entry)
+        return (ProfileOptionsFlow if is_profile(config_entry) else PodConnectOptionsFlow)(config_entry)
 
     @property
     def logger(self) -> logging.Logger:
@@ -101,9 +126,23 @@ class PodConnectFlowHandler(config_entry_oauth2_flow.AbstractOAuth2FlowHandler, 
         picture = next((i["url"] for i in images if isinstance(i, dict) and isinstance(i.get("url"), str)), None) if (
             isinstance(images, list)
         ) else None
-        return self.async_create_entry(
-            title=name, data={**data, PROFILE_OF: found[0].entry_id, PICTURE: picture}
-        )
+        self._person = {**data, PROFILE_OF: found[0].entry_id, PICTURE: picture}
+        return await self.async_step_home_profile()
+
+    async def async_step_home_profile(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """The one question about an added person: whether theirs is the Spotify the home goes back to."""
+        name = self._person[CONF_NAME]
+        if user_input is None:
+            return self.async_show_form(
+                step_id="home_profile",
+                data_schema=_home_profile_schema(False),
+                description_placeholders={"name": name},
+            )
+        self._abort_if_unique_id_configured()  # The same login may have been added while the question stood.
+        found = homes(self.hass)
+        if user_input.get(CONF_HOME_PROFILE) and len(found) == 1:
+            _choose_home_profile(self.hass, found[0], self.unique_id, True)
+        return self.async_create_entry(title=name, data=self._person)
 
     async def async_step_reauth(self, entry_data: Mapping[str, Any]) -> ConfigFlowResult:
         """Start reauth."""
@@ -117,6 +156,29 @@ class PodConnectFlowHandler(config_entry_oauth2_flow.AbstractOAuth2FlowHandler, 
             return self.async_show_form(step_id="reauth_confirm")
         return await self.async_step_pick_implementation(
             user_input={"implementation": self._get_reauth_entry().data["auth_implementation"]}
+        )
+
+
+class ProfileOptionsFlow(OptionsFlow):
+    """An added person has no speakers of their own: only whether theirs is the home's own Spotify."""
+
+    def __init__(self, entry) -> None:
+        self._entry = entry
+
+    async def async_step_init(self, user_input=None):
+        return await self.async_step_home_profile(user_input)
+
+    async def async_step_home_profile(self, user_input=None):
+        home = home_of(self.hass, self._entry)
+        if home is None:
+            return self.async_abort(reason="configuration_changed")
+        if user_input is not None:
+            _choose_home_profile(self.hass, home, self._entry.unique_id, user_input[CONF_HOME_PROFILE])
+            return self.async_create_entry(title="", data=dict(self._entry.options))
+        return self.async_show_form(
+            step_id="home_profile",
+            data_schema=_home_profile_schema(is_home_profile(home, self._entry.unique_id)),
+            description_placeholders={"name": self._entry.title},
         )
 
 
@@ -140,6 +202,11 @@ class PodConnectOptionsFlow(OptionsFlow):
     def _unchanged(self):
         return dict(self._entry.options) == self._original_options
 
+    def _shares_the_home(self):
+        """Only a home with more than one Spotify account has something to choose."""
+        profiles = getattr(getattr(self._entry, "runtime_data", None), "profiles", None)
+        return profiles is not None and profiles.on
+
     async def async_step_init(self, user_input=None):
         errors = {}
         if user_input is not None:
@@ -151,6 +218,10 @@ class PodConnectOptionsFlow(OptionsFlow):
             else:
                 if not self._unchanged():
                     return self.async_abort(reason="configuration_changed")
+                if CONF_HOME_PROFILE in user_input:
+                    self._options = home_profile_options(
+                        self._entry, self._entry.unique_id, user_input[CONF_HOME_PROFILE]
+                    )
                 self._options.pop(CONF_SPEAKERS_URL, None)
                 if value:
                     self._options[CONF_SPEAKERS_URL] = value
@@ -170,7 +241,12 @@ class PodConnectOptionsFlow(OptionsFlow):
                 {
                     vol.Optional(
                         CONF_SPEAKERS_URL, default=self._options.get(CONF_SPEAKERS_URL, "")
-                    ): str
+                    ): str,
+                    **(
+                        _home_profile_schema(is_home_profile(self._entry, self._entry.unique_id)).schema
+                        if self._shares_the_home()
+                        else {}
+                    ),
                 }
             ),
             errors=errors,
