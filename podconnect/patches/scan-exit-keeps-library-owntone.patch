@@ -1,0 +1,25 @@
+--- a/src/library.c
++++ b/src/library.c
+@@ -300,6 +300,10 @@
+ static void
+ purge_cruft(time_t start, enum scan_kind scan_kind)
+ {
++  // A scan cut short by exit has not refreshed everything it would keep
++  if (scan_exit)
++    return;
++
+   DPRINTF(E_DBG, L_LIB, "Purging old library content\n");
+   if (scan_kind > 0)
+     db_purge_cruft_bysource(start, scan_kind);
+--- a/tests/rss_probe_transaction_owner.inc.c
++++ b/tests/rss_probe_transaction_owner.inc.c
+@@ -283,6 +283,9 @@
+   sql = sqlite3_mprintf("INSERT INTO playlistitems(playlistid,filepath) VALUES(%d,'original-sentinel')", id);
+   assert(sqlite3_exec(startup_connection, sql, NULL, NULL, NULL) == SQLITE_OK);
+   sqlite3_free(sql);
++  /* A feed is older than the scan that refreshes it; never let the clock's second decide that. */
++  assert(sqlite3_exec(startup_connection, "UPDATE playlists SET db_timestamp=db_timestamp-60 WHERE type=4", NULL, NULL, NULL) == SQLITE_OK);
++  assert(sqlite3_changes(startup_connection) == 1);
+   if (mode == RSS_DELETE)
+     assert(pthread_create(&add_actor, NULL, rss_add_feed, NULL) == 0);
+   else if (mode == RSS_META)
