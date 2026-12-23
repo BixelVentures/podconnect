@@ -614,7 +614,7 @@ class ProfileTests(World):
                     if code:
                         refused = await self.refused(self.start())
                         self.assertEqual((refused[0], refused[1]["outcome"]), (code, "nothing_happened"))
-                        self.assertEqual(refused[1]["name"], "Huset" if who == HOME else "Nora")
+                        self.assertEqual(refused[1]["name"], "Account Alpha" if who == HOME else "Nora")
                         profiles_.account(HOME).api._rate_limited_until = None
                         with self.assertRaises(ProfileRefused):
                             await api.transfer(ENGINE)

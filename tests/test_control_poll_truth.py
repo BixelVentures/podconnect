@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-from test_control_errors import HomeAssistantError, SpotifyApiError
+from test_control_errors import LOGIN, HomeAssistantError, SpotifyApiError
 
 ROOT = Path(__file__).parents[1]
 
@@ -43,6 +43,7 @@ def entity():
         "Base": Base,
         "SpotifyApiError": SpotifyApiError,
         "HomeAssistantError": HomeAssistantError,
+        **LOGIN,
     }
     exec(compile(module, "<shipped control methods>", "exec"), ns)  # noqa: S102 - Shipped methods only.
     obj = ns["Entity"]()

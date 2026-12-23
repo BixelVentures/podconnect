@@ -18,6 +18,7 @@ from typing import Any
 from aiohttp import ClientError, ClientSession, ClientTimeout
 from homeassistant.const import CONF_ACCESS_TOKEN
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import OAuth2TokenRequestReauthError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.config_entry_oauth2_flow import OAuth2Session
 
@@ -65,7 +66,11 @@ class SpotifyBudgetExceeded(SpotifyApiError):
 
 
 class LoginNeeded(SpotifyApiError):
-    """An added person's login has ended; Home Assistant asks that person for a new one."""
+    """An added person's login has ended; Home Assistant asks that person for a new one. `account`: their name."""
+
+    def __init__(self, message: str, account: str = "") -> None:
+        super().__init__(message)
+        self.account = account
 
 
 class ProfileRefused(SpotifyApiError):
@@ -379,8 +384,12 @@ class SpotifyApi:
         starts: bool = False,
         new_content: bool = False,
     ) -> Any:
-        async with asyncio.timeout(self.ANSWER_BUDGET_S):
-            await self._session.async_ensure_token_valid()
+        try:
+            async with asyncio.timeout(self.ANSWER_BUDGET_S):
+                await self._session.async_ensure_token_valid()
+        except OAuth2TokenRequestReauthError as err:
+            err.account = self.owner()[0]  # Whose it is, for who asked (reasons.explain). Home Assistant acts on it.
+            raise
         token = self._session.token[CONF_ACCESS_TOKEN]
         if execution_guard is not None and not execution_guard():
             raise SpotifyApiError("Command admission expired")
@@ -525,7 +534,8 @@ class SpotifyApi:
                 raise cause  # The song could not be sent either: nothing is changed for it.
             return
         if unclear:
-            raise ProfileRefused("profile_unconfirmed", name) from cause
+            ended = isinstance(cause, (LoginNeeded, OAuth2TokenRequestReauthError))
+            raise ProfileRefused("spotify_login_needed" if ended else "profile_unconfirmed", name) from cause
         if playing and device != engine:
             raise ProfileRefused("profile_plays_elsewhere", name)
 

@@ -6,7 +6,7 @@ import re
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock
-from test_control_errors import SpotifyApiError, HomeAssistantError
+from test_control_errors import LOGIN, SpotifyApiError, HomeAssistantError
 
 ROOT = Path(__file__).parents[1] / 'custom_components/podconnect'
 MEDIA = SimpleNamespace(**{k:k.lower() for k in ('TRACK','ARTIST','ALBUM','PLAYLIST','PODCAST','EPISODE')})
@@ -21,7 +21,7 @@ def methods(file, names, namespace=None):
     if not nodes:
         nodes = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in names]
     future = ast.ImportFrom(module='__future__', names=[ast.alias(name='annotations')], level=0)
-    ns = dict(SpotifyApiError=SpotifyApiError, HomeAssistantError=HomeAssistantError, MediaClass=MEDIA,
+    ns = dict(SpotifyApiError=SpotifyApiError, HomeAssistantError=HomeAssistantError, **LOGIN, MediaClass=MEDIA,
               SearchMedia=SimpleNamespace, _SEARCH_KINDS={'tracks':('track','track')},
               vol=VOL, json=json, re=re,
               _SEARCH_URI=re.compile(r'^spotify:track:[A-Za-z0-9]{22}$'),

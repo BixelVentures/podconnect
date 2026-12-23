@@ -17,7 +17,13 @@ class SpotifyApiError(Exception):
     pass
 
 
+class LoginEnded(Exception):
+    """Home Assistant's OAuth2TokenRequestReauthError."""
+
+
 HomeAssistantError = HAError
+# What the shipped methods take from elsewhere for a login that has ended: tests/ha_framework/test_login_needed.py
+LOGIN = dict(OAuth2TokenRequestReauthError=LoginEnded, unread=lambda message, cause: HomeAssistantError(message))
 
 
 def load_send(name="_send"):
@@ -30,6 +36,7 @@ def load_send(name="_send"):
         asyncio=asyncio,
         SpotifyApiError=SpotifyApiError,
         HomeAssistantError=HomeAssistantError,
+        **LOGIN,
         select_playback_source=T["select_playback_source"],
         library_api=lambda data: data.library_api,
     )

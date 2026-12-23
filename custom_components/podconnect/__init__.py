@@ -49,6 +49,7 @@ from .profiles import (
     register_profile_service,
     removed,
 )
+from .reasons import unread
 from .speaker_rules import OPTION as SPEAKER_RULES
 from .speaker_rules_service import register_speaker_rules_services
 from .speakers import SpeakersClient
@@ -242,14 +243,12 @@ def _register_services(hass: HomeAssistant) -> None:
             try:
                 scope = library_scope(entry, owner)
                 items = await getattr(library_api(owner), method_name)()
-            except SpotifyApiError as err:
+            except (SpotifyApiError, OAuth2TokenRequestReauthError) as err:
                 if getattr(err, "status", None) == 429:
                     raise HomeAssistantError(
                         f"Spotify rate limited {method_name}; try again later"
                     ) from err
-                raise HomeAssistantError(
-                    f"Spotify library request failed: {err}"
-                ) from err
+                raise unread(f"Spotify library request failed: {err}", err) from err
             _same_person(hass, entry, owner, scope)
             return _track_list(items, entry.entry_id)
 
@@ -286,13 +285,13 @@ def _register_services(hass: HomeAssistant) -> None:
             scope = library_scope(entry, owner)
             try:
                 result = await library_api(owner).search(query, types="track", limit=limit)
-            except SpotifyApiError as err:
+            except (SpotifyApiError, OAuth2TokenRequestReauthError) as err:
                 current(hass, entry.entry_id, owner)
                 if getattr(err, "status", None) == 429:
                     raise HomeAssistantError(
                         "Spotify rate limited search; try again later"
                     ) from err
-                raise HomeAssistantError("Spotify search failed") from err
+                raise unread("Spotify search failed", err) from err
             _same_person(hass, entry, owner, scope)
             return _search_projection(result, entry.entry_id, query, limit)
 

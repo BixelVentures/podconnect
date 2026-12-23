@@ -25,7 +25,7 @@ from homeassistant.components.media_player import (
     RepeatMode,
 )
 from homeassistant.core import callback
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, OAuth2TokenRequestReauthError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
@@ -39,7 +39,7 @@ from .api import SpotifyApiError
 from .const import DOMAIN, LOGGER
 from .coordinator import PodConnectCoordinator
 from .native_start import start_guards
-from .reasons import explain
+from .reasons import explain, unread
 from .room_player import async_setup_rooms, room_device_key, room_unique_id
 from .targets import configured_alias_targets, select_playback_source
 
@@ -443,9 +443,11 @@ class PodConnectMediaPlayer(
             if isinstance(err, asyncio.CancelledError):
                 raise
             await self.coordinator.async_request_refresh()
-            if isinstance(err, SpotifyApiError):
-                failed = HomeAssistantError(f"Spotify rejected the command: {err}")
-                raise (explain(failed, err) if getattr(err, "code", None) else failed) from err
+            if isinstance(err, (SpotifyApiError, OAuth2TokenRequestReauthError)):
+                failed = f"Spotify rejected the command: {err}"
+                raise (
+                    explain(HomeAssistantError(failed), err) if getattr(err, "code", None) else unread(failed, err)
+                ) from err
             raise
         if generation == self._command_generation:
             self._optimistic_poll_floor = self.coordinator.poll_sequence
@@ -979,8 +981,8 @@ class PodConnectMediaPlayer(
         want = type_map.get((media_type or "").lower(), "track")
         try:
             data = await library_api(self.coordinator.config_entry.runtime_data).search(query, want)
-        except SpotifyApiError as err:
-            raise HomeAssistantError(f"Spotify search failed: {err}") from err
+        except (SpotifyApiError, OAuth2TokenRequestReauthError) as err:
+            raise unread(f"Spotify search failed: {err}", err) from err
         for item in (data.get(want + "s") or {}).get("items", []):
             if item and item.get("uri"):
                 return item["uri"]
@@ -1125,8 +1127,8 @@ class PodConnectMediaPlayer(
                 types = ",".join(sel)
         try:
             data = await library_api(self.coordinator.config_entry.runtime_data).search(query.search_query, types)
-        except SpotifyApiError as err:
-            raise HomeAssistantError(f"Spotify search failed: {err}") from err
+        except (SpotifyApiError, OAuth2TokenRequestReauthError) as err:
+            raise unread(f"Spotify search failed: {err}", err) from err
 
         results = []
         for key, (media_class, media_type) in _SEARCH_KINDS.items():
