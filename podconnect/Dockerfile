@@ -6,6 +6,8 @@ ARG BUILD_FROM=ghcr.io/home-assistant/amd64-base-debian:bookworm
 FROM golang:1.22-bookworm@sha256:3d699e4d15d0f8f13c9195c0632a16702b8cbdece2955af1c23b37ae5d55a253 AS manager-build
 WORKDIR /src
 COPY manager/ ./
+# The installer's tests read the integration where the repository has it: ../../custom_components from the manager.
+COPY --from=integration . /custom_components/podconnect/
 RUN go vet ./... && go test ./... \
   && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /podconnect-manager .
 
