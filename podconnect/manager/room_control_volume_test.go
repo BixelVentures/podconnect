@@ -129,8 +129,9 @@ func TestRoomVolumeConnectingDrag(t *testing.T) {
 	}
 }
 
+// A pause does not retire a volume: it belongs to the room, not to the music (room_control_volume_song_test.go).
 func TestRoomVolumeConnectingRetirement(t *testing.T) {
-	for _, reason := range []string{"pause", "transfer", "cancel", "newer-spotify", "retire", "deadline"} {
+	for _, reason := range []string{"transfer", "cancel", "newer-spotify", "retire", "deadline"} {
 		t.Run(reason, func(t *testing.T) {
 			h := connectingKitchen(t)
 			ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
@@ -138,8 +139,6 @@ func TestRoomVolumeConnectingRetirement(t *testing.T) {
 			done := h.start(t, ctx, 39)
 			time.Sleep(40 * time.Millisecond)
 			switch reason {
-			case "pause":
-				roomControl(t, `{"room_id":"r0","action":"pause"}`)
 			case "transfer":
 				h.mu.Lock()
 				h.alias, h.bindingRoom = 2, "r6"
@@ -156,7 +155,8 @@ func TestRoomVolumeConnectingRetirement(t *testing.T) {
 			if reason != "deadline" {
 				h.ready.Store(true)
 			}
-			if code := <-done; code < 400 {
+			// A newer turn on the phone took its place, like a newer one on the panel does: nothing failed.
+			if code := <-done; (code == 200) != (reason == "newer-spotify") {
 				t.Errorf("retired volume returned %d", code)
 			}
 			if strings.Contains(strings.Join(h.sent(), " "), "player/volume") {
@@ -189,6 +189,9 @@ func TestRoomVolumeUnknownOwnerIsNotIdle(t *testing.T) {
 	for _, path := range []string{"/status", "/api/outputs"} {
 		t.Run(path, func(t *testing.T) {
 			f := newControlFixture(t)
+			old := roomVolumeWait
+			roomVolumeWait = 300 * time.Millisecond
+			defer func() { roomVolumeWait = old }()
 			next := http.DefaultTransport
 			http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				if r.URL.Path == path {
@@ -211,7 +214,7 @@ func TestRoomVolumeUnknownOwnerIsNotIdle(t *testing.T) {
 }
 
 func TestRoomVolumeSeparateDragAndLateEcho(t *testing.T) {
-	for _, reason := range []string{"other-room", "api-echo", "pause-play"} {
+	for _, reason := range []string{"other-room", "api-echo"} {
 		t.Run(reason, func(t *testing.T) {
 			h := connectingKitchen(t)
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -228,14 +231,11 @@ func TestRoomVolumeSeparateDragAndLateEcho(t *testing.T) {
 				m := manualWire(h.binding, "1", 12)
 				m["origin"], m["alias_id"] = "api", float64(1)
 				h.live.applySourceEvent(h.source, "volume_action", m)
-			case "pause-play":
-				h.live.applySourceEvent(h.source, "paused", nil)
-				h.live.applySourceEvent(h.source, "playing", nil)
 			}
 			h.ready.Store(true)
 			code := <-done
 			sent := strings.Contains(strings.Join(h.sent(), " "), `/player/volume {"volume":39}`)
-			if want := reason != "pause-play"; sent != want || (code == 200) != want {
+			if !sent || code != 200 {
 				t.Errorf("%s: %d %v", reason, code, h.sent())
 			}
 		})

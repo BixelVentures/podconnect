@@ -80,7 +80,13 @@ func newControlFixture(t *testing.T) *controlFixture {
 	oldDir, oldStore, oldTransport := dataDir, store, http.DefaultTransport
 	dataDir = t.TempDir()
 	store = newRoomStore()
-	t.Cleanup(func() { dataDir, store, http.DefaultTransport = oldDir, oldStore, oldTransport })
+	t.Cleanup(func() {
+		for _, id := range []string{"r0", "r6", "r7"} {
+			volumeSequence(id).Add(1) // no volume of this test is followed any longer
+		}
+		volumeFollowers.Wait()
+		dataDir, store, http.DefaultTransport = oldDir, oldStore, oldTransport
+	})
 	rooms := `{"next_idx":8,"rooms":[` +
 		`{"id":"r0","idx":0,"name":"Køkkenalrum","homepod_name":"Køkken HomePod","homepod_id":"101"},` +
 		`{"id":"r6","idx":6,"name":"Sofuss","homepod_name":"Sofuss HomePod","homepod_id":"106"},` +
@@ -90,6 +96,9 @@ func newControlFixture(t *testing.T) *controlFixture {
 	}
 	f := &controlFixture{ownTone: "play", engineRefuse: map[string]bool{}, volumes: map[string]int{"101": 50, "106": 50, "107": 40},
 		selected: map[string]bool{"107": true}, alias: 3, registry: "reg"}
+	roomSessions.Lock() // no level left by another test
+	roomSessions.rooms = map[string]roomSession{}
+	roomSessions.Unlock()
 	oldHold := roomSelectHold
 	roomSelectHold = func(string, string, int) {}
 	t.Cleanup(func() { roomSelectHold = oldHold })
@@ -628,7 +637,7 @@ func TestQuietVolumeWithinASessionIsTheNextStartLevel(t *testing.T) {
 func TestRoomControlVolumeDragSendsOnlyTheNewestLevel(t *testing.T) {
 	f := newControlFixture(t)
 	roomVolumeSent = time.Time{}
-	roomControlOrder.mu.Lock() // a command in flight
+	roomVolumeMu.Lock() // a level in flight (a music command no longer holds a level back)
 	var wg sync.WaitGroup
 	for _, level := range []int{20, 30, 40, 50} {
 		wg.Add(1)
@@ -640,7 +649,7 @@ func TestRoomControlVolumeDragSendsOnlyTheNewestLevel(t *testing.T) {
 		}(level)
 		time.Sleep(20 * time.Millisecond) // the drag's order
 	}
-	roomControlOrder.mu.Unlock()
+	roomVolumeMu.Unlock()
 	wg.Wait()
 	if got := f.sent(); len(got) != 1 || got[0] != `POST localhost:3678/player/volume {"volume":50}` {
 		t.Fatalf("sent %q, want only the newest level", got)

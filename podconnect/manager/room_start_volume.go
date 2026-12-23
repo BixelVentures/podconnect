@@ -69,7 +69,8 @@ func markRoomAudible(roomID string, level int) {
 
 // setRoomSessionLevel records an explicit volume set on a quiet room: within a
 // session it is the room's level for the next start (the latest explicit wish
-// wins over the level the room last played at), never above the start ceiling.
+// wins over the level the room last played at). It is never above the start ceiling, unless the room played louder: then
+// a quieter choice stands as it is.
 // A room without a session needs nothing: its output volume is the level.
 func setRoomSessionLevel(roomID string, pct int) {
 	roomSessions.Lock()
@@ -78,7 +79,7 @@ func setRoomSessionLevel(roomID string, pct int) {
 	if !ok || sessionClock().Sub(session.lastAudible) >= sessionQuietAfter {
 		return
 	}
-	session.level = startLevelFor(pct)
+	session.level = min(clampPct(pct), max(session.level, startVolumePercent))
 	roomSessions.rooms[roomID] = session
 }
 
@@ -260,7 +261,7 @@ func setQuietRoomVolume(ctx context.Context, primary, room *Room, pct int) error
 	}
 	resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("owntone volume returned HTTP %d", resp.StatusCode)
+		return playerRefusal{"owntone volume", resp.StatusCode}
 	}
 	return nil
 }
