@@ -250,11 +250,8 @@ class OneAccountTests(World):
         flow.hass, flow.context, flow.handler = self.hass, {"source": SOURCE_USER}, "podconnect"
         flow.flow_id = "flow"
         with patch.object(config_flow, "async_get_clientsession", return_value=Me(200, {"id": user})):
-            result = await flow.async_oauth_create_entry(
+            return await flow.async_oauth_create_entry(
                 {"auth_implementation": "podconnect", "token": {"access_token": "x"}})
-        if result["type"] is FlowResultType.FORM:  # the one question about an added person (test_profiles_huset.py)
-            result = await flow.async_step_home_profile({"home_profile": False})
-        return result
 
     async def test_a_name_the_speaker_may_spell_otherwise_is_not_added(self):
         for user in ("Nora", "nør", "nora%20x", "nora x", "nora\n", ""):
@@ -307,9 +304,7 @@ class OneAccountTests(World):
                 )
             if wanted:
                 self.assertEqual((result["type"], result["reason"]), (FlowResultType.ABORT, wanted))
-        self.assertEqual((result["type"], result["step_id"]), (FlowResultType.FORM, "home_profile"))
-        result = await flow.async_step_home_profile({"home_profile": False})
-        self.assertEqual((result["title"], result["version"]), ("Nora", 2))
+        self.assertEqual((result["type"], result["title"], result["version"]), (FlowResultType.CREATE_ENTRY, "Nora", 2))
         self.assertEqual((result["data"]["home_entry_id"], result["data"]["picture"]),
                          (HOME, "https://i.scdn.co/image/n"))
         self.assertEqual((dict(self.home.data), self.home.version), (home, 1))

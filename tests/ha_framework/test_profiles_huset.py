@@ -514,34 +514,22 @@ class FirstAccountTests(HusetWorld):
 class ChoosingHusetTests(world.World):
     people = (EMIL,)
 
-    async def added(self, wanted):
+    async def test_an_added_account_is_a_guest_until_it_is_chosen(self):
         flow = PodConnectFlowHandler()
         flow.hass, flow.context, flow.handler = self.hass, {"source": SOURCE_USER}, "podconnect"
         flow.flow_id = "flow"
         me = world.Me(200, {"id": USERS[NORA], "display_name": "Nora"})
         with patch.object(config_flow, "async_get_clientsession", return_value=me):
-            asked = await flow.async_oauth_create_entry(
+            result = await flow.async_oauth_create_entry(
                 {"auth_implementation": "podconnect", "token": {"access_token": "x"}})
-        self.assertEqual((asked["type"], asked["step_id"], asked["description_placeholders"]),
-                         (FlowResultType.FORM, "home_profile", {"name": "Nora"}))
-        self.assertEqual(asked["data_schema"]({}), {"home_profile": False})
-        self.assertNotIn("home_profile", self.home.options)  # The question alone changes nothing.
-        return await flow.async_step_home_profile({"home_profile": wanted})
-
-    async def test_it_is_asked_when_an_account_is_added(self):
-        for wanted in (False, True):
-            with self.subTest(wanted=wanted):
-                result = await self.added(wanted)
-                self.assertEqual((result["type"], result["title"], result["version"]),
-                                 (FlowResultType.CREATE_ENTRY, "Nora", 2))
-                self.assertNotIn("home_profile", result["data"])
-        self.assertEqual(self.home.options["home_profile"], sha(USERS[NORA]))
-        await self.settled()
-        self.assertEqual(self.wall("chosen", "playing"), (HOME, HOME))
-        self.assertTrue(self.wall()["profiles"][0]["home"])  # Nora is not here yet: the home is as it was.
+        self.assertEqual((result["type"], result["title"], result["version"]),
+                         (FlowResultType.CREATE_ENTRY, "Nora", 2))
+        self.assertNotIn("home_profile", result["data"])
+        self.assertNotIn("home_profile", self.home.options)
         await self.add(NORA)
         await self.settled()
-        self.assertEqual([p["id"] for p in self.wall()["profiles"] if p["home"]], [NORA])
+        self.assertEqual([p["id"] for p in self.wall()["profiles"] if p["home"]], [HOME])
+        self.assertEqual(self.wall("chosen", "playing"), (HOME, HOME))
 
     async def options(self, entry_id, values=None):
         manager = self.hass.config_entries.options

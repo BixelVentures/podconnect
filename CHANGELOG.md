@@ -1,3 +1,9 @@
+## Speakers 0.26.148 / Control 0.10.73 — Spotify-konti, der bliver gemt
+
+- En ny Spotify-konto er gemt, så snart nogen er logget ind, også når siden lukkes eller falder i søvn undervejs. Der er intet ekstra skema bagefter: en ny konto begynder som gæst.
+- Én konto, der ikke kan indlæses, tager ikke længere rummene og de andre konti med. Kun den konto bliver bedt om et nyt login.
+- Lykkes vejen tilbage til hjemmets egen konto ikke, prøves der igen med længere og længere mellemrum.
+
 ## Speakers 0.26.147 / Control 0.10.72 — Fortsæt her
 
 - Tager en af jer sin egen musik med, fx ud i bilen, holder køkkenet den sang, I forlod, og hvor langt den var nået. Et tryk på skærmen spiller den videre fra hjemmets faste Spotify. Kræver PodVoice 2.1.174.

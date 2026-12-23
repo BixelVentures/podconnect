@@ -7,13 +7,6 @@
       "reauth_confirm": {
         "title": "Log ind i PodConnect igen",
         "description": "PodConnect skal logge ind på din Spotify-konto igen."
-      },
-      "home_profile": {
-        "title": "Spotify for {name}",
-        "description": "Hjemmets faste Spotify hedder »Huset« på væggen. Højttaleren går selv tilbage til den, og den tager over, når nogen trykker play, mens deres egen Spotify er i brug et andet sted.",
-        "data": {
-          "home_profile": "Brug som hjemmets faste Spotify"
-        }
       }
     },
     "abort": {
@@ -28,7 +21,8 @@
       "user_not_premium": "Spotify Premium kræves for at styre afspilningen.",
       "user_not_registered": "Spotify kender ikke denne person i jeres app endnu. Tilføj personen under »User Management« i Spotifys udviklerside, og prøv igen.",
       "home_not_confirmed": "PodConnect har endnu ikke set hjemmets egen Spotify-konto på højttaleren. Opdatér PodConnect Speakers, spil en sang på højttaleren med hjemmets konto, og prøv igen.",
-      "user_name_unsupported": "Denne Spotify-konto har et brugernavn, som højttaleren ikke kan genkende sikkert, så den kan ikke tilføjes. Tilføj en anden konto, eller vælg højttaleren i Spotify på telefonen som før."
+      "user_name_unsupported": "Denne Spotify-konto har et brugernavn, som højttaleren ikke kan genkende sikkert, så den kan ikke tilføjes. Tilføj en anden konto, eller vælg højttaleren i Spotify på telefonen som før.",
+      "account_saved": "Spotify-kontoen er gemt."
     },
     "create_entry": {
       "default": "Du er nu logget ind på Spotify."
