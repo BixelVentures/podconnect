@@ -94,6 +94,7 @@ class _Start:
         self.logged_in = media_id.startswith(RESUME_PREFIX)  # the engine was that person's when the start needed it
         self.room_id = room_id
         self.content = media_id, list_uri
+        self.offer = None  # the music somebody left here (followed.py), when that is what goes on
         self.login_sent = False
         self.sent_at: float | None = None
         self.replaced: set = {None}  # what the account's rooms played when it was sent
@@ -113,6 +114,8 @@ class _Start:
     def check(self) -> None:
         if not self.wanted:
             raise _Superseded
+        if self.offer is not None and self.sent_at is None:
+            self._data.profiles.followed.check(self.offer)
         if self.lost:
             raise ProfileRefused("profile_login_failed")
 
@@ -695,6 +698,10 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
                     raise running.error
                 self._tell_withdrawn(running, extra)
                 return
+        if media_id.startswith(FOLLOWED_PREFIX):  # The same goes for an offer that is over: it stops nothing.
+            if data.profiles is None:
+                raise HomeAssistantError("Nobody has left with the music here")
+            start.offer = data.profiles.followed.take(media_id.removeprefix(FOLLOWED_PREFIX))
         data.start = start
         if data.profiles is not None:
             data.profiles.followed.chosen(media_id)
@@ -729,9 +736,7 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
             if media_id.startswith(RESUME_PREFIX):
                 await self._continue_interrupted(media_id.removeprefix(RESUME_PREFIX), start)
                 return
-            followed = None
-            if media_id.startswith(FOLLOWED_PREFIX) and data.profiles is not None:
-                followed = data.profiles.followed.take(media_id.removeprefix(FOLLOWED_PREFIX))
+            followed = start.offer
             uri = followed.uri if followed else media_id if media_id.startswith("spotify:") else None
             if uri is None:
                 uri = await _search_top_uri(library_api(data), media_id, media_type)

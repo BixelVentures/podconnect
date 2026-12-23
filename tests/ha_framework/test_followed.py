@@ -3,7 +3,7 @@ Nora's profile is the kitchen screen's own here; Emil and the first account belo
 
 import asyncio
 from datetime import timedelta
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import test_profiles as world
 import test_profiles_huset as huset
@@ -19,7 +19,7 @@ HOME, NORA, EMIL, USERS = world.HOME, world.NORA, world.EMIL, world.USERS
 SONG, NEXT, LATER, CARS = (f"spotify:track:{letter * 22}" for letter in "ABCD")
 MINE, SPOTIFYS = "spotify:playlist:" + "P" * 22, "spotify:playlist:37i9" + "P" * 18
 COVER = "https://i.scdn.co/image/cover"
-CONFIRM_S = followed.CONFIRM_S  # the real times
+CONFIRM_S, RETURN_S = followed.CONFIRM_S, getattr(followed, "RETURN_S", 0)  # the real times
 
 
 def heard(uri=CARS, at=9000, device="car", **more):
@@ -42,8 +42,8 @@ class FollowedWorld(huset.HusetWorld):
     async def asyncSetUp(self):
         self.closed, self.no, self.bodies = set(), {}, []
         self.track, self.list, self.mark, self.coming, self.queue_status = track(), None, "1", [], 200
-        for name, value in (("CONFIRM_S", (0.01,) * 10), ("LOOK_S", 0.03), ("QUEUE_S", 0)):
-            patcher = patch.object(followed, name, value)
+        for name, value in (("CONFIRM_S", (0.01,) * 10), ("LOOK_S", 0.03), ("QUEUE_S", 0), ("RETURN_S", 0)):
+            patcher = patch.object(followed, name, value, create=True)
             patcher.start()
             self.addCleanup(patcher.stop)
         # The offer's own questions. (The home's account reader also reads whoever the speaker is logged in as.)
@@ -99,7 +99,10 @@ class FollowedWorld(huset.HusetWorld):
         self.asked.reset_mock()
         await self.data.rooms.async_refresh()
 
-    async def offered(self, person=EMIL, **what):
+    async def offered(self, person=EMIL, seen=False, **what):
+        """`seen`: the kitchen saw the song coming in its list."""
+        if seen:
+            await self.plays(person, uri=CARS, context=what["context"], coming=[(what.get("uri", SONG), False)])
         await self.plays(person, **what)
         await self.silent(heard(), person)
         await self.until(lambda: self.offer() and self.wall("playing") == (NORA,))
@@ -334,10 +337,185 @@ class OfferTests(FollowedWorld):
         await self.go_on(self.offer())  # And the offer is still Huset's.
         self.assertEqual(self.sent("login", "play"), [("login", USERS[NORA]), ("play", USERS[NORA], USERS[NORA])])
 
+    async def test_the_song_stands_where_speakers_last_said_when_it_was_away(self):
+        """Speakers restarts and the music ends with it. Nobody heard the song go on."""
+        for away in (90, 200):  # The song has 183 seconds left.
+            with self.subTest(away=away):
+                await self.plays(at=60_000)
+                rooms = self.data.rooms
+                rooms.read_at -= timedelta(seconds=away)
+                rooms.async_update_listeners()
+                self.speakers_down = True
+                await rooms.async_refresh()
+                self.speakers_down = False
+                await self.silent(heard())
+                await self.until(self.offer)
+                self.assertEqual(self.offer()["position_ms"], 60_000)
+
+    async def test_a_home_without_a_chosen_profile_is_as_before(self):
+        self.agree(None)
+        await self.settled()
+        await self.plays()
+        self.assertEqual(self.sent("queue"), [])
+        await self.silent(heard())
+        await asyncio.sleep(0.1)
+        await self.settled()
+        self.assertEqual((self.offer(), self.asked.call_count, self.sent("login", "queue")), (None, 0, []))
+        self.assertEqual(self.wall("chosen", "playing"), (EMIL, EMIL))
+
+    async def test_it_goes_when_no_profile_is_the_homes_own_any_more(self):
+        await self.offered()
+        self.agree(None)
+        await self.gone()
+
+
+class ReturnTests(FollowedWorld):
+    """»Huset« comes back by itself, but never over music."""
+
+    async def test_the_offer_is_there_at_once_and_huset_comes_back_when_it_has_been_quiet_a_while(self):
+        self.assertTrue(60 <= RETURN_S <= 120)
+        with patch.object(followed, "RETURN_S", 0.3):
+            await self.plays()
+            await self.silent(heard())
+            await self.until(self.offer)
+            offer = self.offer()
+            self.assertEqual((self.wall("chosen", "playing", "phase"), self.sent("login")), ((EMIL, EMIL, "ready"), []))
+            await self.until(lambda: self.wall("playing") == (NORA,))
+        self.assertEqual((self.offer(), self.sent("login")), (offer, [("login", USERS[NORA])]))
+
+    async def back(self, state="playing"):
+        """He picks the kitchen on his phone again."""
+        self.phones.clear()
+        self.user, self.music = USERS[EMIL], state
+        await self.data.rooms.async_refresh()
+
+    async def still_his(self, state="playing"):
+        await self.until(lambda: self.data.profiles._trying is None)
+        await self.settled()
+        self.assertEqual((self.sent("login", "play"), self.music, self.user), ([], state, USERS[EMIL]))
+        self.assertEqual(self.wall("chosen", "playing", "phase"), (EMIL, EMIL, "ready"))
+
+    async def test_music_that_comes_straight_back_plays_on(self):
+        with patch.object(followed, "RETURN_S", 0.2):
+            await self.plays()
+            await self.silent(heard())
+            await self.until(self.offer)
+            await self.back()
+            self.assertIsNone(self.offer())
+            await asyncio.sleep(0.4)
+        await self.still_his()
+
+    async def test_music_that_is_back_while_husets_login_is_fetched_plays_on(self):
+        """The kitchen's rows still say silence then: they are read again just before the speaker changes."""
+        for state in ("playing", "paused"):
+            with self.subTest(state=state):
+                await self.plays()
+                asked, gate, session = asyncio.Event(), asyncio.Event(), self.data.profiles.account(NORA).session
+
+                async def slow():
+                    asked.set()
+                    await gate.wait()
+
+                with patch.object(session, "async_ensure_token_valid", slow):
+                    await self.silent(heard())
+                    await asyncio.wait_for(asked.wait(), 5)
+                    self.phones.clear()
+                    self.user, self.music = USERS[EMIL], state
+                    gate.set()
+                    await self.still_his(state)
+
+    async def test_nothing_changes_while_speakers_does_not_answer(self):
+        await self.plays()
+        asked, gate, session = asyncio.Event(), asyncio.Event(), self.data.profiles.account(NORA).session
+
+        async def slow():
+            asked.set()
+            await gate.wait()
+
+        with patch.object(session, "async_ensure_token_valid", slow):
+            await self.silent(heard())
+            await asyncio.wait_for(asked.wait(), 5)
+            self.speakers_down = True
+            gate.set()
+            await self.until(lambda: self.data.profiles._trying is None)
+        self.speakers_down = False
+        await self.settled()
+        self.assertEqual((self.sent("login"), self.wall("playing", "phase")), ([], (EMIL, "ready")))
+
+    async def test_a_tap_never_ends_music_that_is_back(self):
+        for name in ("Spotify is asked", "the login is fetched"):
+            with self.subTest(name=name), patch.object(followed, "RETURN_S", 60):
+                self.rested()
+                await self.plays()
+                await self.silent(heard())
+                await self.until(self.offer)
+                self.log.clear()
+                session, asked, gate = self.data.profiles.account(NORA).session, asyncio.Event(), asyncio.Event()
+
+                async def slow():
+                    asked.set()
+                    await gate.wait()
+
+                if name == "Spotify is asked":
+                    self.player_gate = gate
+                    tap = asyncio.ensure_future(self.go_on(self.offer()))
+                    await self.until(lambda: self.sent("read"))
+                    await self.back()
+                    gate.set()
+                else:
+                    with patch.object(self.data.profiles.account(NORA).api, "refuse_elsewhere", AsyncMock()), \
+                            patch.object(session, "async_ensure_token_valid", slow):
+                        tap = asyncio.ensure_future(self.go_on(self.offer()))
+                        await asyncio.wait_for(asked.wait(), 5)
+                        self.phones.clear()
+                        self.user, self.music = USERS[EMIL], "playing"  # Not in the rooms PodConnect has read.
+                        gate.set()
+                        await asyncio.wait([tap], timeout=5)
+                self.assertEqual((await self.refused(tap))[0], "offer_gone")
+                await self.still_his()
+
+    async def test_whoever_chooses_their_own_profile_again_keeps_it(self):
+        """The newest choice stands, also when it is the one there already was: they stay for the usual half hour."""
+        for when in ("before the answer", "while the offer is shown"):
+            with self.subTest(when=when), patch.object(followed, "RETURN_S", 0.1):
+                await self.plays()
+                self.player_gate = asyncio.Event()
+                await self.silent(heard())
+                if when == "before the answer":
+                    await self.until(self.reads)
+                    self.assertTrue((await self.choose(EMIL))["ok"])
+                self.player_gate.set()
+                await self.until(self.offer)
+                if when != "before the answer":
+                    self.assertTrue((await self.choose(EMIL))["ok"])
+                await asyncio.sleep(0.3)
+                await self.settled()
+                self.assertEqual((self.sent("login"), self.wall("chosen", "playing")), ([], (EMIL, EMIL)))
+                self.assertIsNotNone(self.offer())
+
+    async def test_whoever_chooses_huset_while_it_comes_back_and_the_music_too_gets_it_next(self):
+        await self.plays()
+        asked, gate, session = asyncio.Event(), asyncio.Event(), self.data.profiles.account(NORA).session
+
+        async def slow():
+            asked.set()
+            await gate.wait()
+
+        with patch.object(session, "async_ensure_token_valid", slow):
+            await self.silent(heard())
+            await asyncio.wait_for(asked.wait(), 5)
+            press = asyncio.ensure_future(self.choose(NORA))
+            await asyncio.sleep(0.05)
+            await self.back()
+            gate.set()
+            answer = await press
+        self.assertEqual((answer["ok"], answer["chosen"], self.music, self.sent("login")), (True, NORA, "playing", []))
+        self.assertEqual(self.wall("chosen", "playing", "phase"), (NORA, EMIL, "next_start"))
+
 
 class GoOnTests(FollowedWorld):
     async def test_one_tap_goes_on_as_huset_and_leaves_the_other_alone(self):
-        await self.go_on(await self.offered(context=MINE, state="paused"))
+        await self.go_on(await self.offered(seen=True, context=MINE, state="paused"))
         self.assertEqual(self.sent("login", "play"), [("play", USERS[NORA], USERS[NORA])])
         self.assertEqual(self.bodies[-1], {
             "context_uri": MINE, "offset": {"uri": SONG}, "position_ms": 151_000})
@@ -370,7 +548,7 @@ class GoOnTests(FollowedWorld):
                 self.rested()
                 self.closed, self.no["list"] = {MINE.rsplit(":", 1)[1]} if closed else set(), refused
                 await self.go_on(await self.offered(
-                    context=context, state="paused", coming=[(NEXT, True), (LATER, False)]))
+                    seen=bool(context), context=context, state="paused", coming=[(NEXT, True), (LATER, False)]))
                 self.assertEqual(self.bodies[-1], {"uris": [SONG, NEXT, LATER], "position_ms": 151_000})
                 self.assertEqual({user for kind, user, *_ in self.sent("play", "playlist")}, {USERS[NORA]})
 
@@ -378,6 +556,31 @@ class GoOnTests(FollowedWorld):
         await self.plays(context=MINE, coming=[(NEXT, True), (LATER, False)])
         await self.go_on(await self.offered(uri=NEXT, context=MINE, coming=[(LATER, False)]))
         self.assertEqual(self.bodies[-1]["uris"], [NEXT, LATER])
+
+    async def test_whether_the_first_song_is_in_the_list_is_not_guessed(self):
+        """Emil moved his music here in the middle of a song; perhaps somebody had added it. The kitchen's own next
+        songs always play."""
+        await self.go_on(await self.offered(context=MINE, coming=[(LATER, False)]))
+        self.assertEqual(self.bodies[-1]["uris"], [SONG, LATER])
+
+    async def test_a_list_that_was_started_here_goes_on_as_the_list(self):
+        for name, uri, extra in (("at a song", SONG, {"extra": {"context_uri": MINE}}), ("the list", MINE, {})):
+            with self.subTest(name=name):
+                self.rested()
+                await self.on_speaker(EMIL)
+                await self.call(
+                    "play_media", "room-alpha", media_content_type="music", media_content_id=uri, **extra)
+                self.assertEqual(self.sent("play"), [("play", USERS[EMIL], USERS[EMIL])])
+                await self.plays(context=MINE, coming=[(LATER, False)])
+                self.data.start.sent_at -= 60  # A minute later
+                await self.silent(heard())
+                await self.until(self.offer)
+                await self.go_on(self.offer())
+                self.assertEqual(self.bodies[-1].get("context_uri"), MINE)
+
+    async def test_the_same_song_added_again_stays(self):
+        await self.go_on(await self.offered(coming=[(NEXT, True), (SONG, True), (LATER, False)]))
+        self.assertEqual(self.bodies[-1]["uris"], [SONG, NEXT, SONG, LATER])
 
     async def test_the_queue_is_read_at_home_and_only_when_it_changed(self):
         await self.plays(coming=[(NEXT, False)])
@@ -410,7 +613,7 @@ class GoOnTests(FollowedWorld):
 
     async def test_music_huset_may_not_play_is_said(self):
         self.no = {"list": 403, "songs": 403}
-        offer = await self.offered(context=MINE)
+        offer = await self.offered(seen=True, context=MINE)
         code, details = await self.refused(self.go_on(offer))
         self.assertEqual((code, details["outcome"]), ("home_cannot_play", "nothing_happened"))
         self.assertEqual(len(self.sent("play")), 2)
@@ -418,7 +621,7 @@ class GoOnTests(FollowedWorld):
 
     async def test_a_lost_answer_is_never_sent_again(self):
         self.no = {"list": 503}
-        code, details = await self.refused(self.go_on(await self.offered(context=MINE)))
+        code, details = await self.refused(self.go_on(await self.offered(seen=True, context=MINE)))
         self.assertEqual((code, details["outcome"]), ("no_answer", "unknown"))
         self.assertEqual(len(self.sent("play")), 1)
 
@@ -432,6 +635,17 @@ class GoOnTests(FollowedWorld):
     async def test_an_offer_that_is_over_starts_nothing(self):
         old = await self.offered()
         new = await self.offered(uri=NEXT)
-        await self.refused(self.go_on(old))
+        self.assertEqual(
+            await self.refused(self.go_on(old)), ("offer_gone", {"outcome": "nothing_happened"}))
         self.assertEqual(self.sent("play", "room", "login"), [])
         self.assertEqual(self.offer(), new)
+
+    async def test_an_offer_that_is_over_leaves_the_song_on_its_way_alone(self):
+        old = await self.offered()
+        self.player_gate = asyncio.Event()
+        chosen = asyncio.ensure_future(self.start(LATER))
+        await self.until(lambda: self.sent("read"))
+        self.assertEqual((await self.refused(self.go_on(old)))[0], "offer_gone")
+        self.player_gate.set()
+        await chosen
+        self.assertEqual([body["uris"] for body in self.bodies], [[LATER]])

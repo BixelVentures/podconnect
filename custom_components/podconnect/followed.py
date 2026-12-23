@@ -4,6 +4,8 @@ The home is »Huset« again, and the room they left holds the song as it was lef
 had come and what was to play next. All of that is the kitchen's own. Their login is asked one thing only: whether they
 play on another device now. After the first yes it is not read again, and nothing ever sends a command with it. What
 they hear is neither kept nor shown. Nothing of the offer survives a restart, or is in the history or the log.
+
+Only a home that has chosen its own profile has any of this: in another, »Huset« may be a person's account.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ from homeassistant.exceptions import HomeAssistantError, OAuth2TokenRequestReaut
 
 from .accounts import account_id
 from .api import LoginNeeded, ProfileRefused, SpotifyApiError
+from .reasons import explain
 from .speakers import SpeakersError
 
 FOLLOWED_PREFIX = "podconnect:followed:"
@@ -29,6 +32,9 @@ OFFER_S = 30 * 60
 # say that another device took the music; somebody who stopped it here and starts the car later is found a little late.
 # (A song that is only paused here needs none of this: the speaker itself says when another device takes it.)
 CONFIRM_S = (1, 2, 4, 8, 15, 30, 60, 120, 240, 420)
+# »Huset« is back on the speaker this long after the first yes, not at once: a change of login ends what plays, and
+# somebody who just moved the music to their phone may move it straight back.
+RETURN_S = 90
 # A song this close to its end when the music stopped had played out: nothing is on hold.
 SONG_END_MS = 3000
 # How often an offer looks at the home's own knowledge (its age, and whether the person is still logged in).
@@ -88,14 +94,15 @@ class Followed:
 
     def __init__(self, hass, entry, data, profiles) -> None:
         self._hass, self._entry, self._data, self._profiles = hass, entry, data, profiles
-        self._here: tuple | None = None  # (lent account, room row, when it was read) while their music is in a room
+        # (lent account, room row, when it was read) while their music is in a room. No time: Speakers was away since.
+        self._here: tuple | None = None
         self._asked: tuple | None = None  # whose queue was asked for, and which
-        # The song it was read at, whether somebody had added that song, and the (song, added) to come after it.
-        self._queue: tuple[str | None, bool, list[tuple[str, bool]]] = None, False, []
+        self._forget_queue()
         self._reading: asyncio.Task | None = None
         self._held: Held | None = None
         self._left = 0.0
-        self._confirmed = False
+        self._confirmed: float | None = None  # when Spotify said yes
+        self._returns = False  # whether »Huset« is still to come back by itself
         self._shown: dict | None = None
         self._task: asyncio.Task | None = None
 
@@ -106,7 +113,8 @@ class Followed:
         held = self._held
         if (
             held is None
-            or not self._confirmed
+            or self._confirmed is None
+            or not self._profiles.agreed
             or held.account.id == self._profiles.home_id  # chosen as »Huset« since: it would take their music
             or held.account.entry.disabled_by is not None
             or self._profiles.state(held.account) != READY
@@ -141,7 +149,14 @@ class Followed:
     def rooms_changed(self) -> None:
         """Music in a room ends the offer. A lent profile's music that is gone from every room may have gone along."""
         rooms, profiles = self._data.rooms, self._profiles
+        if not profiles.agreed:
+            self._forget_kitchen()
+            if self._held is not None:
+                self.end()
+            return
         if not rooms.last_update_success:
+            if self._here is not None:  # How far the song came meanwhile is not known.
+                self._here = *self._here[:2], None
             return
         playing = profiles.playing if profiles.on and profiles.playing != profiles.home_id else None
         lent = profiles.playing_account if playing == profiles.playing_account.id else None
@@ -160,17 +175,22 @@ class Followed:
         self._forget_kitchen()
         if held is not None:
             self.end()
-            self._held, self._left = held, self._hass.loop.time()
+            self._held, self._left, self._returns = held, self._hass.loop.time(), True
             self._task = self._entry.async_create_background_task(
                 self._hass, self._ask(held), "podconnect music that left", eager_start=False
             )
 
     def _forget_kitchen(self) -> None:
         self._here = self._asked = None
-        self._queue = None, False, []
+        self._forget_queue()
         if self._reading is not None:
             self._reading.cancel()
             self._reading = None
+
+    def _forget_queue(self) -> None:
+        # The list and the song it was read at, whether somebody had added that song (None: not known), and the
+        # (song, added) to come after it.
+        self._queue: tuple[str | None, str | None, bool | None, list[tuple[str, bool]]] = None, None, None, []
 
     def _hold(self, account, row: dict, read_at, left_at) -> Held | None:
         track = row.get("track")
@@ -181,7 +201,7 @@ class Followed:
             position += max(0, round((left_at - read_at).total_seconds() * 1000))
             if position > track["duration_ms"] - SONG_END_MS:
                 return None  # It had played out.
-        added, coming = self._known(track["uri"])
+        added, coming = self._known(row)
         artists, list_uri, artwork = track.get("artists"), row.get("context_uri"), track.get("artwork_url")
         return Held(
             id=secrets.token_hex(16),
@@ -193,8 +213,8 @@ class Followed:
             duration_ms=track["duration_ms"],
             artwork_url=artwork if isinstance(artwork, str) and artwork else None,
             position_ms=position,
-            # A song that somebody added is not in the list, which could not begin at it.
-            list_uri=list_uri if not added and isinstance(list_uri, str) and _LIST.fullmatch(list_uri) else None,
+            # A song that somebody added is not in the list, which could not begin at it. Not known: its own songs.
+            list_uri=list_uri if added is False and isinstance(list_uri, str) and _LIST.fullmatch(list_uri) else None,
             coming=tuple(uri for uri, _ in coming),
         )
 
@@ -204,10 +224,12 @@ class Followed:
         track = row.get("track")
         if not _playable(track):
             return
-        asked = account.id, row["id"], track["uri"], row.get("queue_mark")
+        asked = account.id, row["id"], row.get("context_uri"), track["uri"], row.get("queue_mark")
         if asked == self._asked:
             return
         self._asked = asked
+        if self._known(row)[0] is None and self._began_here(row):
+            self._queue = row["context_uri"], track["uri"], False, self._known(row)[1]
         if self._reading is not None:
             self._reading.cancel()
         self._reading = self._entry.async_create_background_task(
@@ -215,7 +237,6 @@ class Followed:
         )
 
     async def _read_queue(self, user: str, row: dict) -> None:
-        song = row["track"]["uri"]
         await asyncio.sleep(QUEUE_S)
         try:
             state = await self._data.speakers.room_queue_state({
@@ -229,15 +250,26 @@ class Followed:
         except (SpeakersError, KeyError, TypeError):
             pass  # What is known already, or only the song.
         else:
-            self._queue = song, self._known(song)[0], rows
+            self._queue = row.get("context_uri"), row["track"]["uri"], self._known(row)[0], rows
         self._reading = None
 
-    def _known(self, song: str) -> tuple[bool, list[tuple[str, bool]]]:
-        """Whether somebody had added this song, and what comes after it. The queue may be from the song before."""
-        read_at, added, rows = self._queue
-        if song == read_at:
-            return added, rows
-        return next(((was, rows[n + 1:]) for n, (uri, was) in enumerate(rows) if uri == song), (False, []))
+    def _known(self, row: dict) -> tuple[bool | None, list[tuple[str, bool]]]:
+        """Whether somebody had added this song, and what comes after it. The queue may be from the song before. The
+        speaker says it of the songs to come only: one that already played when the kitchen saw it is not known."""
+        list_uri, read_at, added, rows = self._queue
+        song = row["track"]["uri"]
+        if song != read_at:
+            added, rows = next(((was, rows[n + 1:]) for n, (uri, was) in enumerate(rows) if uri == song), (None, []))
+        return (added if row.get("context_uri") == list_uri else None), rows
+
+    def _began_here(self, row: dict) -> bool:
+        """Whether the song is the one a room's own start began this list with."""
+        start, list_uri = self._data.start, row.get("context_uri")
+        if not list_uri or start is None or start.sent_at is None or start.room_id != row["id"]:
+            return False
+        if start.content == (list_uri, None):
+            return not start.over
+        return start.content == (row["track"]["uri"], list_uri)
 
     # --- when ---
     @callback
@@ -245,6 +277,11 @@ class Followed:
         """Somebody chose other music here: that is an answer too."""
         if not media_id.startswith(FOLLOWED_PREFIX):
             self.end()
+
+    @callback
+    def profile_chosen(self) -> None:
+        """Whoever chose, also the profile that was there already: that stands, for a loan's usual half hour."""
+        self._returns = False
 
     @callback
     def forget(self, account) -> None:
@@ -255,7 +292,7 @@ class Followed:
 
     @callback
     def end(self) -> None:
-        task, self._task, self._held, self._confirmed = self._task, None, None, False
+        task, self._task, self._held, self._confirmed = self._task, None, None, None
         if task is not None and task is not asyncio.current_task():
             task.cancel()
         self._publish()
@@ -269,17 +306,19 @@ class Followed:
                 break
             try:
                 engine = await self._data.speakers.start_identity()
-                self._confirmed = plays_elsewhere(await held.account.api.playback_state(), engine)
+                if plays_elsewhere(await held.account.api.playback_state(), engine):
+                    self._confirmed = self._hass.loop.time()
+                    break
             except (LoginNeeded, OAuth2TokenRequestReauthError):
                 break
             except (SpotifyApiError, SpeakersError, ClientError, TimeoutError):
                 continue
-            if self._confirmed:
-                self._profiles.plays_elsewhere(held.account)
-                break
-        while self._confirmed and (left := OFFER_S - self._age()) > 0:
+        while self._confirmed is not None and (left := OFFER_S - self._age()) > 0:
             self._publish()
-            await asyncio.sleep(min(LOOK_S, left))
+            quiet = self._hass.loop.time() - self._confirmed  # Music in any room would have ended this.
+            if self._returns and quiet >= RETURN_S:
+                self._returns = not self._profiles.went_along(held.account)
+            await asyncio.sleep(min(LOOK_S, left, RETURN_S - quiet if self._returns and quiet < RETURN_S else LOOK_S))
         self.end()
 
     def _age(self) -> float:
@@ -289,8 +328,17 @@ class Followed:
     def take(self, key: str) -> Held:
         held = self._current()
         if held is None or key != held.id:
-            raise HomeAssistantError("PodConnect followed music changed")
+            raise self._gone()
         return held
+
+    def check(self, held: Held) -> None:
+        """Music at home, or a newer choice, has ended the offer since the tap: that stands."""
+        if self._held is not held:
+            raise self._gone()
+
+    @staticmethod
+    def _gone() -> HomeAssistantError:
+        return explain(HomeAssistantError("The offer to go on here is gone"), code="offer_gone")
 
     async def play(self, held: Held, api, engine: str, start) -> None:
         """The same music on the home's own login: its list, or what the kitchen was to play."""
@@ -310,7 +358,7 @@ class Followed:
                     raise
         start.check()
         try:
-            await send(uris=list(dict.fromkeys((held.uri, *held.coming))))
+            await send(uris=[held.uri, *held.coming])
         except SpotifyApiError as err:
             if err.status != 403:
                 raise

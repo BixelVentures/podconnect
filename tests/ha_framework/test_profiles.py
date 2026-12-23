@@ -504,6 +504,48 @@ class ProfileTests(World):
                 await start
                 self.assertEqual(self.sent("play"), [("play", USERS[NORA], USERS[NORA])])
 
+    async def test_a_read_on_its_way_ends_when_the_home_is_unloaded(self):
+        await self.on_its_way(lambda: self.hass.config_entries.async_unload(HOME))
+
+    async def test_a_read_on_its_way_ends_when_home_assistant_stops(self):
+        await self.on_its_way(lambda: self.hass.async_stop(force=True))
+
+    async def test_who_waits_for_a_login_that_closes_is_told_and_goes_on(self):
+        api, asked = self.data.profiles.account(EMIL).api, asyncio.Event()
+
+        async def token():
+            asked.set()
+            await asyncio.Event().wait()
+
+        with patch.object(api._session, "async_ensure_token_valid", token):
+            waits = [asyncio.ensure_future(api.playback_state()) for _ in range(2)]
+            await asyncio.wait_for(asked.wait(), 5)
+            await self.hass.config_entries.async_unload(EMIL)
+            for answer in await asyncio.wait_for(asyncio.gather(*waits, return_exceptions=True), 5):
+                self.assertIsInstance(answer, SpotifyApiError)
+
+    async def on_its_way(self, end):
+        """A shared read outlives whoever asked for it, but not the home: it would begin on a closed web session."""
+        api, asked, gate = self.data.profiles.playing_account.api, asyncio.Event(), asyncio.Event()
+
+        async def token():
+            asked.set()
+            await gate.wait()
+
+        with patch.object(api._session, "async_ensure_token_valid", token):
+            self.data.coordinator._read_started_at = None
+            self.data.coordinator.async_request_account_read()
+            await asyncio.wait_for(asked.wait(), 5)
+            reads = list(api._inflight.values())
+            self.assertTrue(reads)
+            with self.assertNoLogs("custom_components.podconnect", "ERROR"):
+                await end()
+                gate.set()
+                await asyncio.wait(reads, timeout=5)
+                await asyncio.sleep(0.05)
+        self.assertEqual(self.loop_errors, [])
+        self.assertTrue(all(read.cancelled() for read in reads))
+
     async def test_a_start_taken_back_during_the_login_says_so_to_who_asks(self):
         for newer in ("pause", "song"):
             with self.subTest(newer=newer):
