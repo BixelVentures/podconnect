@@ -336,10 +336,14 @@ class SpotifyApi:
         if pending is not None:
             # The same read is already on its way: share its answer, send nothing.
             self.coalesced_reads += 1
-            return copy.deepcopy(await asyncio.shield(pending))
+            return copy.deepcopy(await self._answer(pending))
         if budget is not None:
             budget.take(priority)
-        task = asyncio.ensure_future(self._send(method, path, **arguments))
+        # It outlives whoever asked first, since others may wait for it too, but never the login's entry: once that is
+        # unloaded or Home Assistant stops, the web session closes.
+        task = self._session.config_entry.async_create_background_task(
+            self._hass, self._send(method, path, **arguments), "podconnect spotify read", eager_start=False
+        )
         inflight[key] = task
 
         def done(finished: asyncio.Future) -> None:
@@ -349,7 +353,16 @@ class SpotifyApi:
                 finished.exception()  # Retrieved here; every waiter re-raises it.
 
         task.add_done_callback(done)
-        return await asyncio.shield(task)
+        return await self._answer(task)
+
+    @staticmethod
+    async def _answer(read: asyncio.Task) -> Any:
+        try:
+            return await asyncio.shield(read)
+        except asyncio.CancelledError:
+            if read.cancelled() and not asyncio.current_task().cancelling():
+                raise SpotifyApiError("The login was closed during the read") from None  # Who asked goes on.
+            raise
 
     async def _send(
         self,

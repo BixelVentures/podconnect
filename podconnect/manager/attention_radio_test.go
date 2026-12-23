@@ -4,13 +4,15 @@ import (
 	"context"
 	"net/http/httptest"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
 
 // radioDuckFixture plays a station in a room on the real radio player and runs
-// the radio's duck beside the room's conversation.
-func radioDuckFixture(t *testing.T, station, room string) (*radioPlayer, *duckHouse) {
+// the radio's duck beside the room's conversation. The last value stops that
+// duck, as the end of the process does, and returns when it has let go.
+func radioDuckFixture(t *testing.T, station, room string) (*radioPlayer, *duckHouse, func()) {
 	t.Helper()
 	sessionFixture(t)
 	duckHouseFixture(t, newDuckHouse(), "")
@@ -27,8 +29,9 @@ func radioDuckFixture(t *testing.T, station, room string) (*radioPlayer, *duckHo
 	radioDucks = &radioDuck{}
 	stop, done := make(chan struct{}), make(chan struct{})
 	go func() { radioDucks.run(stop); close(done) }()
-	t.Cleanup(func() { close(stop); <-done; radioDucks = previous })
-	return p, h
+	end := sync.OnceFunc(func() { close(stop); <-done })
+	t.Cleanup(func() { end(); radioDucks = previous })
+	return p, h, end
 }
 
 func radioLevel(h *duckHouse, output string) int { _, level := h.attention(output); return level }
@@ -39,7 +42,7 @@ func settleConversation(room string) {
 }
 
 func TestConversationDucksRadioInItsRoomAndGivesItItsOwnLevelBack(t *testing.T) {
-	_, h := radioDuckFixture(t, "p3", "r0")
+	_, h, _ := radioDuckFixture(t, "p3", "r0")
 	talk := beginDuck(t, "r0", testConversationA)
 	if talk.first.Ducked {
 		t.Fatal("claimed ducked before the radio was turned down")
@@ -60,7 +63,7 @@ func TestConversationDucksRadioInItsRoomAndGivesItItsOwnLevelBack(t *testing.T) 
 }
 
 func TestRadioInAnotherRoomIsNotDucked(t *testing.T) {
-	_, h := radioDuckFixture(t, "p3", "r7")
+	_, h, _ := radioDuckFixture(t, "p3", "r7")
 	talk := beginDuck(t, "r0", testConversationA)
 	time.Sleep(700 * time.Millisecond)
 	if actions, level := h.attention("107"); len(actions) != 0 || level != 20 {
@@ -72,7 +75,7 @@ func TestRadioInAnotherRoomIsNotDucked(t *testing.T) {
 }
 
 func TestRadioVolumeChosenDuringAConversationIsTheLevelAfterwards(t *testing.T) {
-	p, h := radioDuckFixture(t, "p3", "r0")
+	p, h, _ := radioDuckFixture(t, "p3", "r0")
 	talk := beginDuck(t, "r0", testConversationA)
 	eventually(t, "radio ducked", func() bool { return radioLevel(h, "101") == 0 })
 	level := 22
@@ -92,7 +95,7 @@ func TestRadioVolumeChosenDuringAConversationIsTheLevelAfterwards(t *testing.T) 
 
 // The assistant dies without a release: the lease ends by itself.
 func TestRadioComesBackWhenTheConversationIsAbandoned(t *testing.T) {
-	_, h := radioDuckFixture(t, "p3", "r0")
+	_, h, _ := radioDuckFixture(t, "p3", "r0")
 	talk := beginDuck(t, "r0", testConversationA)
 	eventually(t, "radio ducked", func() bool { return radioLevel(h, "101") == 0 })
 	a := attentionFor("r0")
@@ -107,9 +110,10 @@ func TestRadioComesBackWhenTheConversationIsAbandoned(t *testing.T) {
 // Speakers restarts mid-conversation. OwnTone has restored the radio itself; the
 // new manager retires the old lease and can duck the next conversation.
 func TestRadioDuckSurvivesASpeakersRestart(t *testing.T) {
-	p, h := radioDuckFixture(t, "p3", "r0")
+	p, h, end := radioDuckFixture(t, "p3", "r0")
 	beginDuck(t, "r0", testConversationA)
 	eventually(t, "radio ducked", func() bool { return radioLevel(h, "101") == 0 })
+	end()
 
 	restarted := &radioDuck{}
 	restarted.att.loadCustody(filepath.Join(dataDir, "radio", "attention-custody.json"), "radio")

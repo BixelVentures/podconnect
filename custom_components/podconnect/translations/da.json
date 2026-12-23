@@ -130,6 +130,12 @@
     "profile_login_failed": {
       "message": "Højttaleren kunne ikke logge ind med den valgte profil. Intet er startet."
     },
+    "home_cannot_play": {
+      "message": "Husets Spotify kan ikke spille den musik. Intet er startet."
+    },
+    "offer_gone": {
+      "message": "Musikken venter ikke her længere. Intet er startet eller ændret."
+    },
     "no_answer": {
       "message": "Ikke bekræftet: der kom intet svar. Det sendes ikke igen af sig selv."
     }

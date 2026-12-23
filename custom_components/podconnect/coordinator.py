@@ -259,9 +259,7 @@ class PodConnectCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.update_interval = timedelta(seconds=ACTIVE_POLL_INTERVAL_SECONDS)
         if self.hass.is_stopping:
             return
-        self.hass.async_create_background_task(
-            self._demand_refresh(), "podconnect native fallback read", eager_start=False
-        )
+        self._background(self._demand_refresh(), "podconnect native fallback read")
 
     async def _refresh_native_playback(self, scope):
         while (
@@ -353,9 +351,7 @@ class PodConnectCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 except (TimeoutError, UpdateFailed):
                     return
 
-            self._command_refresh_task = self.hass.async_create_background_task(
-                refresh(), "podconnect post-command observation", eager_start=False
-            )
+            self._command_refresh_task = self._background(refresh(), "podconnect post-command observation")
             self._schedule_followup_refreshes()
         try:
             async with asyncio.timeout(0.2):
@@ -377,11 +373,7 @@ class PodConnectCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         def fire(_now) -> None:
             if self.hass.is_stopping:
                 return
-            self.hass.async_create_background_task(
-                self._followup_refresh(),
-                "podconnect post-command follow-up observation",
-                eager_start=False,
-            )
+            self._background(self._followup_refresh(), "podconnect post-command follow-up observation")
 
         for delay in self._FOLLOWUP_DELAYS_S:
             self._followup_unsubs.append(async_call_later(self.hass, delay, fire))
@@ -438,9 +430,13 @@ class PodConnectCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # A scheduled or native read that started since the request covers it.
         if due is not None and started is not None and started >= due:
             return
-        self.hass.async_create_background_task(
-            self._demand_refresh(), "podconnect account read", eager_start=False
-        )
+        self._background(self._demand_refresh(), "podconnect account read")
+
+    def _background(self, work, name: str) -> asyncio.Task:
+        """A read of our own ends with the entry, not on the closed web session after it."""
+        if self.config_entry is None:
+            return self.hass.async_create_background_task(work, name, eager_start=False)
+        return self.config_entry.async_create_background_task(self.hass, work, name, eager_start=False)
 
     async def _demand_refresh(self) -> None:
         try:
