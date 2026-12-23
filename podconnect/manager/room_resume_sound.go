@@ -297,6 +297,7 @@ func reloadAtPosition(base string, snap playbackSnapshot, t healTicket) bool {
 	if !loaded && !t.superseded() && !movedOn(base, snap) {
 		loaded = enginePost(base, "/player/play", map[string]any{"uri": snap.TrackURI, "paused": true})
 	}
+	roomControlMoves() // Also what was chosen while it loaded: a heal does not always hold the turn.
 	if !loaded {
 		return false
 	}

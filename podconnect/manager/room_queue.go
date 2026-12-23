@@ -930,7 +930,7 @@ func roomQueueCommitHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	if !prepared.Append {
 		radioYieldRooms(ctx, []string{scope.Room}) // Only a press that is sent stops the radio.
-		roomControlMoves()
+		defer roomControlMoves()
 	}
 	encoded, _ := json.Marshal(map[string]any{"prepare_id": body.PrepareID, "own_tone_token": prepared.Output.Token})
 	raw, err := roomQueueRPC(ctx, prepared.Read.Claim.RT.room.Librespot, http.MethodPost, "/player/room_transport/bound-commit", encoded, false)

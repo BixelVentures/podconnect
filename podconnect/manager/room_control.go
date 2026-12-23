@@ -231,7 +231,7 @@ func roomControlSkip(ctx context.Context, primary, room *Room, action string, in
 	if action == "previous" {
 		action = "prev"
 	}
-	roomControlMoves()
+	defer roomControlMoves()
 	return librespotTransportContext(ctx, primary.Librespot, action)
 }
 
@@ -251,9 +251,9 @@ func resumePlace() healTicket {
 	return healTicket(roomControlOrder.gen.Add(1))
 }
 
-// roomControlMoves is said just before a command that moves the engine in its queue (a skip, a jump, a track loaded
-// again): what was chosen from the queue before it is out of date. A pause, a seek and a command that was never sent
-// move nothing, and cost no press already chosen.
+// roomControlMoves is said when a command that moves the engine in its queue (a skip, a jump, a track loaded again) has
+// been sent, before the next one gets its turn: what was chosen from the queue until then is out of date. A pause, a
+// seek and a command that was never sent move nothing, and cost no press already chosen.
 func roomControlMoves() { roomControlOrder.sent.Add(1) }
 
 // roomControlPausePoll bounds how long a pause waits for the engine to report
