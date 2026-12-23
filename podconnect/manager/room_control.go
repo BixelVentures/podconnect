@@ -221,7 +221,7 @@ func roomControlSpotify(primary, room *Room, q roomControlRequest) error {
 		return roomControlResume(primary, room, healTicket(my))
 	}
 	roomControlOrder.mu.Lock()
-	defer roomControlOrder.mu.Unlock()
+	defer roomControlSent()
 	base := primary.Librespot
 	switch q.Action {
 	case "pause":
@@ -240,7 +240,7 @@ func roomControlSkip(ctx context.Context, primary, room *Room, action string, in
 	if queued {
 		roomControlOrder.mu.Lock()
 	}
-	defer roomControlOrder.mu.Unlock()
+	defer roomControlSent()
 	if ctx.Err() != nil || radioOwner.playingOn(room.ID) {
 		return roomOutputRefused("skip_expired")
 	}
@@ -274,10 +274,19 @@ var roomVolumeSent time.Time
 // roomVolumeGap is the least time between two volume levels sent to the engine.
 const roomVolumeGap = 300 * time.Millisecond
 
-// roomControlOrder serialises the Spotify room controls; gen is the latest command's place.
+// roomControlOrder is the one order of wishes for what Spotify plays: every way in takes a place in gen (room controls
+// and queue presses, starts, moves, the radio), and work begun for an older place stops before its next step. mu lets
+// one command at a time reach the engine; sent counts those that did.
 var roomControlOrder struct {
-	mu  sync.Mutex
-	gen atomic.Uint64
+	mu   sync.Mutex
+	gen  atomic.Uint64
+	sent atomic.Uint64
+}
+
+// roomControlSent ends a command that held mu: what was chosen from the engine's queue before it is out of date.
+func roomControlSent() {
+	roomControlOrder.sent.Add(1)
+	roomControlOrder.mu.Unlock()
 }
 
 // roomControlPausePoll bounds how long a pause waits for the engine to report
@@ -331,7 +340,7 @@ func roomControlResume(primary, room *Room, t healTicket) error {
 	prepared := make(chan struct{}) // the room's output is confirmed: the reply budget starts
 	go func() {
 		roomControlOrder.mu.Lock()
-		defer roomControlOrder.mu.Unlock()
+		defer roomControlSent()
 		if t.superseded() {
 			done <- errHealSuperseded // A newer command came while this one waited: it decides.
 			return

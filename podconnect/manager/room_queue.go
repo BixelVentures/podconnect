@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -148,6 +149,9 @@ type roomQueuePrepareRequest struct {
 	Queue  queueSelection          `json:"queue"`
 }
 type roomQueuePrepared struct {
+	// The room's command order when the row was chosen (roomControlOrder).
+	Order   uint64
+	Sent    uint64
 	Append  bool
 	Read    roomQueueRead
 	Native  nativeRoomQueuePrepare
@@ -157,9 +161,74 @@ type roomQueuePrepared struct {
 
 var roomQueueStore struct {
 	sync.Mutex
-	Read     *roomQueueRead
+	Read     *roomQueueRead   // the latest read
+	Earlier  []*roomQueueRead // other screens' reads: a choice made on one of them still counts
 	Prepared *roomQueuePrepared
+	Replaced string // the press a newer one last put aside
+	// The place the last queue press took in roomControlOrder, and the one before it.
+	Place, Before uint64
 }
+
+const roomQueueEarlierReads = 4
+
+// keepRoomQueueRead makes read the latest one. An autoplay preview is not kept: the engine knows only its newest.
+func keepRoomQueueRead(read *roomQueueRead) {
+	roomQueueStore.Lock()
+	defer roomQueueStore.Unlock()
+	earlier := roomQueueStore.Earlier
+	if last := roomQueueStore.Read; last != nil {
+		earlier = append(earlier, last)
+	}
+	roomQueueStore.Earlier = nil
+	for _, r := range earlier {
+		if !r.Autoplay && r.Native.Observation != read.Native.Observation && time.Now().Before(r.Expires) {
+			roomQueueStore.Earlier = append(roomQueueStore.Earlier, r)
+		}
+	}
+	if n := len(roomQueueStore.Earlier) - roomQueueEarlierReads; n > 0 {
+		roomQueueStore.Earlier = roomQueueStore.Earlier[n:]
+	}
+	roomQueueStore.Read = read
+}
+
+func dropRoomQueueReads() {
+	roomQueueStore.Lock()
+	roomQueueStore.Read, roomQueueStore.Earlier = nil, nil
+	roomQueueStore.Unlock()
+}
+
+// roomQueueReadFor finds the read a selection was made on (its store is locked): the latest when none matches.
+func roomQueueReadFor(observation string) *roomQueueRead {
+	for _, read := range roomQueueStore.Earlier {
+		if read.Native.Observation == observation {
+			return read
+		}
+	}
+	return roomQueueStore.Read
+}
+
+// useRoomQueueRead: a read is one choice only (its store is locked).
+func useRoomQueueRead(read *roomQueueRead) {
+	if roomQueueStore.Read == read {
+		roomQueueStore.Read = nil
+	}
+	roomQueueStore.Earlier = slices.DeleteFunc(slices.Clone(roomQueueStore.Earlier), func(r *roomQueueRead) bool { return r == read })
+}
+
+// putAsideRoomQueuePrepared drops an unused preparation for a newer one (its store is locked). A song that is only
+// added to the queue is no newer wish for what plays, and none to one: the press it pushed out may be made again.
+func putAsideRoomQueuePrepared(reason string, forAppend bool) {
+	old := roomQueueStore.Prepared
+	roomQueueStore.Prepared = nil
+	if old == nil || !time.Now().Before(old.Expires) {
+		return
+	}
+	if !old.Append && !forAppend {
+		roomQueueStore.Replaced = old.Native.PrepareID
+	}
+	log.Printf("room_queue_prepare event=superseded reason=%s", reason)
+}
+
 var roomQueueClaim = currentStartClaim
 var roomQueueRPC = doRoomQueueRPC
 
@@ -458,9 +527,12 @@ func roomQueueStateHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer releaseRoomQueue()
-	roomQueueStore.Lock()
-	roomQueueStore.Read = nil
-	roomQueueStore.Unlock()
+	offered := false
+	defer func() {
+		if !offered { // No row to press now: an earlier read is out of date too.
+			dropRoomQueueReads()
+		}
+	}()
 	claim, ok := roomQueueClaim(scope.Room, scope.Target)
 	if !ok || !transportClaimMatches(claim, scope) {
 		roomReject(w, "room_queue_state", "route", "route", 409)
@@ -517,9 +589,8 @@ func roomQueueStateHandler(w http.ResponseWriter, r *http.Request) {
 		// The new occurrence must fit in the bounded native observation.
 		allowAppend := len(edit) == 1 && edit[0] == "1" && len(values) == 0 && n.Revision < (1<<53)-1 && (len(n.Items) < 20 || !n.Items[19].Queued)
 		read := roomQueueRead{n, o.Identity, claim, started.Add(time.Duration(n.Expires) * time.Millisecond), display.Kind == "preview", display.tail, allowAppend}
-		roomQueueStore.Lock()
-		roomQueueStore.Read = &read
-		roomQueueStore.Unlock()
+		keepRoomQueueRead(&read)
+		offered = true
 		if !allowAppend || len(n.Items) > 0 {
 			actions = append(actions, "play_queue_occurrence")
 		}
@@ -568,10 +639,13 @@ func acquireRoomQueue() bool {
 }
 
 // acquireRoomQueueRead waits, bounded by roomQueueReadWait, for the shared
-// admission. Preparation and commit keep the immediate busy answer.
+// admission.
 func acquireRoomQueueRead(ctx context.Context) bool {
-	deadline := time.Now().Add(roomQueueReadWait)
-	for !acquireRoomQueue() {
+	return waitRoomQueue(ctx, time.Now().Add(roomQueueReadWait), acquireRoomQueue)
+}
+
+func waitRoomQueue(ctx context.Context, deadline time.Time, try func() bool) bool {
+	for !try() {
 		if ctx.Err() != nil || !time.Now().Before(deadline) {
 			return false
 		}
@@ -605,12 +679,11 @@ func roomQueuePrepareHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer releaseRoomQueue()
+	order, sent := roomControlOrder.gen.Load(), roomControlOrder.sent.Load()
 	roomQueueStore.Lock()
-	read := roomQueueStore.Read
+	read := roomQueueReadFor(request.Queue.Observation)
 	stale := ""
 	switch {
-	case roomQueueStore.Prepared != nil && time.Now().Before(roomQueueStore.Prepared.Expires):
-		stale = "unconsumed_preparation" // A new selection cannot replace an unconsumed prepared token.
 	case read == nil:
 		stale = "no_current_read"
 	case read.Native.Owner != request.Native:
@@ -622,7 +695,7 @@ func roomQueuePrepareHandler(w http.ResponseWriter, r *http.Request) {
 	case trackURI == "" && !validQueueSelection(request.Queue, read.Native):
 		stale = "selection_not_in_read"
 	default:
-		roomQueueStore.Read = nil // Selected observation is one-use before staging.
+		useRoomQueueRead(read) // Selected observation is one-use before staging.
 	}
 	if stale != "" {
 		read = nil
@@ -657,6 +730,10 @@ func roomQueuePrepareHandler(w http.ResponseWriter, r *http.Request) {
 		roomReject(w, "room_queue_prepare", "native_rpc_failed", "native queue preparation unavailable", 409)
 		return
 	}
+	// The engine holds one preparation: the newest press replaces an unused older one.
+	roomQueueStore.Lock()
+	putAsideRoomQueuePrepared("newer_choice", trackURI != "")
+	roomQueueStore.Unlock()
 	if queueClosedJSON(raw, &n) != nil || n.Schema != "podconnect.native_room_queue_prepare.v1" || n.Purpose != roomQueuePurpose || !queueObservationPattern.MatchString(n.PrepareID) || n.Owner != read.Native.Owner || !validBoundNativeRevision(n.Revision) || n.Action != "queue" || n.Percent != 0 || !transportDigest.MatchString(n.Digest) || n.Expires < 1 || n.Expires > 5000 || n.Queue != selection || n.Writer != read.Native.Writer || !roomQueueCurrent(*read, request.Scope) {
 		roomReject(w, "room_queue_prepare", "native_queue_preparation_unavailable", "native queue preparation unavailable", 409)
 		return
@@ -694,8 +771,11 @@ func roomQueuePrepareHandler(w http.ResponseWriter, r *http.Request) {
 		roomReject(w, "room_queue_prepare", "expired", "expired", 409)
 		return
 	}
-	prepared := roomQueuePrepared{trackURI != "", *read, n, o, nativeDeadline}
+	prepared := roomQueuePrepared{order, sent, trackURI != "", *read, n, o, nativeDeadline}
 	roomQueueStore.Lock()
+	if order == roomQueueStore.Before {
+		prepared.Order = roomQueueStore.Place // Only an older queue press came in between: this one is newer.
+	}
 	roomQueueStore.Prepared = &prepared
 	roomQueueStore.Unlock()
 	w.Header().Set("Cache-Control", "no-store")
@@ -707,14 +787,40 @@ func roomQueuePrepareHandler(w http.ResponseWriter, r *http.Request) {
 // block or replay over the new start.
 func supersedeRoomQueue() {
 	roomQueueStore.Lock()
-	superseded := roomQueueStore.Prepared != nil
-	roomQueueStore.Prepared, roomQueueStore.Read = nil, nil
+	roomQueueStore.Read, roomQueueStore.Earlier = nil, nil
+	putAsideRoomQueuePrepared("newer_start", false)
 	roomQueueStore.Unlock()
-	if superseded {
-		log.Printf("room_queue_prepare event=superseded reason=newer_start")
-	}
 }
 
+// currentRoomQueuePrepared: the unused preparation with this id, or why it cannot be sent any more. use consumes it.
+func currentRoomQueuePrepared(id string, use bool) (*roomQueuePrepared, string) {
+	roomQueueStore.Lock()
+	defer roomQueueStore.Unlock()
+	switch prepared := roomQueueStore.Prepared; {
+	case prepared != nil && prepared.Native.PrepareID == id:
+		if use {
+			roomQueueStore.Prepared = nil
+		}
+		return prepared, ""
+	case roomQueueStore.Replaced == id:
+		return nil, "superseded"
+	}
+	return nil, "stale_room_queue"
+}
+
+// takePlace puts the press in the room's order of commands, unless a newer command came after the row was chosen.
+func (p *roomQueuePrepared) takePlace() (healTicket, bool) {
+	roomQueueStore.Lock()
+	defer roomQueueStore.Unlock()
+	if !roomControlOrder.gen.CompareAndSwap(p.Order, p.Order+1) {
+		return 0, false
+	}
+	roomQueueStore.Before, roomQueueStore.Place = p.Order, p.Order+1
+	return healTicket(p.Order + 1), true
+}
+
+// roomQueueCommitHandler sends the prepared choice. Every refusal (409) comes before the engine is asked, so the
+// caller knows that nothing was sent; every answer after it is accepted or unknown.
 func roomQueueCommitHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		roomReject(w, "room_queue_commit", "method", "method", 405)
@@ -727,30 +833,55 @@ func roomQueueCommitHandler(w http.ResponseWriter, r *http.Request) {
 		roomReject(w, "room_queue_commit", "arguments", "arguments", 400)
 		return
 	}
-	if !acquireRoomQueue() {
-		roomReject(w, "room_queue_commit", "busy", "busy", 409)
-		return
+	refuse := func(stage string) {
+		message := strings.ReplaceAll(stage, "_", " ")
+		roomReject(w, "room_queue_commit", stage, message, 409)
 	}
-	defer releaseRoomQueue()
-	roomQueueStore.Lock()
-	prepared := roomQueueStore.Prepared
-	if prepared != nil && prepared.Native.PrepareID == body.PrepareID {
-		roomQueueStore.Prepared = nil // Consume before any awaited possible effect.
-	} else {
-		prepared = nil
-	}
-	roomQueueStore.Unlock()
-	if prepared == nil {
-		roomReject(w, "room_queue_commit", "stale_room_queue", "stale room queue", 409)
-		return
-	}
-	scope := roomTransportScope{prepared.Read.Native.Owner.Target, prepared.Read.Native.Owner.Room, prepared.Read.Native.Owner.Homepod, prepared.Read.Native.Owner.Account}
-	if !roomQueueCurrent(prepared.Read, scope) || !time.Now().Before(prepared.Expires) {
-		roomReject(w, "room_queue_commit", "stale_room_queue", "stale room queue", 409)
+	prepared, stale := currentRoomQueuePrepared(body.PrepareID, false)
+	if stale != "" {
+		refuse(stale)
 		return
 	}
 	ctx, cancel := context.WithDeadline(r.Context(), prepared.Expires)
 	defer cancel()
+	if !prepared.Append { // Adding to the queue changes nothing that plays: it takes no place.
+		place, ok := prepared.takePlace()
+		if !ok {
+			refuse("superseded")
+			return
+		}
+		if !waitRoomQueue(ctx, prepared.Expires, roomControlOrder.mu.TryLock) {
+			refuse("busy")
+			return
+		}
+		defer roomControlSent()
+		if place.superseded() {
+			refuse("superseded")
+			return
+		}
+		if roomControlOrder.sent.Load() != prepared.Sent {
+			refuse("engine_moved")
+			return
+		}
+	}
+	if !waitRoomQueue(ctx, prepared.Expires, acquireRoomQueue) {
+		refuse("busy")
+		return
+	}
+	defer releaseRoomQueue()
+	// Consume before any awaited possible effect.
+	if prepared, stale = currentRoomQueuePrepared(body.PrepareID, true); stale != "" {
+		refuse(stale)
+		return
+	}
+	scope := roomTransportScope{prepared.Read.Native.Owner.Target, prepared.Read.Native.Owner.Room, prepared.Read.Native.Owner.Homepod, prepared.Read.Native.Owner.Account}
+	if !roomQueueCurrent(prepared.Read, scope) || !time.Now().Before(prepared.Expires) {
+		refuse("stale_room_queue")
+		return
+	}
+	if !prepared.Append {
+		radioYieldRooms(ctx, []string{scope.Room}) // Only a press that is sent stops the radio.
+	}
 	encoded, _ := json.Marshal(map[string]any{"prepare_id": body.PrepareID, "own_tone_token": prepared.Output.Token})
 	raw, err := roomQueueRPC(ctx, prepared.Read.Claim.RT.room.Librespot, http.MethodPost, "/player/room_transport/bound-commit", encoded, false)
 	var ack struct {

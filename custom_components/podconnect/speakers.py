@@ -195,6 +195,11 @@ class SpeakersClient:
                         if (method, path) == ("POST", "/api/room-switch"):
                             refused.reason = _refusal(await anext(response.content.iter_chunked(512), b""))
                             refused.rejected = response.status == 409
+                        elif (method, path) == ("POST", "/api/room-queue/commit") and response.status == 409:
+                            # Speakers refuses a queue press only before it asks the engine: nothing was sent.
+                            refused.rejected = True
+                            if (await anext(response.content.iter_chunked(512), b"")).strip() == b"superseded":
+                                refused.reason = "superseded"
                         elif path.startswith("/api/accounts"):
                             refused.reason, refused.rejected = _login_refusal(
                                 response.status, await anext(response.content.iter_chunked(512), b"")

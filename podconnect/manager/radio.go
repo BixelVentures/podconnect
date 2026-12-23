@@ -778,6 +778,9 @@ func (p *radioPlayer) execute(ctx context.Context, q radioCommand) (radioState, 
 	if q.Action != "volume" {
 		newer = p.takeOver()
 	}
+	if room != nil && q.Action != "volume" {
+		roomControlOrder.gen.Add(1) // The radio takes the speaker: an older Spotify wish stops at its next step.
+	}
 	p.op.Lock()
 	defer p.op.Unlock()
 	p.mu.Lock()
@@ -1209,7 +1212,15 @@ func radioYieldForCommand(r *http.Request) {
 	if owner == nil || !owner.playingOn("") && !owner.startingOn("") {
 		return
 	}
-	rooms := spotifyCommandRooms(r)
+	radioYieldRooms(r.Context(), spotifyCommandRooms(r))
+}
+
+// radioYieldRooms stops the radio on the rooms a Spotify command touches, and on Spotify's current one.
+func radioYieldRooms(ctx context.Context, rooms []string) {
+	owner := radioOwner
+	if owner == nil || !owner.playingOn("") && !owner.startingOn("") {
+		return
+	}
 	if route, _ := owner.spotify.routeRoom(); route != "" {
 		rooms = append(rooms, route)
 	}
@@ -1217,7 +1228,7 @@ func radioYieldForCommand(r *http.Request) {
 		rooms = append(rooms, "") // unknown speaker: Spotify wins
 	}
 	for _, id := range rooms {
-		if owner.yield(r.Context(), id) {
+		if owner.yield(ctx, id) {
 			return
 		}
 	}

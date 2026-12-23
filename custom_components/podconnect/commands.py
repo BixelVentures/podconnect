@@ -7,6 +7,7 @@ import copy
 import hashlib
 import json
 import re
+import time
 
 import voluptuous as vol
 from homeassistant.core import SupportsResponse
@@ -21,6 +22,7 @@ from .targets import spotify_devices
 
 COMMAND_TIMEOUT_S = 6
 MAX_RECEIPTS = 128
+ROOM_QUEUE_TURN_S = 5  # How long a queue press waits for the command being sent.
 _ACTIONS = ("pause", "resume", "next", "previous", "volume")
 _COMMAND_ACTIONS = (
     *_ACTIONS,
@@ -63,6 +65,10 @@ _DISALLOWED = {
 
 class CommandRejected(Exception):
     """An admission failed before the provider send boundary."""
+
+
+class CommandNotSent(CommandRejected):
+    """Speakers refused a request before it asked the engine: nothing was sent."""
 
 
 def _integer(value):
@@ -223,6 +229,13 @@ class PlaybackCommands:
             coordinator.hass, coordinator.config_entry.entry_id
         )
 
+    async def idle(self, seconds):
+        """Wait, bounded, for the command being sent; whether the turn came."""
+        until = time.monotonic() + seconds
+        while self.busy and time.monotonic() < until:
+            await asyncio.sleep(0.02)
+        return not self.busy
+
     def retire_preparations_before(self, hass, sequence):
         for preparation in (self.room_content, self.room_move, self.room_queue):
             preparation.retire_before(hass, sequence)
@@ -280,6 +293,7 @@ class PlaybackCommands:
         native_room_phase=False,
         for_observation=False,
         intent=False,
+        room_queue=False,
     ):
         data = self.data
         binding = (
@@ -366,10 +380,11 @@ class PlaybackCommands:
         # fenced by Speakers at commit. They never wait for a newer Web API poll.
         ready = (
             capacity
-            and (for_command or not self.busy)
+            and (for_command or room_queue or not self.busy)
             and (
                 native_room_phase
                 or intent
+                or room_queue
                 or observed["poll_sequence"] > self.poll_floor
             )
         )
@@ -832,6 +847,12 @@ class PlaybackCommands:
                 if old[0] == fingerprint
                 else rejected("request_reused")
             )
+        if room_queue is not None:
+            # A press made while another command is still being sent waits its turn. One that a newer press already
+            # put aside ends here, before it takes a place in the order: the newest press keeps its own.
+            await self.idle(ROOM_QUEUE_TURN_S)
+            if aside := self.room_queue.put_aside(room_queue["prepare_id"]):
+                return rejected(aside)
         if command_sequence <= self.command_sequence:
             return rejected("stale_command")
         if command_sequence != self.command_sequence + 1:
@@ -1089,6 +1110,9 @@ class PlaybackCommands:
                     "outcome": "accepted",
                     "provider_request_accepted": True,
                 }
+        except CommandNotSent as exc:
+            possible_send = False
+            receipt = rejected(str(exc))
         except CommandRejected as exc:
             receipt = (
                 {**receipt, "outcome": "unknown", "error_kind": "outcome_unknown"}
