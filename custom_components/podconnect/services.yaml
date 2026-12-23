@@ -1037,6 +1037,20 @@ get_collection_tracks:
           max: 20
           mode: box
 
+get_context:
+  name: Read the name of a Spotify album or playlist
+  description: Response-only name, maker (byline) and picture of one album or playlist for the selected account. What Spotify does not say is null. Some playlists cannot be read, and that is an error. No playback.
+  fields:
+    config_entry_id:
+      required: true
+      selector:
+        config_entry:
+          integration: podconnect
+    uri:
+      required: true
+      selector:
+        text:
+
 saved_shows:
   name: Read this account's saved Spotify podcasts
   description: Response-only first page (at most 20) of saved shows with id, uri, name, publisher (null when Spotify does not send it) and optional cover. Carries config_entry_id and owner_epoch. No playback.

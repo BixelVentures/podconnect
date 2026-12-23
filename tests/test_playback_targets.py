@@ -289,7 +289,7 @@ class TargetTests(unittest.IsolatedAsyncioTestCase):
         )
         hass, _, entries, reg = services(speakers=speakers)
         entry = entries[0]
-        area = SimpleNamespace(id="frida", name="Frida's Room", aliases={"Fridas værelse"})
+        area = SimpleNamespace(id="freja", name="Freja's Room", aliases={"Frejas værelse"})
         hass.area_registry[area.id] = area
         before = {n: await invoke(reg, n) for n in ("get_targets", "get_targets_with_context")}
         entry.options = {"room_areas": {"B": {"homepod_id": "native-B", "area_id": area.id}}}
@@ -298,7 +298,7 @@ class TargetTests(unittest.IsolatedAsyncioTestCase):
         profile = await invoke(reg, "get_targets_with_room_context")
         row = next(t for t in profile["targets"] if t["target_id"] == "B")
         self.assertEqual(
-            row["ha_area"], {"id": area.id, "name": area.name, "aliases": ["Fridas værelse"]}
+            row["ha_area"], {"id": area.id, "name": area.name, "aliases": ["Frejas værelse"]}
         )
         self.assertEqual(
             reg["get_targets_with_room_context"][1], reg["get_targets_with_context"][1]
@@ -817,6 +817,7 @@ class TargetTests(unittest.IsolatedAsyncioTestCase):
             dict(
                 OptionsFlow=Flow,
                 CONF_SPEAKERS_URL="speakers_url",
+                CONF_HOME_PROFILE="home_profile",
                 vol=SimpleNamespace(Optional=lambda key, **kw: key, Schema=lambda s: s),
                 speakers_url=S["speakers_url"],
             ),
@@ -845,6 +846,7 @@ class TargetTests(unittest.IsolatedAsyncioTestCase):
                 json=json,
                 CONF_TOKEN="token",
                 SPEAKER_RULES="speaker_rules",
+                CONF_HOME_PROFILE="home_profile",
                 is_profile=lambda entry: False,
             ),
             names={"async_unload_entry", "_options_updated", "_configuration_identity"},
@@ -946,6 +948,7 @@ class TargetTests(unittest.IsolatedAsyncioTestCase):
                     is_profile=lambda entry: False,
                     Profiles=lambda *args: SimpleNamespace(load=AsyncMock()),
                     SPEAKER_RULES="speaker_rules",
+                    CONF_HOME_PROFILE="home_profile",
                     _options_updated=object(),
                     PLATFORMS=["media_player"],
                 ),

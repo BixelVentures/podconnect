@@ -37,7 +37,7 @@ func (f *fakeRadioPlayer) handler(t *testing.T) http.Handler {
 			_ = json.NewEncoder(w).Encode(map[string]any{"state": f.state, "volume": 50})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/outputs":
 			outputs := []map[string]any{}
-			for _, row := range []struct{ id, name string }{{"101", "Køkken HomePod"}, {"107", "Fridas HomePod"}} {
+			for _, row := range []struct{ id, name string }{{"101", "Køkken HomePod"}, {"107", "Frejas HomePod"}} {
 				if f.undiscovered {
 					break
 				}
@@ -137,8 +137,8 @@ func (s *fakeSpotify) pause() error {
 
 func radioRooms() []*Room {
 	r0 := &Room{ID: "r0", Idx: 0, Name: "Køkkenalrum", HomepodName: "Køkken HomePod", HomepodID: "101"}
-	r6 := &Room{ID: "r6", Idx: 6, Name: "Svends", HomepodName: "Svends HomePod", HomepodID: "106"}
-	r7 := &Room{ID: "r7", Idx: 7, Name: "Fridas", HomepodName: "Fridas HomePod", HomepodID: "107"}
+	r6 := &Room{ID: "r6", Idx: 6, Name: "Sofuss", HomepodName: "Sofuss HomePod", HomepodID: "106"}
+	r7 := &Room{ID: "r7", Idx: 7, Name: "Frejas", HomepodName: "Frejas HomePod", HomepodID: "107"}
 	return []*Room{r0, r6, r7}
 }
 

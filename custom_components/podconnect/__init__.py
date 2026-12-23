@@ -36,7 +36,7 @@ from .account_diagnostic_service import register_account_diagnostic_service
 from .api import SpotifyApi, SpotifyApiError
 from .artwork import spotify_album_artwork
 from .commands import PlaybackCommands, register_command_services
-from .const import CONF_SPEAKERS_URL, DOMAIN, SPOTIFY_SCOPES
+from .const import CONF_HOME_PROFILE, CONF_SPEAKERS_URL, DOMAIN, SPOTIFY_SCOPES
 from .const import LOGGER as LOGGER
 from .coordinator import PodConnectCoordinator
 from .library_shelves import register_library_shelves
@@ -319,9 +319,9 @@ def _configuration_identity(
     """Configuration requiring a new owner; OAuth token refresh retains its session."""
     return (
         entry.unique_id,
-        # Speaker rules are read on every write and never need a new owner.
+        # Speaker rules and the home's own profile are read when they are used and never need a new owner.
         json.dumps(
-            {k: v for k, v in entry.options.items() if k != SPEAKER_RULES},
+            {k: v for k, v in entry.options.items() if k not in (SPEAKER_RULES, CONF_HOME_PROFILE)},
             sort_keys=True,
         ),
         json.dumps(
@@ -455,5 +455,7 @@ async def _options_updated(hass: HomeAssistant, entry: PodConnectConfigEntry) ->
     if data.configuration_identity == _configuration_identity(entry):
         if data.active:
             data.coordinator.set_native_playback_client(data.speakers)
+            if data.profiles is not None and data.profiles.on:
+                data.profiles.publish()  # Perhaps another profile is the home's own now.
         return
     await hass.config_entries.async_reload(entry.entry_id)

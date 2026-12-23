@@ -92,7 +92,7 @@ fallbacks:
 This just works, no setting to flip. Every HomePod you add in the panel shows up as its **own
 selectable room in the Spotify Connect menu, on your single account**:
 
-1. Add your rooms in the panel as usual (Frida's HomePod, Køkken, Svend…).
+1. Add your rooms in the panel as usual (Freja's HomePod, Køkken, Sofus…).
 2. Open the Spotify app → the device picker lists each room as its own entry.
 3. Pick a room → playback starts there; pick another → the audio **moves** to that HomePod (~1–2 s,
    just AirPlay's switch). One stream, one account, clean audio.
@@ -113,9 +113,8 @@ config are saved, so speakers stay paired across restarts.
 
 ## Troubleshooting
 
-- **Install can't pull the image** → the GHCR package must be **public**:
-  github.com/BixelVentures → **Packages** → `aarch64-podconnect` → **Package settings** →
-  **Change visibility → Public**.
+- **Install or update can't pull the image** → the image is private: **Settings → Apps → App store → ⋮ →
+  Registry credentials** must hold `ghcr.io` with a valid GitHub token (classic, only `read:packages`).
 - **HomePod not in the panel's scan** → on a different network/VLAN than the Green, or AirPlay access
   isn't "Anyone on the Same Network" (Apple Home app).
 - **Speaker missing in Spotify** → add-on started? Spotify Premium? Same network? Check the Log.

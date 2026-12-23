@@ -38,12 +38,12 @@ func countWrites(writes []string, part string) int {
 	return n
 }
 
-// Green 30 Nov 15:08:13: Frida's paused Spotify sat on the one engine (a bound
-// Native route on Frida's HomePod). Afspil on Køkkenalrum never resumes it:
-// the command fails cleanly and nothing is sent, so nothing sounds in Frida's
+// Green 30 Nov 15:08:13: Freja's paused Spotify sat on the one engine (a bound
+// Native route on Freja's HomePod). Afspil on Køkkenalrum never resumes it:
+// the command fails cleanly and nothing is sent, so nothing sounds in Freja's
 // room. (Speakers 0.26.115 moved it with a plain output write, which bypassed
 // the Native route: Green 30 Nov 16:10 the kitchen then stayed silent.)
-func TestResumeOnKitchenNeverResumesFridasNativeRoute(t *testing.T) {
+func TestResumeOnKitchenNeverResumesFrejasNativeRoute(t *testing.T) {
 	f := newControlFixture(t)
 	f.enginePaused, f.bindingRoom, f.ownTone = true, "r7", "stop"
 	code, reply := roomControl(t, `{"room_id":"r0","action":"resume"}`)
@@ -54,12 +54,12 @@ func TestResumeOnKitchenNeverResumesFridasNativeRoute(t *testing.T) {
 		t.Fatalf("sent %q", got)
 	}
 	if !f.enginePaused {
-		t.Fatal("Frida's music resumed")
+		t.Fatal("Freja's music resumed")
 	}
 }
 
 // Without a Native route binding, a paused session moves to the addressed room:
-// Frida's HomePod deselected, the kitchen's selected alone at its start level,
+// Freja's HomePod deselected, the kitchen's selected alone at its start level,
 // and only then the engine resumes.
 func TestResumeWithoutANativeRouteSelectsTheRoomAloneFirst(t *testing.T) {
 	f := newControlFixture(t)
@@ -116,24 +116,24 @@ func TestResumeWhoseAliasCannotMovePlaysNothing(t *testing.T) {
 	}
 }
 
-// Alias rooms (Svend r6, Frida r7) run on the primary engine r0: a resume on
-// Svend's room while the kitchen's output is selected plays on Svend's HomePod
+// Alias rooms (Sofus r6, Freja r7) run on the primary engine r0: a resume on
+// Sofus's room while the kitchen's output is selected plays on Sofus's HomePod
 // alone; the kitchen's is deselected first.
 func TestResumeOnAnAliasRoomPlaysOnlyThere(t *testing.T) {
 	f := newControlFixture(t)
 	f.enginePaused, f.ownTone = true, "stop"
 	f.alias, f.selected = 2, map[string]bool{"101": true}
 	if code, reply := roomControl(t, `{"room_id":"r6","action":"resume"}`); code != 200 || !reply.OK {
-		t.Fatalf("resume on Svend's room: %d %+v", code, reply)
+		t.Fatalf("resume on Sofus's room: %d %+v", code, reply)
 	}
 	f.mu.Lock()
 	selected, binding := f.selected, f.bindingRoom
 	f.mu.Unlock()
 	if !selected["106"] || selected["101"] || selected["107"] || binding != "" {
-		t.Fatalf("outputs %v alias %s, want Svend's HomePod alone", selected, binding)
+		t.Fatalf("outputs %v alias %s, want Sofus's HomePod alone", selected, binding)
 	}
 	if got := f.sent(); !writesBefore(got, `/api/outputs/set {"outputs":["106"]}`, "/player/resume") {
-		t.Fatalf("Svend's output not selected before playback: %q", got)
+		t.Fatalf("Sofus's output not selected before playback: %q", got)
 	}
 }
 
@@ -152,8 +152,8 @@ func TestResumeInTheRoomThatHasItChangesNoOutput(t *testing.T) {
 	}
 }
 
-// Two outputs selected (the kitchen and Frida's): a resume on the kitchen
-// deselects Frida's before the engine plays.
+// Two outputs selected (the kitchen and Freja's): a resume on the kitchen
+// deselects Freja's before the engine plays.
 func TestResumeDeselectsEveryOtherOutput(t *testing.T) {
 	f := newControlFixture(t)
 	f.enginePaused, f.ownTone = true, "stop"
@@ -168,14 +168,14 @@ func TestResumeDeselectsEveryOtherOutput(t *testing.T) {
 		t.Fatalf("outputs %v, want the kitchen alone", selected)
 	}
 	if got := f.sent(); !writesBefore(got, `/api/outputs/set {"outputs":["101"]}`, "/player/resume") {
-		t.Fatalf("Frida's output still selected when the engine resumed: %q", got)
+		t.Fatalf("Freja's output still selected when the engine resumed: %q", got)
 	}
 }
 
 // Music that plays in another room is not taken by a resume elsewhere.
 func TestResumeNeverTakesMusicThatPlaysInAnotherRoom(t *testing.T) {
 	f := newControlFixture(t)
-	f.bindingRoom = "r7" // engine plays on Frida's HomePod
+	f.bindingRoom = "r7" // engine plays on Freja's HomePod
 	if code, reply := roomControl(t, `{"room_id":"r0","action":"resume"}`); code != http.StatusConflict || reply.Error != "room_not_playing" {
 		t.Fatalf("%d %+v", code, reply)
 	}
@@ -259,7 +259,7 @@ func (o *fakeOutputs) handler() http.Handler {
 
 // resetRooms stores r0 (HomePod 101) and r6 (HomePod 106) and returns the
 // primary engine at engineURL with a fake OwnTone whose selected output is
-// Svend's (106).
+// Sofus's (106).
 func resetRooms(t *testing.T, engineURL string) (*Room, *fakeOutputs) {
 	t.Helper()
 	oldDir, oldStore, oldHold := dataDir, store, roomSelectHold
@@ -268,7 +268,7 @@ func resetRooms(t *testing.T, engineURL string) (*Room, *fakeOutputs) {
 	roomSelectHold = func(string, string, int) {}
 	t.Cleanup(func() { dataDir, store, roomSelectHold = oldDir, oldStore, oldHold })
 	rooms := []*Room{{ID: "r0", Idx: 0, Name: "Køkkenalrum", HomepodID: "101", HomepodName: "HomePod 101"},
-		{ID: "r6", Idx: 6, Name: "Svends", HomepodID: "106", HomepodName: "HomePod 106"}}
+		{ID: "r6", Idx: 6, Name: "Sofuss", HomepodID: "106", HomepodName: "HomePod 106"}}
 	store.mu.Lock()
 	err := store.saveLocked(&roomsFile{NextIdx: 7, Rooms: rooms})
 	store.mu.Unlock()
@@ -309,12 +309,12 @@ func startInRoom(t *testing.T, f *controlFixture, roomID string) int {
 	return out.Code
 }
 
-// Green 3 Dec 13:06: Frida's room (r7) was paused at 10:03 and went idle at
-// 10:13 (desired none), but OwnTone kept Frida's HomePod selected. The engine
-// then had no session. A start in Køkkenalrum played for 3-5 s in Frida's room
+// Green 3 Dec 13:06: Freja's room (r7) was paused at 10:03 and went idle at
+// 10:13 (desired none), but OwnTone kept Freja's HomePod selected. The engine
+// then had no session. A start in Køkkenalrum played for 3-5 s in Freja's room
 // before the watchdog selected the kitchen (13:06:33 »engine=playing@here
 // out=off+1«). With the engine's idle proof, the kitchen's HomePod is the only
-// output before the start answers: Frida's is never selected while the engine
+// output before the start answers: Freja's is never selected while the engine
 // plays.
 func TestStartAfterIdleNeverSoundsOnAStaleForeignOutput(t *testing.T) {
 	f := newControlFixture(t)

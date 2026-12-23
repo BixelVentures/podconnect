@@ -158,7 +158,8 @@ class SpotifyApi:
         self.coalesced_reads = 0
         # Reads our own engine's device id; set only while the home has more than one Spotify account.
         self.own_engine: Callable[[], Awaitable[str]] | None = None
-        self.owner_name = ""
+        # Whose account it is, and whether the family has chosen it as the home's own (profiles.py).
+        self.owner: Callable[[], tuple[str, bool]] = lambda: ("", False)
 
     # --- Spotify's deadline across restarts ---
     async def async_restore_rate_limit(self) -> None:
@@ -292,6 +293,7 @@ class SpotifyApi:
         on_send: Callable[[], None] | None = None,
         priority: str | None = None,
         starts: bool = False,
+        new_content: bool = False,
     ) -> Any:
         """Make an authenticated request; returns parsed JSON or None."""
         # During Spotify's requested backoff nothing is sent, not even a token refresh.
@@ -312,6 +314,7 @@ class SpotifyApi:
             "async_execution_guard": async_execution_guard,
             "on_send": on_send,
             "starts": starts,
+            "new_content": new_content,
         }
         if (
             inflight is None
@@ -361,6 +364,7 @@ class SpotifyApi:
         async_execution_guard: Callable[[], Awaitable[None]] | None,
         on_send: Callable[[], None] | None,
         starts: bool = False,
+        new_content: bool = False,
     ) -> Any:
         async with asyncio.timeout(self.ANSWER_BUDGET_S):
             await self._session.async_ensure_token_valid()
@@ -372,7 +376,7 @@ class SpotifyApi:
         if execution_guard is not None and not execution_guard():
             raise SpotifyApiError("Command admission expired")
         if starts:
-            await self.refuse_elsewhere()
+            await self.refuse_elsewhere(new_content=new_content)
             if execution_guard is not None and not execution_guard():
                 raise SpotifyApiError("Command admission expired")
         if on_send is not None:
@@ -474,11 +478,14 @@ class SpotifyApi:
         if state is not None:
             raise SpotifyApiError("Spotify is in use")
 
-    async def refuse_elsewhere(self) -> None:
+    async def refuse_elsewhere(self, *, new_content: bool = False) -> None:
         """Never take the music from someone who listens on this account somewhere else: the one place that decides.
 
         One fresh read of this account, never a shared poll, just before sound may begin. What Spotify does not
         say clearly is not sent. A home with one account is not asked.
+
+        `new_content`: a chosen song or list, not music that is taken over from where it plays. On the profile the
+        family has chosen as the home's own, only a clear »plays elsewhere« stops it.
         """
         own_engine = getattr(self, "own_engine", None)
         if own_engine is None:
@@ -487,6 +494,7 @@ class SpotifyApi:
         async def fresh_read() -> None:
             return
 
+        playing = cause = None
         try:
             async with asyncio.timeout(self.ANSWER_BUDGET_S):
                 engine = await own_engine()
@@ -495,12 +503,18 @@ class SpotifyApi:
                 )
             playing = state is not None and state["is_playing"]
             device = state["device"]["id"] if playing else None
+            unclear = type(playing) is not bool or (playing and not isinstance(device, str))
         except (SpotifyApiError, SpeakersError, ClientError, TimeoutError, KeyError, TypeError) as err:
-            raise ProfileRefused("profile_unconfirmed", self.owner_name) from err
-        if type(playing) is not bool or (playing and not isinstance(device, str)):
-            raise ProfileRefused("profile_unconfirmed", self.owner_name)
+            unclear, cause = True, err
+        name, the_homes = self.owner()
+        if unclear and new_content and the_homes and playing is not True:
+            if getattr(cause, "status", None) == 429:
+                raise cause  # The song could not be sent either: nothing is changed for it.
+            return
+        if unclear:
+            raise ProfileRefused("profile_unconfirmed", name) from cause
         if playing and device != engine:
-            raise ProfileRefused("profile_plays_elsewhere", self.owner_name)
+            raise ProfileRefused("profile_plays_elsewhere", name)
 
     async def playback_state(self) -> dict[str, Any] | None:
         """GET /me/player (None when nothing is playing)."""
@@ -645,6 +659,7 @@ class SpotifyApi:
             params={"device_id": device_id},
             json=body or None,
             starts=True,
+            new_content=bool(context_uri or uris),
             **(
                 {
                     "execution_guard": execution_guard,

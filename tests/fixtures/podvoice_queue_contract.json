@@ -58,6 +58,7 @@
         "metadata_known": true,
         "name": "Holocene",
         "option_id": "000000000000000000000001",
+        "origin": "autoplay",
         "uri": "spotify:track:0000000000000000000001"
       },
       {
@@ -67,6 +68,7 @@
         "metadata_known": true,
         "name": "Re: Stacks",
         "option_id": "000000000000000000000002",
+        "origin": "autoplay",
         "uri": "spotify:track:0000000000000000000002"
       }
     ],

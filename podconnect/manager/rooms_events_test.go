@@ -35,11 +35,11 @@ func newRoomsEventFixture(t *testing.T) *roomsEventFixture {
 	t.Cleanup(func() { dataDir, store, http.DefaultTransport = oldDir, oldStore, oldTransport })
 	rooms := `{"next_idx":8,"rooms":[` +
 		`{"id":"r0","idx":0,"name":"Køkkenalrum","homepod_name":"Køkken HomePod","homepod_id":"101","released":false},` +
-		`{"id":"r7","idx":7,"name":"Fridas","homepod_name":"Fridas HomePod","homepod_id":"226915153478190","released":false}]}`
+		`{"id":"r7","idx":7,"name":"Frejas","homepod_name":"Frejas HomePod","homepod_id":"226915153478190","released":false}]}`
 	if err := os.WriteFile(filepath.Join(dataDir, "rooms.json"), []byte(rooms), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	f := &roomsEventFixture{engine: playingEngine, outputs: fridaSelected}
+	f := &roomsEventFixture{engine: playingEngine, outputs: frejaSelected}
 	http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		f.mu.Lock()
 		engine, outputs := f.engine, f.outputs
@@ -109,7 +109,7 @@ func TestRoomsWaitAnswersOnTheNextEvent(t *testing.T) {
 		t.Fatalf("the waiting read asked OwnTone %d times, want once (no polling)", n)
 	}
 	// The HomePod's volume button: OwnTone's "volume" notification.
-	f.set("", strings.Replace(fridaSelected, `"selected":true,"volume":8`, `"selected":true,"volume":14`, 1))
+	f.set("", strings.Replace(frejaSelected, `"selected":true,"volume":8`, `"selected":true,"volume":14`, 1))
 	sent := time.Now()
 	roomsChanged.signal()
 	rec := <-done
@@ -124,7 +124,7 @@ func TestRoomsWaitAnswersOnTheNextEvent(t *testing.T) {
 	}
 	for _, row := range got.Rooms {
 		if row.ID == "r7" && row.Volume != 14 {
-			t.Fatalf("Fridas volume %d, want 14", row.Volume)
+			t.Fatalf("Frejas volume %d, want 14", row.Volume)
 		}
 	}
 }
@@ -247,7 +247,7 @@ func TestOwnToneNotificationWakesRooms(t *testing.T) {
 func TestRoomsWaitConfirmsOpeningOnFirstEvent(t *testing.T) {
 	f := newRoomsEventFixture(t)
 	outputs := func(state string) string {
-		return strings.Replace(fridaSelected, `"selected":true`, `"selected":true,"emission":"`+state+`"`, 1)
+		return strings.Replace(frejaSelected, `"selected":true`, `"selected":true,"emission":"`+state+`"`, 1)
 	}
 	f.set("", outputs("starting"))
 	first := httptest.NewRecorder()

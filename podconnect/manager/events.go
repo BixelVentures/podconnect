@@ -30,7 +30,9 @@ type glLive struct {
 	account              string // who the last status said is logged in
 	roomID               string // the room whose engine this is (reconciler fallback)
 	trackURI             string
-	contextURI           string   // the playing context, from the engine's own playback events
+	contextURI           string // the playing context, from the engine's own playback events
+	context              songContext
+	contextEvents        uint64   // playback events seen: an older /status says nothing about a newer song's context
 	answered             glStatus // the engine's last answer to /status while nothing changed since; kept when it dies
 	answeredAt           time.Time
 	trackChangeSeq       uint64 // bumped whenever metadata.uri changes
@@ -177,6 +179,7 @@ type glStatusRequest struct {
 	sequence         uint64
 	wire             [3]uint64
 	playbackRevision uint64
+	contextEvents    uint64
 }
 
 func sourceStopped(stop <-chan struct{}) bool {
@@ -196,6 +199,8 @@ func (l *glLive) beginRun(stop <-chan struct{}) glSource {
 	l.acceptedRequest = 0
 	l.aliasRevision++
 	l.contextURI = ""
+	l.context = songContext{}
+	l.contextEvents++
 	l.sourceStop = stop
 	l.sourceRetired = false
 	l.playbackItem = playbackRevisionItem{}
@@ -254,7 +259,8 @@ func (l *glLive) beginStatus(source glSource) (glStatusRequest, bool) {
 		return glStatusRequest{}, false
 	}
 	l.nextRequest++
-	return glStatusRequest{source: source, sequence: l.nextRequest, wire: l.wireRevision, playbackRevision: l.playbackRevision}, true
+	return glStatusRequest{source: source, sequence: l.nextRequest, wire: l.wireRevision, playbackRevision: l.playbackRevision,
+		contextEvents: l.contextEvents}, true
 }
 
 // acceptStatus publishes only groups not superseded by wire input since request
@@ -325,6 +331,9 @@ func (l *glLive) refreshStatus(source glSource, base string) bool {
 	l.acceptStatus(request, st)
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if answered && l.sourceCurrent(source) {
+		l.observeContextStatusLocked(request.contextEvents, st)
+	}
 	unchanged := request.wire == l.wireRevision && request.playbackRevision == l.playbackRevision
 	if answered && unchanged && l.sourceCurrent(source) {
 		l.answered, l.answeredAt = st, time.Now()
@@ -467,6 +476,7 @@ func (l *glLive) applyEventLocked(typ string, data map[string]any) {
 			l.contextURI = s
 		}
 	}
+	l.observeContextEventLocked(typ, data)
 	l.observePlaybackRevisionEventLocked(typ, data)
 	switch typ {
 	case "playing", "paused", "stopped", "not_playing", "active", "inactive":

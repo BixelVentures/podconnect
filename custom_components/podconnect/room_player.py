@@ -33,7 +33,7 @@ from .accounts import account_id, library_api
 from .api import ProfileRefused, SpotifyApiError
 from .const import DOMAIN, LOGGER
 from .reasons import NOT_SENT, explain, may_have_acted
-from .speaker_rules import enforce, room_account, row_account
+from .speaker_rules import enforce, own_context, room_account, row_account
 from .speakers import SpeakersError
 
 _LOGGER = logging.getLogger(__name__)
@@ -83,9 +83,10 @@ class _Start:
         self._data = data
         # Whose login it plays with: the chosen person's; a paused song goes on as whoever it belongs to.
         profiles = data.profiles
-        self.account = None if profiles is None else (
+        self.asked = None if profiles is None else (
             profiles.playing_account.id if media_id.startswith(RESUME_PREFIX) else profiles.chosen
         )
+        self.account = self.asked  # »Huset« instead, when that person listens elsewhere (Profiles.login_for)
         self.logged_in = media_id.startswith(RESUME_PREFIX)  # the engine was that person's when the start needed it
         self.room_id = room_id
         self.content = media_id, list_uri
@@ -94,9 +95,11 @@ class _Start:
         self.done = asyncio.Event()
         self.error: Exception | None = None
 
-    @property
-    def press(self) -> tuple:
-        return self.room_id, self.content, self.account
+    def same_press(self, other: _Start) -> bool:
+        """The same thing, here, for the same person: also when the start has changed the choice to »Huset«."""
+        return (self.room_id, self.content) == (other.room_id, other.content) and (
+            other.asked in (self.asked, self.account)
+        )
 
     @property
     def wanted(self) -> bool:
@@ -460,6 +463,9 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
             keys = ("uri", "title", "artists", "position_ms", "duration_ms", "artwork_url")
             track = hint["track"]
             attributes["podconnect_interrupted"] = {"id": hint["id"], **{k: track[k] for k in keys if k in track}}
+        context, _ = own_context(self._entry, row)
+        if context is not None:
+            attributes["podconnect_context"] = context
         return {
             **attributes,
             "podconnect_source": row.get("source") or None,
@@ -614,8 +620,12 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
 
         ``extra: {"context_uri": "spotify:playlist:…"}`` (or an album) with a song as the content starts the list at
         that song, so it goes on to the next ones. Without it only the song plays, as before.
+
+        ``extra: {"tell_withdrawn": true}``: a start that a newer press took back ends with the error ``superseded``,
+        for a caller that reports what happened. Everybody else gets no error for what the family did itself.
         """
-        list_uri = (kwargs.get("extra") or {}).get("context_uri")
+        extra = kwargs.get("extra") or {}
+        list_uri = extra.get("context_uri")
         if list_uri is not None and not (
             isinstance(list_uri, str)
             and _LIST_URI.fullmatch(list_uri)
@@ -638,12 +648,13 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
             self._allowed("play_context")
         data = self._entry.runtime_data
         running, start = data.start, _Start(data, self.room_id, media_id, list_uri)
-        if running is not None and running.press == start.press:
+        if running is not None and running.same_press(start):
             if not running.done.is_set():
                 # A double tap: the same song is already on its way here. One start, one answer.
                 await running.done.wait()
                 if running.error is not None:
                     raise running.error
+                self._tell_withdrawn(running, extra)
                 return
         data.start = start
         self._intent += 1
@@ -651,10 +662,10 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
         try:
             await self._start_media(start, media_type, media_id)
         except Exception as err:
-            if not start.wanted and start.sent_at is None:
-                return  # The family changed its mind meanwhile, and nothing was sent.
-            start.error = err
-            raise
+            if start.wanted or start.sent_at is not None:
+                start.error = err
+                raise
+            # The family changed its mind meanwhile, and nothing was sent.
         finally:
             start.done.set()
             if start.wanted and start.sent_at is None:
@@ -663,6 +674,12 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
             # The account observation follows the start soon, not at its next 10 s poll (transport, moves).
             if data.coordinator is not None:
                 data.coordinator.async_request_account_read()
+        self._tell_withdrawn(start, extra)
+
+    def _tell_withdrawn(self, start: _Start, extra: dict) -> None:
+        if extra.get("tell_withdrawn") is True and not start.wanted:
+            withdrawn = HomeAssistantError(f"{self.name or self.room_id}: a newer press took the start back")
+            raise explain(withdrawn, code="superseded", unknown=start.sent_at is not None)
 
     async def _start_media(self, start: _Start, media_type: str, media_id: str) -> None:
         data = self._entry.runtime_data
@@ -686,7 +703,7 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
                 start.check()
                 # Always, also when the engine is already this room's: Speakers answers only once this
                 # room's HomePod is the engine's only output, so the start can sound nowhere else
-                # (Green 30 Nov 15:08: a start in Køkkenalrum played on Frida's still-selected HomePod).
+                # (Green 30 Nov 15:08: a start in Køkkenalrum played on Freja's still-selected HomePod).
                 await speakers.move(self.room_id, catalog)
             engine = await speakers.start_identity()
             start.check()

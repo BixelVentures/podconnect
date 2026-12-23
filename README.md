@@ -12,7 +12,7 @@ PodConnect has two parts, installed from this one repository:
 | Part | What it does | Install |
 |---|---|---|
 | **Speakers** (add-on, `podconnect/`) | Each HomePod appears as a room in the Spotify Connect menu. Volume and play/pause stay in sync with the HomePod's own buttons. | Home Assistant Add-on Store |
-| **Control** (integration, `custom_components/podconnect/`) | A `media_player` per Spotify Connect device, search and browse, and services for voice assistants and dashboards. | HACS |
+| **Control** (integration, `custom_components/podconnect/`) | A `media_player` per Spotify Connect device, search and browse, and services for voice assistants and dashboards. | Comes with Speakers |
 
 ## Features
 
@@ -39,9 +39,8 @@ Spotify Premium, Home Assistant (tested on Home Assistant Green), and HomePods o
 1. **Speakers:** Settings → Add-on Store → ⋮ → Repositories → add
    `https://github.com/BixelVentures/podconnect`, then install **PodConnect Speakers**.
    Open the **PodConnect Speakers** panel and add your HomePods. Details: [podconnect/DOCS.md](podconnect/DOCS.md).
-2. **Control:** in HACS add this repository as a custom repository (type *Integration*), install
-   **PodConnect Control**, restart, then add the integration and sign in with your Spotify
-   Client ID and Secret.
+2. **Control:** Speakers puts it into Home Assistant and asks for a restart. Restart, then add the
+   **PodConnect Control** integration and sign in with your Spotify Client ID and Secret.
 3. Optional: [rooms and voice with Assist](docs/AREAS-AND-ASSIST.md), [getting started](docs/GETTING-STARTED.md).
 
 ## Documentation

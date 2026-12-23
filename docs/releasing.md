@@ -15,7 +15,10 @@ PodConnect ships **two cooperating halves from ONE repo** (monorepo):
    consumers and either update order keep working.
 
 ## How each half updates
-- **Integration (HACS):** HACS reads GitHub **Releases** (not `manifest.json`; tags alone aren't
+- **One update for both halves:** the Speakers image carries the matching Control and puts it into
+  Home Assistant when the add-on starts; a notification then asks for a Home Assistant restart. A Control
+  change therefore needs a new `podconnect/config.yaml` version too. A newer Control is never downgraded.
+- **Integration (HACS), only while the repository is public:** HACS reads GitHub **Releases** (not `manifest.json`; tags alone aren't
   enough). To ship: bump `manifest.json` `version` → publish a GitHub **Release** whose tag
   equals that version. Pre-releases = betas (hidden unless the user enables "show beta"). Keep
   the manifest version equal to the release tag.
@@ -62,7 +65,8 @@ there before merging the add-on version into main. The reviewed candidate branch
 other branches retain `workflow_dispatch`. This allows the GitHub plugin to initiate
 the existing prebuild without a browser login or a separate publisher. Inspect the
 actual run before any retry if its outcome is unknown. The build labels each immutable per-architecture image with
-`io.bixelventures.podconnect.source-tree = git rev-parse HEAD:podconnect` and its
+`io.bixelventures.podconnect.source-tree` (SHA-1 of the Git trees `podconnect` and
+`custom_components/podconnect`) and its
 exact `aarch64`/`amd64` identity. Record each architecture's registry digest.
 
 When that exact subtree reaches main, the image workflow can reuse the existing

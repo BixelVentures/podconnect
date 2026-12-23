@@ -403,6 +403,11 @@ RUN useradd -r -s /usr/sbin/nologin owntone || true
 # PodConnect manager binary (serves the Ingress picker UI)
 COPY --from=manager-build /podconnect-manager /usr/local/bin/podconnect-manager
 
+# The matching Home Assistant integration (custom_components/podconnect) is a named build context:
+#   docker buildx build --build-context integration=./custom_components/podconnect ./podconnect
+COPY --from=integration . /integration/podconnect/
+RUN podconnect-manager integration check
+
 # s6-overlay v3 services + init scripts
 COPY rootfs /
 

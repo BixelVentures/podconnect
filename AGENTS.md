@@ -47,5 +47,8 @@ python3.14 -m venv .venv && .venv/bin/pip install homeassistant==2026.8.2 hassil
 
 ## Udgivelse (kun når det er bestilt)
 
-Control: bump `custom_components/podconnect/manifest.json` + linje i `CHANGELOG.md`.
 Speakers: bump `podconnect/config.yaml` + linje i `CHANGELOG.md`. Se `docs/releasing.md`.
+Control: bump `custom_components/podconnect/manifest.json` **og** `podconnect/config.yaml`: Control ligger i
+add-on'ets image og når kun hjemmet med en ny Speakers-version.
+Når kodelageret er privat, viser CI den nye version i det lille offentlige lager `BixelVentures/podconnect`
+(`scripts/butik.py`). Skub aldrig kode dertil: tjek `git remote -v` først.

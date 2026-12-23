@@ -3,10 +3,10 @@ package main
 // One way into sound for a room (owner's rule, 30 Nov: sleeping children).
 //
 // A play, resume or start addressed to a room makes sound ONLY on that room's
-// HomePod. Green 30 Nov 15:08: Frida's paused Spotify (r7, an alias room on the
+// HomePod. Green 30 Nov 15:08: Freja's paused Spotify (r7, an alias room on the
 // one engine) sat on the engine; Afspil on the wall's Køkkenalrum (r0) switched
-// the engine's alias to r0 and played, while Spotify's OwnTone still had Frida's
-// HomePod selected. »Last Christmas« played in Frida's room for 33 s until the
+// the engine's alias to r0 and played, while Spotify's OwnTone still had Freja's
+// HomePod selected. »Last Christmas« played in Freja's room for 33 s until the
 // watchdog reset the engines.
 //
 // So every path that makes the engine play for a room goes through playInRoom:
@@ -103,9 +103,9 @@ func prepareRoomOutput(primary, room *Room) error {
 		}
 		if nativeEngineProvenIdle(primary.Librespot, room.ID, gl.AliasBinding) {
 			// Green 3 Dec 13:06: the engine had no session, but OwnTone still had
-			// Frida's HomePod selected from a pause three hours earlier. A start
+			// Freja's HomePod selected from a pause three hours earlier. A start
 			// in Køkkenalrum is then an ordinary pipe start (no move, no route of
-			// its own) and sounded in Frida's room until the watchdog re-selected.
+			// its own) and sounded in Freja's room until the watchdog re-selected.
 			// The engine's own idle proof (no session, no START/MOVE custody, no
 			// writer) rules out the move that 0.26.116 protects, so the room's
 			// HomePod is made the only output before the start answers. A START

@@ -1,5 +1,6 @@
 """Decide first immutable build or exact-source reuse. No push or tag mutation."""
 import argparse
+import hashlib
 import json
 import re
 import subprocess
@@ -34,6 +35,7 @@ def decision(returncode, output, error, *, reference, tree, arch):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument('--image', required=True)
     parser.add_argument('--arch', choices=ARCHES, required=True)
     parser.add_argument('--version', required=True)
     parser.add_argument('--output', required=True)
@@ -42,7 +44,11 @@ def main():
         raise ValueError('invalid release version')
     # Authored subtree identity survives a squash/merge commit and excludes unrelated files.
     tree = subprocess.check_output(['git', 'rev-parse', 'HEAD:podconnect'], text=True).strip()
-    reference = f'ghcr.io/bixelventures/{args.arch}-podconnect:{args.version}'
+    # The image also carries the integration, so its subtree is part of the same identity.
+    integration = subprocess.check_output(
+        ['git', 'rev-parse', 'HEAD:custom_components/podconnect'], text=True).strip()
+    tree = hashlib.sha1(f'{tree} {integration}'.encode()).hexdigest()
+    reference = f'{args.image}:{args.version}'
     result = subprocess.run(['docker', 'buildx', 'imagetools', 'inspect', '--format',
                              '{{json .Image}}', reference], capture_output=True, text=True, timeout=60)
     action = decision(result.returncode, result.stdout, result.stderr,

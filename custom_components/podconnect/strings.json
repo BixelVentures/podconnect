@@ -7,6 +7,13 @@
       "reauth_confirm": {
         "title": "Re-authenticate PodConnect",
         "description": "PodConnect needs to re-authenticate with your Spotify account."
+      },
+      "home_profile": {
+        "title": "{name}'s Spotify",
+        "description": "The home's own Spotify is called »Huset« on the wall. The speaker goes back to it by itself, and it takes over when somebody presses Play while their own Spotify is in use elsewhere.",
+        "data": {
+          "home_profile": "Use as the home's own Spotify"
+        }
       }
     },
     "abort": {
@@ -36,7 +43,8 @@
         "title": "Speakers connection",
         "description": "Optional PodConnect Speakers base URL. Leave empty for Spotify devices only. This connection does not use your Spotify credentials.",
         "data": {
-          "speakers_url": "Speakers URL"
+          "speakers_url": "Speakers URL",
+          "home_profile": "Use as the home's own Spotify"
         }
       },
       "room": {
@@ -44,6 +52,13 @@
         "description": "Choose the room for this speaker. Leave empty to remove its room association.",
         "data": {
           "area_id": "Room"
+        }
+      },
+      "home_profile": {
+        "title": "{name}'s Spotify",
+        "description": "The home's own Spotify is called »Huset« on the wall. The speaker goes back to it by itself, and it takes over when somebody presses Play while their own Spotify is in use elsewhere.",
+        "data": {
+          "home_profile": "Use as the home's own Spotify"
         }
       }
     },

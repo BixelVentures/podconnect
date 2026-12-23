@@ -64,7 +64,7 @@ func TestSessionKeeperLowersAQuietRoomOnlyAfterFifteenMinutes(t *testing.T) {
 	now := sessionFixture(t)
 	rooms := []*Room{
 		{ID: "r0", Idx: 0, Name: "Køkkenalrum", HomepodID: "101", OwnTone: "http://primary"},
-		{ID: "r7", Idx: 7, Name: "Fridas", HomepodID: "107", OwnTone: "http://r7"},
+		{ID: "r7", Idx: 7, Name: "Frejas", HomepodID: "107", OwnTone: "http://r7"},
 	}
 	state := "play"
 	outputs := []device{
@@ -102,7 +102,7 @@ func TestSessionKeeperLowersAQuietRoomOnlyAfterFifteenMinutes(t *testing.T) {
 	if len(sets) != 1 || sets[0] != "http://primary 101 35" {
 		t.Fatalf("quiet 15 min: sets %q, want Køkkenalrum's output back to 35", sets)
 	}
-	// Fridas never played and sits at 20 %: never raised, never touched.
+	// Frejas never played and sits at 20 %: never raised, never touched.
 	outputs[0].volume = 35
 	keepSessionVolumes(rooms, noRadio)
 	if len(sets) != 1 {

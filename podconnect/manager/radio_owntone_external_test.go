@@ -20,7 +20,7 @@ func TestRadioPlainStreamOnActualOwnTone(t *testing.T) {
 	t.Cleanup(func() { radioStreamURLs["p3"] = old })
 	p := newRadioPlayer(radioPlayerConfig{Enabled: true})
 	p.base = base
-	p.rooms = func() []*Room { return []*Room{{ID: "r7", Idx: 7, Name: "Fridas", HomepodName: output}} }
+	p.rooms = func() []*Room { return []*Room{{ID: "r7", Idx: 7, Name: "Frejas", HomepodName: output}} }
 	spotify := &fakeSpotify{route: "r0"}
 	p.spotify = spotify
 	ctx := context.Background()
