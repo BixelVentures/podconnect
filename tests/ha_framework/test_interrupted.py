@@ -117,6 +117,17 @@ class InterruptedPlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([body["action"] for body in self.claims], ["pause"])
         self.assertFalse(self.plays())
 
+    async def test_volume_while_checking_keeps_the_continuation(self):
+        # The volume belongs to the room, not to the song: turning down while the music comes back does not stop it.
+        self.hold_read = True
+        pending = self._task(self.resume())
+        await asyncio.wait_for(self.entered.wait(), 3)
+        await self.call("volume_set", "room-alpha", volume_level=0.2)
+        self.release.set()
+        await pending
+        self.assertEqual([body["action"] for body in self.claims], ["volume", "claim_interruption"])
+        self.assertEqual(len(self.plays()), 1)
+
     async def test_missing_route_or_different_owner_never_offered(self):
         self.offer["account_sha256"] = "f" * 64
         await self.status.async_refresh()

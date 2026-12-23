@@ -476,7 +476,8 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
         }
 
     async def _control(self, action: str, **arguments) -> None:
-        self._intent += 1
+        if action != "volume":  # The volume is the room's: it is no newer wish for what plays.
+            self._intent += 1
         try:
             await self.coordinator.speakers.room_control(self.room_id, action, **arguments)
             self.coordinator.acknowledge(self.room_id)
