@@ -38,7 +38,7 @@ CODES = {
     "room_not_playing": "nothing plays in the room",
     "not_for_radio": "radio has no such command",
     "superseded": "a newer press replaced this one",
-    "profile_plays_elsewhere": "the account plays on somebody's own device; name says whose (Huset for the home's)",
+    "profile_plays_elsewhere": "the account plays on somebody's own device; name says whose",
     "profile_unconfirmed": "Spotify did not say whether somebody listens on the account, so nothing was sent",
     "profile_login_failed": "the speaker could not log in as the chosen profile",
     "home_cannot_play": "Spotify does not let the home's own profile play what somebody hears elsewhere",

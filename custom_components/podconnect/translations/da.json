@@ -38,7 +38,7 @@
         "description": "Valgfri URL til PodConnect Speakers. Lad feltet være tomt for kun at bruge Spotify-enheder. Forbindelsen bruger ikke dine Spotify-loginoplysninger.",
         "data": {
           "speakers_url": "Speakers-URL",
-          "home_profile": "Brug som hjemmets faste Spotify"
+          "home_profile": "Brug som standard"
         }
       },
       "room": {
@@ -50,9 +50,9 @@
       },
       "home_profile": {
         "title": "Spotify for {name}",
-        "description": "Hjemmets faste Spotify hedder »Huset« på væggen. Højttaleren går selv tilbage til den, og den tager over, når nogen trykker play, mens deres egen Spotify er i brug et andet sted.",
+        "description": "Alle konti er gæster undtagen den ene, der er standard. Højttaleren går selv tilbage til den, og den tager over, når nogen trykker play, mens deres egen Spotify er i brug et andet sted.",
         "data": {
-          "home_profile": "Brug som hjemmets faste Spotify"
+          "home_profile": "Brug som standard"
         }
       }
     },
@@ -125,7 +125,7 @@
       "message": "Højttaleren kunne ikke logge ind med den valgte profil. Intet er startet."
     },
     "home_cannot_play": {
-      "message": "Husets Spotify kan ikke spille den musik. Intet er startet."
+      "message": "Standardkontoen kan ikke spille den musik. Intet er startet."
     },
     "offer_gone": {
       "message": "Musikken venter ikke her længere. Intet er startet eller ændret."

@@ -215,3 +215,101 @@ class ReturnTests(world.World):
                     self.music = None
                     await self.settled()
                 self.assertEqual(self.left(), 60)
+
+
+class ChoosingStandardTests(world.World):
+    """»Gør til standard«: one press on the wall, which never touches the music."""
+
+    async def make(self, person):
+        answer = await self.hass.services.async_call(
+            "podconnect", "choose_standard", {"config_entry_id": HOME, "profile_id": person}, blocking=True,
+            return_response=True,
+        )
+        await self.settled()
+        return answer
+
+    def standard(self):
+        return self.home.options.get("home_profile"), [p["id"] for p in self.wall()["profiles"] if p["home"]]
+
+    def is_standard(self, person):
+        self.assertEqual(self.standard(), (sha(USERS[person]), [person]))
+
+    async def test_the_new_standard_is_chosen_when_the_old_one_was(self):
+        owner = self.data
+        self.assertEqual(await self.make(NORA),
+                         {"ok": True, "phase": "ready", "reason": None, "chosen": NORA, "playing": NORA})
+        self.is_standard(NORA)
+        self.assertEqual(self.sent("login"), [("login", USERS[NORA])])
+        self.assertIsNone(self.wall()["loan_until"])
+        self.assertIs(self.data, owner)
+        self.log.clear()
+        self.assertTrue((await self.make(NORA))["ok"])  # Pressed again: it already is.
+        self.assertEqual(self.sent("login"), [])
+
+    async def test_it_never_stops_music(self):
+        self.music = "playing"
+        await self.settled()
+        self.log.clear()
+        self.assertEqual((await self.make(NORA))["phase"], "next_start")
+        self.is_standard(NORA)
+        self.assertEqual(self.sent("login", "control", "play", "room"), [])
+        self.assertEqual((self.music, self.user), ("playing", USERS[HOME]))
+        await self.start()
+        self.assertEqual(self.sent("login", "play"), [("login", USERS[NORA]), ("play", USERS[NORA], USERS[NORA])])
+
+    async def test_a_guest_who_is_chosen_stays(self):
+        await self.choose(EMIL)
+        self.log.clear()
+        self.assertTrue((await self.make(NORA))["ok"])
+        self.is_standard(NORA)
+        self.assertEqual(self.wall("chosen", "playing"), (EMIL, EMIL))
+        self.assertEqual(self.sent("login"), [])
+        self.assertIsNotNone(self.wall()["loan_until"])  # And goes home to Nora as any guest does.
+        self.assertTrue((await self.make(EMIL))["ok"])  # The guest who is here becomes the standard.
+        self.is_standard(EMIL)
+        self.assertIsNone(self.wall()["loan_until"])
+        self.assertEqual(self.sent("login"), [])
+
+    async def test_an_account_that_is_not_ready_is_refused_and_changes_nothing(self):
+        self.saved.discard(USERS[NORA])
+        self.data.profiles._saved.discard(sha(USERS[NORA]))
+        self.hass.config_entries.async_get_entry(EMIL).async_start_reauth(self.hass)
+        await self.hass.async_block_till_done()
+        for person, reason in ((NORA, "needs_phone"), (EMIL, "needs_login")):
+            answer = await self.make(person)
+            self.assertEqual((answer["ok"], answer["reason"]), (False, reason))
+            self.assertEqual(self.standard(), (None, [HOME]))
+        self.assertEqual(self.sent("login"), [])
+        with self.assertRaises(world.HomeAssistantError):
+            await self.make("somebody")
+
+    async def test_a_login_that_does_not_go_through_leaves_the_old_standard(self):
+        self.login = "login_timeout"
+        answer = await self.make(NORA)
+        self.assertEqual((answer["ok"], answer["reason"]), (False, "timeout"))
+        self.assertEqual(self.standard(), (None, [HOME]))
+        self.assertEqual(self.wall("chosen", "playing"), (HOME, HOME))
+
+    async def test_the_newest_of_two_presses_is_the_standard(self):
+        self.login_gate = asyncio.Event()
+        first = self._task(self.make(NORA))
+        await self.until(lambda: self.sent("login"))
+        second = self._task(self.make(EMIL))
+        await asyncio.sleep(0.05)
+        self.login_gate.set()
+        await asyncio.gather(first, second)
+        self.is_standard(EMIL)
+        self.assertEqual(self.wall("chosen", "playing"), (EMIL, EMIL))
+
+    async def test_a_guest_chosen_right_after_does_not_undo_it(self):
+        self.login_gate = asyncio.Event()
+        first = self._task(self.make(NORA))
+        await self.until(lambda: self.sent("login"))
+        second = self._task(self.choose(EMIL))
+        await asyncio.sleep(0.05)
+        self.login_gate.set()
+        await asyncio.gather(first, second)
+        self.assertTrue(first.result()["ok"])
+        await self.settled()
+        self.is_standard(NORA)
+        self.assertEqual(self.wall("chosen", "playing"), (EMIL, EMIL))

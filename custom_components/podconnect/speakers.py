@@ -449,7 +449,7 @@ class SpeakersClient:
             raise SpeakersError("Speakers rooms unavailable") from err
 
     async def name_accounts(self, hashes: list[str], forget: list[str]) -> dict:
-        """Who belongs to the home (sha256 of each Spotify user), Huset first, and whose saved login to delete."""
+        """Who belongs to the home (sha256 of each Spotify user), »Standard« first, and whose saved login to delete."""
         body = {"accounts": hashes, **({"forget": forget} if forget else {})}
         return await self._accounts("/api/accounts", body, budget=5)
 

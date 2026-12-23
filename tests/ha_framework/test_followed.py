@@ -646,7 +646,7 @@ class GoOnTests(FollowedWorld):
         offer = await self.offered()
         self.phones[USERS[NORA]] = heard(device="ipad")
         code, details = await self.refused(self.go_on(offer))
-        self.assertEqual((code, details["name"]), ("profile_plays_elsewhere", "Huset"))
+        self.assertEqual((code, details["name"]), ("profile_plays_elsewhere", "Nora"))
         self.assertEqual(self.sent("play"), [])
 
     async def test_an_offer_that_is_over_starts_nothing(self):

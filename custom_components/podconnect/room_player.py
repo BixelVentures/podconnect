@@ -83,14 +83,14 @@ class _Start:
     def __init__(self, data, room_id: str, media_id: str, list_uri: str | None) -> None:
         self._data = data
         # Whose login it plays with: the chosen person's. A paused song goes on as whoever it belongs to, and music that
-        # somebody took along (followed.py) as »Huset«.
+        # somebody took along (followed.py) as »Standard«.
         profiles = data.profiles
         self.asked = None if profiles is None else (
             profiles.playing_account.id if media_id.startswith(RESUME_PREFIX)
             else profiles.home_id if media_id.startswith(FOLLOWED_PREFIX)
             else profiles.chosen
         )
-        self.account = self.asked  # »Huset« instead, when that person listens elsewhere (Profiles.login_for)
+        self.account = self.asked  # »Standard« instead, when that person listens elsewhere (Profiles.login_for)
         self.logged_in = media_id.startswith(RESUME_PREFIX)  # the engine was that person's when the start needed it
         self.room_id = room_id
         self.content = media_id, list_uri
@@ -102,7 +102,7 @@ class _Start:
         self.error: Exception | None = None
 
     def same_press(self, other: _Start) -> bool:
-        """The same thing, here, for the same person: also when the start has changed the choice to »Huset«."""
+        """The same thing, here, for the same person: also when the start has changed the choice to »Standard«."""
         return (self.room_id, self.content) == (other.room_id, other.content) and (
             other.asked in (self.asked, self.account)
         )

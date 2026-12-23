@@ -203,7 +203,7 @@ class HusetTests(HusetWorld):
                         await self.start()
                     else:
                         refused = await self.refused(self.start())
-                        self.assertEqual((refused[0], refused[1]["name"]), (code, "Huset"))
+                        self.assertEqual((refused[0], refused[1]["name"]), (code, "Nora"))
                     self.assertEqual(len(self.sent("play")), 0 if code else 1)
 
     async def test_spotifys_pause_is_said_and_nothing_is_changed_for_a_song_that_cannot_be_sent(self):

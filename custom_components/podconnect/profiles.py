@@ -6,9 +6,9 @@ about who plays: PodConnect follows it, whoever changed it (the wall, a phone, a
 account is a dormant config entry that only keeps a login. A home without added profiles never enters this module's
 rules.
 
-»Huset« is the home entry's account, or the one the family has chosen as the home's own (CONF_HOME_PROFILE): every
+»Standard« is the home entry's account, or the one the family has chosen as the home's own (CONF_HOME_PROFILE): every
 other account is a loan that goes back to it. With such a choice, a start by somebody who listens elsewhere plays on
-»Huset« instead. While the chosen one can't play here, the home entry's account takes its place.
+»Standard« instead. While the chosen one can't play here, the home entry's account takes its place.
 """
 
 from __future__ import annotations
@@ -45,7 +45,6 @@ from .speakers import SpeakersError
 # In a profile's entry data: the home it belongs to. PodVoice reads the same key.
 PROFILE_OF = "home_entry_id"
 PICTURE = "picture"
-HOME_NAME = "Huset"
 GUEST = "guest"
 
 # A loan ends this long after its last Spotify sound.
@@ -201,7 +200,8 @@ class Profiles:
         self._open: str | None = None  # chosen while music plays: the next start logs in
         self._trying: tuple[str, asyncio.Task | None] | None = None
         self._press = 0
-        self._joined = 0  # the return to »Huset« that somebody then pressed for as well
+        self._standard: tuple[str] | None = None  # the newest press for a new standard, while its login is on its way
+        self._joined = 0  # the return to »Standard« that somebody then pressed for as well
         self._turns = 0
         self._failed: tuple[str, str] | None = None
         self._failed_timer = None
@@ -224,7 +224,7 @@ class Profiles:
         return bool(self._entry.options.get(CONF_HOME_PROFILE))
 
     @property
-    def _huset(self) -> Account:
+    def _standard_account(self) -> Account:
         """The home's own profile by name, also while it needs a login."""
         chosen = (a for a in self._accounts.values() if is_home_profile(self._entry, a.entry.unique_id))
         account = next(chosen, self._home)
@@ -232,8 +232,8 @@ class Profiles:
 
     @property
     def _fixed(self) -> Account:
-        """Where the speaker goes back to: »Huset«, or the home entry's account while that can't play here."""
-        account = self._huset
+        """Where the speaker goes back to: »Standard«, or the home entry's account while that can't play here."""
+        account = self._standard_account
         return account if self.state(account) == READY else self._home
 
     @property
@@ -242,8 +242,7 @@ class Profiles:
 
     def _owner(self, account: Account) -> tuple[str, bool]:
         """For SpotifyApi.refuse_elsewhere: what to call the account, and whether it was chosen as the home's own."""
-        name = HOME_NAME if account is self._huset else account.entry.title
-        return name, is_home_profile(self._entry, account.entry.unique_id)
+        return account.entry.title, is_home_profile(self._entry, account.entry.unique_id)
 
     @property
     def chosen(self) -> str:
@@ -292,9 +291,10 @@ class Profiles:
     def snapshot(self) -> dict | None:
         if not self.on:
             return None
-        huset = self._huset
+        standard = self._standard_account
         return {
-            # The entry that owns the speakers. Lists without a name on them are its account's; »Huset« is the flag.
+            # The entry that owns the speakers. Lists without a name on them are its account's. »Standard« is the flag
+            # `home` on a profile.
             "home": self._home.id,
             "chosen": self.chosen,
             "playing": self.playing,
@@ -302,16 +302,16 @@ class Profiles:
             "reason": self._failed[1] if self._phase == "failed" else None,
             "loan_until": self._loan_until if self.chosen != self.home_id else None,
             # The next start may have to change to another account: only the room's own start (play_media) can.
-            "gives_way": self.agreed and (self.chosen != huset.id or self.state(huset) != READY),
+            "gives_way": self.agreed and (self.chosen != standard.id or self.state(standard) != READY),
             "profiles": [
                 {
                     "id": a.id,
-                    "home": a is huset,
+                    "home": a is standard,
                     "name": a.entry.title,
                     "picture": a.entry.data.get(PICTURE),
                     "state": self.state(a),
                 }
-                for a in sorted(self._accounts.values(), key=lambda a: a is not huset)
+                for a in sorted(self._accounts.values(), key=lambda a: a is not standard)
             ],
         }
 
@@ -459,6 +459,35 @@ class Profiles:
         done, _ = await asyncio.wait({press}, timeout=ANSWER_S)
         return self._answer(press.result() if done else UNKNOWN)
 
+    async def choose_standard(self, profile_id: str) -> dict:
+        """Make an account the home's own. The music is never touched. Whoever had the old one chosen has the new one;
+        a guest who is chosen stays. A login that does not go through leaves everything as it was."""
+        account = self._accounts.get(profile_id)
+        if account is None or not self.on:
+            raise ServiceValidationError(translation_domain=DOMAIN, translation_key="unknown_account")
+        if (state := self.state(account)) != READY:
+            self._fail(profile_id, state)
+            return self._answer(state)
+        # The newest press wins, also over one that is still logging in: its account is nobody's guest.
+        before = (self._standard_account.id, self.home_id, self._standard and self._standard[0])
+        self._standard = mine = (profile_id,)
+        try:
+            if profile_id != self.chosen and self.chosen in before:
+                answer = await self.choose(profile_id)
+                # Somebody who chose a guest meanwhile has not taken this back.
+                if not answer["ok"] and answer["reason"] != SUPERSEDED:
+                    return answer
+            if self._standard is not mine:
+                return self._answer(SUPERSEDED)
+            self._hass.config_entries.async_update_entry(
+                self._entry, options=home_profile_options(self._entry, account.entry.unique_id, True)
+            )
+        finally:
+            if self._standard is mine:
+                self._standard = None
+        self.publish()
+        return self._answer(None)
+
     def _begin(self, account: Account, given_up, *, look_again: bool = False) -> asyncio.Task:
         self._press += 1
         change = self._change(account, self._press, given_up, look_again)
@@ -559,7 +588,7 @@ class Profiles:
                 translation_key=OTHER_ACCOUNT,
                 translation_placeholders={"room": room.get("name") or room["id"], "action": "play_track"},
             )
-        if self.agreed and self.state(self._huset) == NEEDS_PHONE:
+        if self.agreed and self.state(self._standard_account) == NEEDS_PHONE:
             self._name_soon()  # Perhaps its phone gave the speaker a login that nobody saw: then the next is there.
         asked, why, before = account, None, self.playing
         try:
@@ -575,7 +604,7 @@ class Profiles:
                 raise refused from None  # Both are in use: nobody's music is taken.
         start.check()
         reason = await self._login_unless_there(account, start)
-        if reason in CANNOT and account is self._huset and account is not self._home:
+        if reason in CANNOT and account is self._standard_account and account is not self._home:
             account = self._home
             await self._ask(account)
             start.check()
@@ -602,8 +631,8 @@ class Profiles:
 
     async def _ask(self, account: Account) -> None:
         """Whether this person listens elsewhere. A start on the login the speaker has asks itself, just before it is
-        sent; only where it may go to »Huset« instead is it asked before the room is touched."""
-        if self.playing != account.id or (self.agreed and account is not self._huset):
+        sent; only where it may go to »Standard« instead is it asked before the room is touched."""
+        if self.playing != account.id or (self.agreed and account is not self._standard_account):
             await account.api.refuse_elsewhere(new_content=True)
 
     async def _login_unless_there(self, account: Account, start) -> str | None:
@@ -613,14 +642,14 @@ class Profiles:
                 start.check()
             reason = await self._login(account, start.admit_login)
         else:
-            # The speaker plays as »Huset«, but its login at Spotify has ended: nothing can be started with it.
-            there = account is self._huset and account is not self._home
+            # The speaker plays as »Standard«, but its login at Spotify has ended: nothing can be started with it.
+            there = account is self._standard_account and account is not self._home
             reason = NEEDS_LOGIN if there and await self._token(account) == NEEDS_LOGIN else None
         start.check()
         return reason
 
     def _gave_way(self, asked: Account, reason: str) -> None:
-        """The start plays on »Huset«, and so do the next: the wall says why, and whose choice it was it knows."""
+        """The start plays on »Standard«, and so do the next: the wall says why, and whose choice it was it knows."""
         if self._open == asked.id:
             self._open = None
         self._show_failure(asked.id, reason)
@@ -631,7 +660,7 @@ class Profiles:
         account that is in use may be another."""
         if not self.on or not self.supported:
             return False
-        if self.playing == self.chosen and not (self.agreed and self.chosen != self._huset.id):
+        if self.playing == self.chosen and not (self.agreed and self.chosen != self._standard_account.id):
             return False
         try:
             async with self._data.start_lock:
@@ -788,7 +817,7 @@ class Profiles:
         self.publish()
 
     async def remove(self, entry_id: str) -> None:
-        """A person left the home: Huset is back on the speaker, and their login is deleted there."""
+        """A person left the home: »Standard« is back on the speaker, and their login is deleted there."""
         account = self._accounts.pop(entry_id, None)
         if account is None:  # Turned off before the home was loaded: only the speaker still knows them.
             if self._to_tell():
@@ -830,8 +859,8 @@ class Profiles:
             if self._gone():
                 async with self._data.start_lock:  # A press or a start on its way decides first who is on the speaker.
                     if self._digest in self._gone():
-                        reason = await self._login(huset := self._fixed, lambda: True)
-                        if reason in CANNOT and huset is not self._home:
+                        reason = await self._login(standard := self._fixed, lambda: True)
+                        if reason in CANNOT and standard is not self._home:
                             await self._login(self._home, lambda: True)
             family = self._family()
             try:
@@ -880,19 +909,20 @@ def register_profile_service(hass) -> None:
     if hass.services.has_service(DOMAIN, "choose_profile"):
         return
 
-    async def choose(call):
-        from .observations import current
+    def service(method):
+        async def choose(call):
+            from .observations import current
 
-        profiles = current(hass, call.data["config_entry_id"]).profiles
-        if profiles is None:
-            raise ServiceValidationError(translation_domain=DOMAIN, translation_key="unknown_account")
-        return await profiles.choose(call.data["profile_id"])
+            profiles = current(hass, call.data["config_entry_id"]).profiles
+            if profiles is None:
+                raise ServiceValidationError(translation_domain=DOMAIN, translation_key="unknown_account")
+            return await method(profiles, call.data["profile_id"])
+
+        return choose
 
     entry_id = vol.All(str, vol.Length(min=1, max=1024))
-    hass.services.async_register(
-        DOMAIN,
-        "choose_profile",
-        choose,
-        schema=vol.Schema({vol.Required("config_entry_id"): entry_id, vol.Required("profile_id"): entry_id}),
-        supports_response=SupportsResponse.ONLY,
-    )
+    schema = vol.Schema({vol.Required("config_entry_id"): entry_id, vol.Required("profile_id"): entry_id})
+    for name, method in (("choose_profile", Profiles.choose), ("choose_standard", Profiles.choose_standard)):
+        hass.services.async_register(
+            DOMAIN, name, service(method), schema=schema, supports_response=SupportsResponse.ONLY
+        )

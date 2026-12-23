@@ -1,11 +1,11 @@
 """Somebody leaves with the music: it played here on a lent profile, and now they play on their own device.
 
-The home is »Huset« again, and the room they left holds the song as it was left there: the song, its list, how far it
-had come and what was to play next. All of that is the kitchen's own. Their login is asked one thing only: whether they
+The home is »Standard« again, and the room they left holds the song as it was left there: the song, its list, how far
+it had come and what was to play next. All of that is the kitchen's own. Their login is asked one thing only: whether they
 play on another device now. After the first yes it is not read again, and nothing ever sends a command with it. What
 they hear is neither kept nor shown. Nothing of the offer survives a restart, or is in the history or the log.
 
-Only a home that has chosen its own profile has any of this: in another, »Huset« may be a person's account.
+Only a home that has chosen its own profile has any of this: in another, »Standard« may be a person's account.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ OFFER_S = 30 * 60
 # say that another device took the music; somebody who stopped it here and starts the car later is found a little late.
 # (A song that is only paused here needs none of this: the speaker itself says when another device takes it.)
 CONFIRM_S = (1, 2, 4, 8, 15, 30, 60, 120, 240, 420)
-# »Huset« is back on the speaker this long after the first yes, not at once: a change of login ends what plays, and
+# »Standard« is back on the speaker this long after the first yes, not at once: a change of login ends what plays, and
 # somebody who just moved the music to their phone may move it straight back.
 RETURN_S = 90
 # A song this close to its end when the music stopped had played out: nothing is on hold.
@@ -103,7 +103,7 @@ class Followed:
         self._held: Held | None = None
         self._left = 0.0
         self._confirmed: float | None = None  # when Spotify said yes
-        self._returns = False  # whether »Huset« is still to come back by itself
+        self._returns = False  # whether »Standard« is still to come back by itself
         self._shown: dict | None = None
         self._task: asyncio.Task | None = None
 
@@ -116,7 +116,7 @@ class Followed:
             held is None
             or self._confirmed is None
             or not self._profiles.agreed
-            or held.account.id == self._profiles.home_id  # chosen as »Huset« since: it would take their music
+            or held.account.id == self._profiles.home_id  # chosen as »Standard« since: it would take their music
             or held.account.entry.disabled_by is not None
             or self._profiles.state(held.account) != READY
         ):

@@ -38,7 +38,7 @@
         "description": "Optional PodConnect Speakers base URL. Leave empty for Spotify devices only. This connection does not use your Spotify credentials.",
         "data": {
           "speakers_url": "Speakers URL",
-          "home_profile": "Use as the home's own Spotify"
+          "home_profile": "Use as the standard account"
         }
       },
       "room": {
@@ -50,9 +50,9 @@
       },
       "home_profile": {
         "title": "{name}'s Spotify",
-        "description": "The home's own Spotify is called »Huset« on the wall. The speaker goes back to it by itself, and it takes over when somebody presses Play while their own Spotify is in use elsewhere.",
+        "description": "Every account is a guest except the one that is the standard. The speaker goes back to it by itself, and it takes over when somebody presses Play while their own Spotify is in use elsewhere.",
         "data": {
-          "home_profile": "Use as the home's own Spotify"
+          "home_profile": "Use as the standard account"
         }
       }
     },
@@ -125,7 +125,7 @@
       "message": "The speaker could not log in as the chosen profile. Nothing was started."
     },
     "home_cannot_play": {
-      "message": "The home's own Spotify profile cannot play that music. Nothing was started."
+      "message": "The standard account cannot play that music. Nothing was started."
     },
     "offer_gone": {
       "message": "That is not on hold here any more. Nothing was started or changed."

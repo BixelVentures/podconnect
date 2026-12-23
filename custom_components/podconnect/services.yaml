@@ -1132,3 +1132,18 @@ choose_profile:
       selector:
         config_entry:
           integration: podconnect
+
+choose_standard:
+  name: Choose the home's standard Spotify account
+  description: Response-only. The speaker goes back to this account by itself; every other account is a guest. Playing music is never stopped, and an account that cannot be used is refused with the same reasons as choose_profile.
+  fields:
+    config_entry_id:
+      required: true
+      selector:
+        config_entry:
+          integration: podconnect
+    profile_id:
+      required: true
+      selector:
+        config_entry:
+          integration: podconnect
