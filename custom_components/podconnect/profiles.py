@@ -25,6 +25,7 @@ from aiohttp import ClientError
 from homeassistant.config_entries import SOURCE_REAUTH
 from homeassistant.core import SupportsResponse, callback
 from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
     HomeAssistantError,
     OAuth2TokenRequestReauthError,
     ServiceValidationError,
@@ -49,6 +50,8 @@ GUEST = "guest"
 
 # A loan ends this long after its last Spotify sound.
 LOAN_S = 30 * 60
+# The way back is tried again after a login that did not go through: after 30 minutes, 1, 2 and then every 6 hours.
+_AGAIN = (1, 2, 4, 12)
 FAILED_SHOWN_S = 60
 # PodVoice waits 33 s for the answer to a press.
 ANSWER_S = 31
@@ -206,6 +209,7 @@ class Profiles:
         self._loan_timer = None
         self._loan_left: float | None = None
         self._loan_until = None
+        self._returned = 0  # tries to go back that did not go through, since somebody last used the speaker
         self._speakers_ok = False  # Until the first rooms: only then is it known whose login the speaker has.
         self.followed = Followed(hass, entry, data, self)
 
@@ -356,6 +360,7 @@ class Profiles:
         ):
             self._stop_clock()
             self._loan = self._loan_left = None
+            self._returned = 0
             return
         now = self._hass.loop.time()
         if not self._speakers_ok:
@@ -368,7 +373,9 @@ class Profiles:
             self._loan, self._loan_left = loan, None
             self._stop_clock()
         if self._loan_timer is None:
-            left = LOAN_S if self._loan_left is None else self._loan_left
+            left = self._loan_left
+            if left is None:
+                left = LOAN_S * _AGAIN[min(max(self._returned - 1, 0), len(_AGAIN) - 1)]
             self._loan_left = None
             self._loan_timer = self._hass.loop.call_later(left, self._loan_over)
             self._loan_until = (dt_util.utcnow() + timedelta(seconds=left)).isoformat(timespec="seconds")
@@ -387,6 +394,7 @@ class Profiles:
             return
         self._open = None
         if self.playing in self._accounts and self.playing != self.home_id:
+            self._returned += 1
             self._begin(self._fixed, self._sounds_again)
         else:
             self.publish()
@@ -420,7 +428,7 @@ class Profiles:
 
     def _sounds_again(self, _account: Account) -> bool:
         """The loan plays again just as it ran out: it goes on. (A home that can't log in stays where it is, says
-        why, and the clock tries once more after another 30 minutes.)"""
+        why, and the clock tries again later and later.)"""
         if not self._spotify("playing", "connecting"):
             return False
         self._trying = None
@@ -433,6 +441,7 @@ class Profiles:
         if account is None or not self.on:
             raise ServiceValidationError(translation_domain=DOMAIN, translation_key="unknown_account")
         self._forget_failure()
+        self._returned, self._loan = 0, None  # Somebody is here: the usual half hour begins again.
         self.followed.profile_chosen()
         if self._trying is not None and self._trying[0] == profile_id:
             self._joined = self._press
@@ -724,6 +733,10 @@ class Profiles:
                 await self.add(entry, announce=False)
             except ImplementationUnavailableError:
                 LOGGER.warning("profile event=login_unavailable")
+            except Exception as err:  # noqa: BLE001 - one person's broken account never takes the rooms with it
+                LOGGER.warning("profile event=not_loaded reason=%s", type(err).__name__)
+                if isinstance(err, (ConfigEntryAuthFailed, ValueError)):  # Its login app is gone.
+                    entry.async_start_reauth(self._hass)
         stored = await self._store.async_load()
         told = stored.get("told") if isinstance(stored, dict) else None
         self._told = told if isinstance(told, list) else []

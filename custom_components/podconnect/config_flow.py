@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
+from contextlib import suppress
 import logging
 import re
 from typing import Any
@@ -12,6 +14,7 @@ import voluptuous as vol
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigFlowResult, OptionsFlow
 from homeassistant.core import callback
 from homeassistant.const import CONF_ACCESS_TOKEN, CONF_NAME, CONF_TOKEN
+from homeassistant.data_entry_flow import FlowResultType, UnknownFlow
 from homeassistant.helpers import area_registry as ar, config_entry_oauth2_flow
 from homeassistant.helpers.selector import AreaSelector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -43,6 +46,10 @@ from .targets import configured_alias_targets
 # promises that Spotify spells both alike, but letter case and escaping cannot change a name of these characters.
 _SAME_NAME = re.compile(r"[a-z0-9._-]+")
 
+# Home Assistant finishes a login only when the page that began it asks for the rest. A page that was closed, or that
+# fell asleep on the way to Spotify and back, never does: this long after the login it is finished without the page.
+PAGE_S = 10
+
 
 def _home_profile_schema(chosen: bool) -> vol.Schema:
     return vol.Schema({vol.Required(CONF_HOME_PROFILE, default=chosen): bool})
@@ -58,6 +65,9 @@ class PodConnectFlowHandler(config_entry_oauth2_flow.AbstractOAuth2FlowHandler, 
     DOMAIN = DOMAIN
     # The newest version PodConnect loads: an added person. A home is made, and stays, version 1 (__init__).
     VERSION = 2
+
+    _finishing = False  # the login is being saved: Spotify's code can be used only once
+    _alone: asyncio.Task | None = None  # saves it when no page asks for it
 
     @staticmethod
     @callback
@@ -84,8 +94,40 @@ class PodConnectFlowHandler(config_entry_oauth2_flow.AbstractOAuth2FlowHandler, 
             return self.async_abort(reason="home_not_confirmed")
         return await super().async_step_user(user_input)
 
+    async def async_step_auth(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """The trip to Spotify; with the answer in hand the login is kept, also when nobody comes back to the page."""
+        result = await super().async_step_auth(user_input)
+        if user_input is not None and self._alone is None:
+            self._alone = self.hass.async_create_background_task(
+                self._finish_alone(), "podconnect login", eager_start=False
+            )
+        return result
+
+    async def _finish_alone(self) -> ConfigFlowResult | None:
+        await asyncio.sleep(PAGE_S)
+        if self._finishing:
+            return None
+        with suppress(UnknownFlow):  # The page has finished it, or somebody closed it.
+            result = await self.hass.config_entries.flow.async_configure(self.flow_id)
+            if result["type"] is FlowResultType.ABORT and result["reason"] != "reauth_successful":
+                self.logger.warning("login event=not_saved reason=%s", result["reason"])
+            return result
+        return None
+
+    async def async_step_creation(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        if self._finishing and self._alone is not None and asyncio.current_task() is not self._alone:
+            # The page came back while the login was being saved without it: it gets that answer.
+            await asyncio.wait({self._alone})
+            done = None if self._alone.cancelled() or self._alone.exception() else self._alone.result()
+            if done is not None and done["type"] is FlowResultType.CREATE_ENTRY:
+                return self.async_abort(reason="account_saved")
+            return self.async_abort(reason="already_in_progress" if done is None else done["reason"])
+        self._finishing = True
+        return await super().async_step_creation(user_input)
+
     async def async_oauth_create_entry(self, data: dict[str, Any]) -> ConfigFlowResult:
-        """Create or update the entry, keyed on the Spotify account."""
+        """Create or update the entry, keyed on the Spotify account. An added person begins as a guest: which account
+        is the home's own is chosen afterwards, never on the way in."""
         token = data[CONF_TOKEN][CONF_ACCESS_TOKEN]
         web = async_get_clientsession(self.hass)
         try:
@@ -126,23 +168,7 @@ class PodConnectFlowHandler(config_entry_oauth2_flow.AbstractOAuth2FlowHandler, 
         picture = next((i["url"] for i in images if isinstance(i, dict) and isinstance(i.get("url"), str)), None) if (
             isinstance(images, list)
         ) else None
-        self._person = {**data, PROFILE_OF: found[0].entry_id, PICTURE: picture}
-        return await self.async_step_home_profile()
-
-    async def async_step_home_profile(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        """The one question about an added person: whether theirs is the Spotify the home goes back to."""
-        name = self._person[CONF_NAME]
-        if user_input is None:
-            return self.async_show_form(
-                step_id="home_profile",
-                data_schema=_home_profile_schema(False),
-                description_placeholders={"name": name},
-            )
-        self._abort_if_unique_id_configured()  # The same login may have been added while the question stood.
-        found = homes(self.hass)
-        if user_input.get(CONF_HOME_PROFILE) and len(found) == 1:
-            _choose_home_profile(self.hass, found[0], self.unique_id, True)
-        return self.async_create_entry(title=name, data=self._person)
+        return self.async_create_entry(title=name, data={**data, PROFILE_OF: found[0].entry_id, PICTURE: picture})
 
     async def async_step_reauth(self, entry_data: Mapping[str, Any]) -> ConfigFlowResult:
         """Start reauth."""

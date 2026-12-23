@@ -7,13 +7,6 @@
       "reauth_confirm": {
         "title": "Re-authenticate PodConnect",
         "description": "PodConnect needs to re-authenticate with your Spotify account."
-      },
-      "home_profile": {
-        "title": "{name}'s Spotify",
-        "description": "The home's own Spotify is called »Huset« on the wall. The speaker goes back to it by itself, and it takes over when somebody presses Play while their own Spotify is in use elsewhere.",
-        "data": {
-          "home_profile": "Use as the home's own Spotify"
-        }
       }
     },
     "abort": {
@@ -28,7 +21,8 @@
       "user_not_premium": "Spotify Premium is required to control playback.",
       "user_not_registered": "Spotify does not know this person in your app yet. Add them under »User Management« in the Spotify developer dashboard, and try again.",
       "home_not_confirmed": "PodConnect has not yet seen the home's own Spotify account on the speaker. Update PodConnect Speakers, play a song on the speaker with the home's account, and try again.",
-      "user_name_unsupported": "This Spotify account has a user name the speaker can't recognize reliably, so it can't be added. Add another account, or pick the speaker in Spotify on the phone as before."
+      "user_name_unsupported": "This Spotify account has a user name the speaker can't recognize reliably, so it can't be added. Add another account, or pick the speaker in Spotify on the phone as before.",
+      "account_saved": "Your Spotify account is saved."
     },
     "create_entry": {
       "default": "Successfully authenticated with Spotify."
