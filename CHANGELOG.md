@@ -1,7 +1,7 @@
 ## Speakers 0.26.150 / Control 0.10.75 — Højttaleren finder selv hjem til jeres Spotify
 
 - Har en gæst brugt højttaleren fra sin egen telefon, kan I starte musik på skærmen bagefter. Højttaleren gemmer nu
-  hjemmets login, også når der kun er én konto. Gæstens musik bliver aldrig stoppet.
+  hjemmets login, også når der kun er én konto. Spiller gæsten stadig, bliver starten på skærmen afvist.
 - En start eller et tryk på en profil stopper ikke længere en gæst, der lige er begyndt, og flytter ikke gæstens musik
   til et andet rum. Svarer højttaleren ikke lige nu, bliver der ikke logget ind på den.
 - Kan Spotify ikke se højttaleren efter en genstart, melder den sig igen af sig selv. Er internettet ikke klar, når
