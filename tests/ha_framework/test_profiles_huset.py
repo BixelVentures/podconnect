@@ -132,7 +132,8 @@ class HusetTests(HusetWorld):
             self.log.clear()
             self.assertEqual(self.wall("chosen", "playing"), (NORA, None))
             await self.start()
-        self.assertEqual(self.sent("login", "play"), [("login", USERS[NORA]), ("play", USERS[NORA], USERS[NORA])])
+        # It is Nora's already: the rooms are read just before a login, and then none is needed.
+        self.assertEqual(self.sent("login", "play"), [("play", USERS[NORA], USERS[NORA])])
 
     # --- somebody listens elsewhere ---
     async def test_whoever_listens_elsewhere_keeps_the_music_and_the_home_plays_on_huset(self):

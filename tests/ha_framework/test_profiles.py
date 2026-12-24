@@ -37,6 +37,8 @@ class World(unittest.IsolatedAsyncioTestCase):
 
     engine_identity = ENGINE
     knows_accounts = True
+    # None: it answers Speakers. "busy": not in time. "nobody": it says that nobody is logged in.
+    engine_state = None
     account_overrides = {HOME: USERS[HOME]}
     people = (NORA, EMIL)
     for _name in ("_cleanup", "_task", "_writes", "entity_id", "call"):
@@ -124,8 +126,12 @@ class World(unittest.IsolatedAsyncioTestCase):
                    "playing": False, "volume": 10, "alias": room != "room-alpha"}
             if room == "room-alpha":
                 if not self.old_speakers:
-                    row["engine_account_sha256"] = sha(self.user)
-                if self.radio:
+                    row["engine_answered"] = self.engine_state != "busy"
+                    if self.engine_state is None:
+                        row["engine_account_sha256"] = sha(self.user)
+                if self.engine_state is not None:
+                    pass  # Whatever it plays, no room can show it.
+                elif self.radio:
                     row.update(state="playing", source="radio", playing=True)
                 elif self.music:
                     row.update(state=self.music, source="spotify", playing=self.music == "playing",
@@ -139,6 +145,8 @@ class World(unittest.IsolatedAsyncioTestCase):
         if path.startswith("/api") and self.speakers_down:
             return web.Response(status=503)
         if path == "/api/rooms":
+            if self.engine_state == "rooms down":
+                return web.Response(status=503)
             answer = self.rows()
             if self.rooms_gate is not None:
                 await self.rooms_gate.wait()
@@ -1038,6 +1046,64 @@ class WhoseAccountTests(unittest.TestCase):
             ("__init__.py", "entry.unique_id,"),  # which entry this is, not who plays
             ("targets.py", 'and entry.unique_id == f"{entry_id}_{target_id}"'),  # an entity
         })
+
+
+class NoAnswerTests(World):
+    """Several accounts. The engine is busy for a moment (Speakers waits three seconds for it), or Speakers does not
+    answer: no room shows Spotify then. That is not »nothing plays«, and no login is sent."""
+
+    GUEST = "somebody-else"
+
+    async def unheard(self, engine):
+        """A guest's music has just begun on a quiet speaker, and nobody can say so."""
+        self.user, self.music, self.engine_state = self.GUEST, None, None
+        await self.settled()
+        self.user, self.music, self.engine_state = self.GUEST, "playing", engine
+        self.log.clear()
+
+    async def test_a_start_waits_for_an_answer(self):
+        for engine in ("busy", "rooms down"):
+            with self.subTest(engine=engine):
+                await self.unheard(engine)
+                code, placeholders = await self.refused(self.start())
+                self.assertEqual((code, placeholders["outcome"]), ("profile_login_failed", "nothing_happened"))
+                self.assertEqual((self.sent("login", "play"), self.music), ([], "playing"))
+                self.data.start = None
+
+    async def test_a_guest_who_began_a_moment_ago_plays_on(self):
+        await self.unheard(None)
+        self.assertEqual((await self.refused(self.start()))[0], "other_account_playing")
+        self.assertEqual((self.sent("login", "play"), self.music), ([], "playing"))
+
+    async def test_a_press_waits_for_an_answer(self):
+        for engine in ("busy", "rooms down"):
+            with self.subTest(engine=engine):
+                await self.unheard(engine)
+                answer = await self.choose(NORA)
+                self.assertEqual((answer["ok"], answer["reason"]), (False, "failed"))
+                self.assertEqual((self.sent("login"), self.music), ([], "playing"))
+        await self.unheard(None)
+        self.assertTrue((await self.choose(NORA))["ok"])  # The next start is hers.
+        self.assertEqual((self.sent("login"), self.music, self.wall("chosen")), ([], "playing", (NORA,)))
+
+    async def test_a_loan_does_not_end_on_no_answer(self):
+        self.user, self.music = USERS[NORA], None
+        await self.settled()
+        self.music, self.engine_state = "playing", "busy"
+        self.log.clear()
+        self.data.profiles._loan_over()
+        await self.hass.async_block_till_done()
+        await self.until(lambda: self.data.profiles._trying is None)
+        self.assertEqual((self.sent("login"), self.music), ([], "playing"))
+        self.assertEqual(self.wall("phase")[0], "ready")
+
+    async def test_a_speaker_nobody_is_logged_in_on_gets_the_login(self):
+        self.engine_state = "nobody"
+        await self.settled()
+        self.log.clear()
+        self.after_login = lambda: setattr(self, "engine_state", None)
+        await self.start()
+        self.assertEqual(self.sent("login", "play"), [("login", USERS[HOME]), ("play", USERS[HOME], USERS[HOME])])
 
 
 if __name__ == "__main__":

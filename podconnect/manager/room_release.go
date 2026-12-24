@@ -319,6 +319,7 @@ func roomRows(r *http.Request, includeRelease bool) []roomInfo {
 	var (
 		gl      glStatus
 		raw     json.RawMessage
+		known   bool
 		devs    []device
 		up      bool
 		primary *Room
@@ -337,7 +338,7 @@ func roomRows(r *http.Request, includeRelease bool) []roomInfo {
 		}
 	}
 	if primary != nil {
-		gl, raw, _ = librespotSnapshot(r.Context(), primary.Librespot)
+		gl, raw, known = librespotSnapshot(r.Context(), primary.Librespot)
 		devs, up = fetchOutputsFrom(primary.OwnTone)
 	}
 	route := activeRouteRoomID(rooms, devs, gl)
@@ -366,7 +367,7 @@ func roomRows(r *http.Request, includeRelease bool) []roomInfo {
 			BitrateOverridden: rm.Bitrate != "",
 		}
 		if rm == primary {
-			info.EngineAccountSHA256 = gl.accountSHA
+			info.EngineAccountSHA256, info.EngineAnswered = gl.accountSHA, &known
 		}
 		info.Source, info.State = roomSource(rm.ID, route, gl, outputPlaying)
 		if rm.ID == route {

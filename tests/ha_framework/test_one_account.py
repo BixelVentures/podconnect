@@ -87,11 +87,67 @@ class OneAccountTests(Speaker, world.World):
                 self.assertEqual((await self.refused(self.start()))[0], "other_account_playing")
                 self.assertEqual((self.sent("login"), self.user, self.music), ([], GUEST, music))
 
+    async def test_a_guests_music_stays_in_its_room(self):
+        for heard in (True, False):
+            with self.subTest(heard=heard):
+                await self.guest("playing" if heard else None)
+                self.music = "playing"
+                self.assertEqual((await self.refused(self.start(room="room-beta")))[0], "other_account_playing")
+                self.assertEqual(self.sent("room", "login", "play", "refused"), [])
+
     async def test_a_guest_who_began_a_moment_ago_plays_on(self):
         await self.guest()
         self.music = "playing"  # Home Assistant has not heard of it yet.
         self.assertEqual((await self.refused(self.start()))[0], "other_account_playing")
         self.assertEqual((self.sent("login"), self.user, self.music), ([], GUEST, "playing"))
+
+    async def test_no_answer_is_never_nothing_plays(self):
+        """The engine is busy for a moment, or Speakers does not answer, just as a guest's music plays."""
+        for engine in ("busy", "rooms down"):
+            for heard in (False, True):
+                with self.subTest(engine=engine, heard=heard):
+                    await self.guest("playing" if heard else None)
+                    self.music, self.engine_state = "playing", engine
+                    if engine == "busy":
+                        await self.settled()
+                        self.log.clear()
+                    self.assertIn((await self.refused(self.start()))[0], (NOT_SEEN, "other_account_playing"))
+                    self.assertEqual((self.sent("login"), self.user, self.music), ([], GUEST, "playing"))
+                    self.engine_state = None
+
+    async def test_a_speaker_nobody_is_logged_in_on_gets_the_homes_login(self):
+        for restarted in (False, True):
+            with self.subTest(restarted=restarted):
+                self.engine_state, self.user, self.data.start = "nobody", GUEST, None
+                if restarted:
+                    await self.hass.config_entries.async_reload(HOME)
+                await self.settled()
+                self.log.clear()
+                self.after_login = lambda: setattr(self, "engine_state", None)
+                await self.start()
+                self.assertEqual(self.sent("login", "refused", "play"), [LOGIN, PLAY])
+
+    async def test_a_home_with_another_name_on_the_speaker_is_not_logged_in_again_and_again(self):
+        self.saved, self.same_person = set(), True
+        await self.guest()
+        await self.hass.config_entries.async_reload(HOME)
+        await self.settled()
+        self.log.clear()
+        for letter in "ABC":
+            self.data.start = None
+            await self.start(world.SONG[:-1] + letter)
+        self.assertEqual(self.sent("login", "play"), [("play", USERS[HOME], GUEST)] * 3)
+
+    async def test_the_homes_login_is_known_from_the_moment_its_phone_gave_it(self):
+        self.saved = set()
+        await self.guest()
+        await self.hass.config_entries.async_reload(HOME)
+        await self.settled()
+        self.user, self.saved = USERS[HOME], {USERS[HOME]}  # The engine keeps it by itself.
+        await self.settled()
+        await self.guest()
+        await self.start()
+        self.assertEqual(self.sent("login", "refused", "play"), [LOGIN, PLAY])
 
     async def test_without_a_login_of_its_own_the_start_is_tried_as_before(self):
         self.saved = set()

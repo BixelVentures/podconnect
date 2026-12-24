@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -169,6 +170,43 @@ func TestRoomsSayWhoTheEngineIsLoggedInAs(t *testing.T) {
 	rooms := roomsRead(t, idle, noneSelected, "stop")
 	if rooms["r0"].EngineAccountSHA256 != canonicalUsernameDigest("nora") || rooms["r7"].EngineAccountSHA256 != "" {
 		t.Fatalf("%+v", rooms)
+	}
+}
+
+// An engine that is busy for three seconds, or gone, leaves rooms that look idle. That is not »nothing plays«.
+func TestRoomsSayWhenTheEngineDidNotAnswer(t *testing.T) {
+	answer := func(status int, body string, err error) *roomInfo {
+		roomsRead(t, `{}`, noneSelected, "stop") // The home; then only the engine's own answer is another.
+		rest := http.DefaultTransport
+		http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path != "/status" {
+				return rest.RoundTrip(r)
+			}
+			if err != nil {
+				return nil, err
+			}
+			return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})
+		rows := roomRows(httptest.NewRequest(http.MethodGet, "/api/rooms", nil), false)
+		if rows[1].EngineAnswered != nil {
+			t.Fatal("a room without an engine speaks for one")
+		}
+		return &rows[0]
+	}
+	for name, tc := range map[string]struct {
+		status   int
+		body     string
+		err      error
+		answered bool
+	}{
+		"somebody is logged in": {200, `{"username":"nora","volume":4,"volume_steps":100,"stopped":true}`, nil, true},
+		"nobody is logged in":   {204, "", nil, true},
+		"busy or gone":          {0, "", errors.New("no answer in time"), false},
+		"out of order":          {500, "", nil, false},
+	} {
+		if row := answer(tc.status, tc.body, tc.err); row.State != "idle" || row.EngineAnswered == nil || *row.EngineAnswered != tc.answered {
+			t.Fatalf("%s: %+v", name, row)
+		}
 	}
 }
 
