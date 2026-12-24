@@ -36,6 +36,7 @@ class World(unittest.IsolatedAsyncioTestCase):
     """One engine with one login (Speakers), and three Spotify accounts."""
 
     engine_identity = ENGINE
+    knows_accounts = True
     account_overrides = {HOME: USERS[HOME]}
     people = (NORA, EMIL)
     for _name in ("_cleanup", "_task", "_writes", "entity_id", "call"):
@@ -224,20 +225,21 @@ class OneAccountTests(World):
         self.assertIs(self.data.library_api, self.data.api)
         await self.start()
         self.assertEqual(self.sent("play", "login"), [("play", USERS[HOME], USERS[HOME])])
-        self.assertEqual(self.lists, [])  # Speakers is never told of accounts, also not after it was away
         self.assertNotIn("read", [kind for kind, *_ in self.log[: self.log.index(("room", "room-alpha"))]])
         self.speakers_down = True
         await self.settled()
         self.speakers_down = False
         await self.settled()
-        self.assertEqual(self.lists, [])
+        self.assertEqual(self.sent("login"), [])
 
     async def test_nobody_is_added_until_the_speaker_has_shown_that_it_knows_the_home(self):
-        self.user = "a-name-that-is-not-the-id"
+        self.user, self.saved = "a-name-that-is-not-the-id", set()
+        await self.hass.config_entries.async_reload(HOME)
         await self.settled()
         flow = PodConnectFlowHandler()
         flow.hass, flow.context, flow.handler = self.hass, {"source": SOURCE_USER}, "podconnect"
-        self.assertEqual((await flow.async_step_user())["reason"], "home_not_confirmed")
+        # The one who is on the speaker may be the one who is added, and that is not known before the login.
+        self.assertNotEqual((await flow.async_step_user()).get("reason"), "home_not_confirmed")
         with patch.object(config_flow, "async_get_clientsession", return_value=Me(200, {"id": USERS[NORA]})):
             result = await flow.async_oauth_create_entry({"token": {"access_token": "x"}})
         self.assertEqual(result["reason"], "home_not_confirmed")
@@ -920,7 +922,7 @@ class ProfileTests(World):
         self.assertIsNone(self.wall())
         await self.hass.config_entries.async_reload(HOME)
         await self.settled()
-        self.assertEqual(len(self.lists), 1)
+        self.assertEqual(self.lists[1:], [{"accounts": [sha(USERS[HOME])]}])  # Nobody is forgotten twice.
 
     async def test_somebody_who_leaves_while_the_speaker_is_away_is_off_it_when_it_is_back(self):
         await self.choose(NORA)

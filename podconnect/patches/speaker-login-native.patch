@@ -1,0 +1,903 @@
+diff --git a/daemon/accounts.go b/daemon/accounts.go
+index 0dfd61f..7dfa229 100644
+--- a/daemon/accounts.go
++++ b/daemon/accounts.go
+@@ -5,6 +5,9 @@ package daemon
+ // PodConnect Control names the accounts that belong to the home (hashes of the canonical user name, never a name or a
+ // login). Each keeps its own login file here, written only from a session Spotify authenticated. A guest who picks the
+ // speaker plays as before, but is kept nowhere: after a restart or logout the family's own account is back.
++//
++// A home with one account keeps whoever picked the speaker last, as it always has, also over a restart. Its own login
++// is kept beside that, so that Control can put it back.
+ 
+ import (
+ 	"context"
+@@ -84,7 +87,19 @@ func (app *App) loadFamily() {
+ 	if err != nil || json.Unmarshal(raw, &saved) != nil {
+ 		return // Control names them again when it starts.
+ 	}
+-	app.family = familySet(saved.Accounts)
++	app.nameLocked(saved.Accounts)
++}
++
++func (app *App) nameLocked(accounts []string) {
++	app.family, app.home = familySet(accounts), ""
++	if len(accounts) == 1 {
++		app.home = accounts[0]
++	}
++}
++
++// keepsLocked: whether this account's login is kept in a file of its own.
++func (app *App) keepsLocked(account string) bool {
++	return account != "" && (app.family[account] || account == app.home)
+ }
+ 
+ func familySet(accounts []string) map[string]bool {
+@@ -110,12 +125,12 @@ func (app *App) keepLoginLocked(login session.StoredCredentials) bool {
+ 		app.log.WithError(err).Errorf("failed persisting zeroconf credentials")
+ 		return false
+ 	}
+-	if app.family == nil {
++	if !app.keepsLocked(account) {
+ 		return true
+ 	}
+ 	if err := app.saveLogin(account, login); err != nil {
+ 		app.log.Error("failed saving an account's Spotify login")
+-		return false
++		return app.family == nil
+ 	}
+ 	return true
+ }
+@@ -130,7 +145,7 @@ func (app *App) saveLogin(account string, login session.StoredCredentials) error
+ 
+ // readLogin: an account can be changed to only while it belongs to the home.
+ func (app *App) readLogin(account string) (session.StoredCredentials, bool) {
+-	if app.accountsDir == "" || !app.family[account] {
++	if app.accountsDir == "" || !app.keepsLocked(account) {
+ 		return session.StoredCredentials{}, false
+ 	}
+ 	return app.savedLogin(account)
+@@ -192,30 +207,21 @@ func (app *App) permitAccounts(accounts, forget []string) (*accountsReply, error
+ 		app.log.Error("failed deleting a removed account's Spotify login")
+ 		return nil, errLoginFailed
+ 	}
+-	family := familySet(accounts)
+-	if family == nil {
+-		if err := os.Remove(filepath.Join(app.accountsDir, familyFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+-			return nil, errLoginFailed
+-		}
+-		_ = os.Remove(app.accountsDir) // Goes only when it is empty.
+-		app.family = nil
+-		return app.accountsLocked(), nil
+-	}
+ 	raw, _ := json.Marshal(accountsRequest{Accounts: accounts})
+ 	if err := WriteSynced(app.accountsDir, familyFile, raw); err != nil {
+ 		app.log.Error("failed saving the home's list of Spotify accounts")
+ 		return nil, errLoginFailed
+ 	}
+-	app.family = family
++	app.nameLocked(accounts)
+ 	// The current login was authenticated before the home named it.
+ 	saved := session.StoredCredentials{Username: app.state.Credentials.Username, Data: app.state.Credentials.Data}
+ 	if player := app.currentPlayer; player != nil && len(player.login.Data) > 0 {
+-		if family[hashAccount(player.login.Username)] {
++		if app.keepsLocked(hashAccount(player.login.Username)) {
+ 			player.persisted = app.keepLoginLocked(player.login)
+-		} else {
++		} else if app.family != nil {
+ 			player.persisted = false
+ 		}
+-	} else if account := hashAccount(saved.Username); family[account] && len(saved.Data) > 0 {
++	} else if account := hashAccount(saved.Username); app.keepsLocked(account) && len(saved.Data) > 0 {
+ 		if _, ok := app.readLogin(account); !ok {
+ 			_ = app.saveLogin(account, saved)
+ 		}
+@@ -257,6 +263,9 @@ func (app *App) accountsLocked() *accountsReply {
+ 			reply.Saved = append(reply.Saved, account)
+ 		}
+ 	}
++	if _, ok := app.readLogin(app.home); ok {
++		reply.Saved = append(reply.Saved, app.home)
++	}
+ 	slices.Sort(reply.Saved)
+ 	if player := app.currentPlayer; player != nil {
+ 		reply.Account = hashAccount(player.login.Username)
+diff --git a/daemon/accounts_test.go b/daemon/accounts_test.go
+index 3be45dc..b9f7c75 100644
+--- a/daemon/accounts_test.go
++++ b/daemon/accounts_test.go
+@@ -321,8 +321,52 @@ func TestAHomeWithOneAccountIsAsBefore(t *testing.T) {
+ 		if h.state.user != "guest" {
+ 			t.Fatal("a home without profiles changed behaviour")
+ 		}
+-		if _, err := os.Stat(h.app.accountsDir); !errors.Is(err, os.ErrNotExist) {
+-			t.Fatal("files written for a home without profiles")
++	})
++}
++
++// A guest's phone takes the speaker of a home with one account over for good: also after a restart. The home's own
++// login is kept beside it, so a start on the wall can put it back without a phone.
++func TestAHomeWithOneAccountGetsItsLoginBackAfterAGuest(t *testing.T) {
++	for _, name := range []string{"named after its login", "named before its login", "named once, then a restart"} {
++		t.Run(name, func(t *testing.T) {
++			inHouse(t, func(h *accountHouse) {
++				if name != "named before its login" {
++					h.pair("nora")
++				}
++				reply := h.permit(nora)
++				if name == "named before its login" {
++					h.pair("nora")
++					reply = h.permit(nora)
++				}
++				if len(reply.Saved) != 1 || reply.Saved[0] != nora || !reply.Persisted {
++					t.Fatalf("the home's own login is not kept: %+v", reply)
++				}
++				h.pair("guest")
++				if name == "named once, then a restart" {
++					h.app.family, h.app.home = nil, ""
++					h.app.loadFamily()
++				}
++				reply, err := h.login(nora)
++				if err != nil || reply.Account != nora || h.state.user != "nora" {
++					t.Fatalf("%+v %v, a restart uses %q", reply, err, h.state.user)
++				}
++				if _, err := h.login(hashAccount("guest")); !errors.Is(err, errLoginMissing) {
++					t.Fatalf("a guest's login is kept: %v", err)
++				}
++			})
++		})
++	}
++}
++
++// The one account the home names has never been on the speaker under that name: nothing is kept, and nothing is lost.
++func TestAHomeWithAnotherNameOnTheSpeakerIsAsBefore(t *testing.T) {
++	inHouse(t, func(h *accountHouse) {
++		h.pair("nora")
++		if reply := h.permit(emil); len(reply.Saved) != 0 || h.state.user != "nora" {
++			t.Fatalf("%+v, a restart uses %q", reply, h.state.user)
++		}
++		if _, err := h.login(emil); !errors.Is(err, errLoginMissing) {
++			t.Fatal(err)
+ 		}
+ 	})
+ }
+@@ -370,8 +414,8 @@ func TestAHomeWithOneAccountCannotLoseItsLogin(t *testing.T) {
+ 		if h.forget([]string{nora}, emil); h.state.user != "nora" {
+ 			t.Fatal("the home's own login is gone")
+ 		}
+-		if _, err := os.Stat(h.app.accountsDir); !errors.Is(err, os.ErrNotExist) {
+-			t.Fatal("a folder for one account")
++		if files, _ := filepath.Glob(filepath.Join(h.app.accountsDir, "*")); len(files) != 1 {
++			t.Fatalf("more than the home's own name is written: %d", len(files))
+ 		}
+ 	})
+ }
+@@ -519,3 +563,53 @@ func TestAnotherAccountThanAskedForIsRefused(t *testing.T) {
+ 		}
+ 	})
+ }
++
++// The first start of this version in a home that has always had one account: its login is in state.json only. It is kept
++// as soon as Control says whose home it is, and a restart at any moment of it loses nothing.
++func TestTheFirstStartOfThisVersionKeepsTheHomesLogin(t *testing.T) {
++	inHouse(t, func(h *accountHouse) {
++		h.app.state.Credentials.Username, h.app.state.Credentials.Data = "nora", []byte("secret-nora")
++		restart := func(back bool) {
++			if old := h.app.currentPlayer; old != nil {
++				old.Close()
++			}
++			h.app.currentPlayer, h.app.family, h.app.home = nil, nil, ""
++			h.app.loadFamily()
++			if !back { // The internet is not there yet.
++				return
++			}
++			if _, err := h.app.transitionAppPlayer(context.Background(), nil, false, func(ctx context.Context) (*AppPlayer, error) {
++				saved := h.app.state.Credentials
++				return h.create(ctx, session.StoredCredentials{Username: saved.Username, Data: saved.Data})
++			}); err != nil {
++				t.Fatal(err)
++			}
++		}
++		stands := func(when string, saved int) {
++			t.Helper()
++			h.app.ownerMu.Lock()
++			reply := h.app.accountsLocked()
++			h.app.ownerMu.Unlock()
++			if len(reply.Saved) != saved || h.app.state.Credentials.Username != "nora" || h.app.currentPlayer != nil && reply.Account != nora {
++				t.Fatalf("%s: %+v, a restart uses %q", when, reply, h.app.state.Credentials.Username)
++			}
++		}
++		restart(true)
++		stands("before Control has said anything", 0)
++		restart(true)
++		stands("a restart before Control has said anything", 0)
++		restart(false)
++		h.permit(nora)
++		stands("named while the login is on its way", 1)
++		restart(true)
++		stands("a restart right after", 1)
++		h.permit(nora)
++		stands("named again", 1)
++		h.pair("guest")
++		restart(true)
++		if reply, err := h.login(nora); err != nil || reply.Account != nora {
++			t.Fatalf("%+v %v", reply, err)
++		}
++		stands("after a guest and a restart", 1)
++	})
++}
+diff --git a/daemon/app.go b/daemon/app.go
+index 064ad1f..867ed39 100644
+--- a/daemon/app.go
++++ b/daemon/app.go
+@@ -66,6 +66,7 @@ type App struct {
+ 	// The family's accounts and the newest wanted login (accounts.go).
+ 	accountsDir  string
+ 	family       map[string]bool
++	home         string // the account of a home with only one
+ 	accountLogin uint64
+ 	accountStop  context.CancelFunc
+ 	closeOnce    sync.Once
+@@ -421,6 +422,7 @@ func (app *App) newAppPlayer(ctx context.Context, creds any) (_ *AppPlayer, err
+ 		countryCode:     new(string),
+ 		volumeUpdate:    make(chan float32, 1),
+ 		playbackReadyCh: make(chan struct{}),
++		pickedAgain:     make(chan struct{}, 1),
+ 	}
+ 
+ 	appPlayer.prefetchTimer = time.NewTimer(math.MaxInt64)
+@@ -562,6 +564,7 @@ func (app *App) withAppPlayer(ctx context.Context, appPlayerFunc func(context.Co
+ 	if err != nil {
+ 		return fmt.Errorf("failed initializing zeroconf: %w", err)
+ 	}
++	z.PickedAgain = app.pickedAgain
+ 	app.ownerMu.Lock()
+ 	if app.closed || ctx.Err() != nil {
+ 		app.ownerMu.Unlock()
+diff --git a/daemon/player.go b/daemon/player.go
+index f4cb41d..23cad4e 100644
+--- a/daemon/player.go
++++ b/daemon/player.go
+@@ -93,8 +93,10 @@ type AppPlayer struct {
+ 	secondaryStream *player.Stream
+ 
+ 	prefetchTimer *time.Timer
+-	signalled     queueMark // Player loop only.
+-	stateRetryAt  time.Time // Player loop only. No pending command or saved payload.
++	signalled     queueMark           // Player loop only.
++	stateRetryAt  time.Time           // Player loop only. No pending command or saved payload.
++	registration  pendingRegistration // registration.go; guarded by aliasMu
++	pickedAgain   chan struct{}
+ 
+ 	aliasMu             sync.Mutex
+ 	aliasRegistry       []ApiAlias
+@@ -174,6 +176,7 @@ func (p *AppPlayer) handleConnectionMessage(ctx context.Context, msg dealer.Mess
+ 		p.stateRetryAt = time.Time{}
+ 		p.advanceRoomTransportGenerationLocked()
+ 		p.hasInitialConnectState = false
++		p.registration = pendingRegistration{}
+ 	}
+ 	p.spotConnId = id
+ 	p.hasSpotConnId = id != ""
+@@ -182,6 +185,7 @@ func (p *AppPlayer) handleConnectionMessage(ctx context.Context, msg dealer.Mess
+ 
+ 	// put the initial state
+ 	if err := p.putConnectStateWithClient(ctx, connectpb.PutStateReason_NEW_DEVICE, sp); err != nil {
++		p.registerLater(err)
+ 		return fmt.Errorf("failed initial state put: %w", err)
+ 	}
+ 
+@@ -1218,13 +1222,13 @@ func (p *AppPlayer) Run(ctx context.Context, apiRecv <-chan ApiRequest, mprisRec
+ 			return
+ 		case <-transportCleanup.C:
+ 			p.discardExpiredRoomTransport()
+-			if !p.stateRetryAt.IsZero() {
+-				p.updateState(ctx)
+-			}
++			p.maintainPublication(ctx, p.sess.Spclient())
+ 			p.collectAutoplayPreview()
+ 			if preview := p.autoplayPreview; preview != nil && !p.autoplayPreviewCurrent(preview) {
+ 				p.clearAutoplayPreview()
+ 			}
++		case <-p.pickedAgain:
++			p.registerNow(ctx, p.sess.Spclient())
+ 		case <-p.stop:
+ 			return
+ 		case pkt, ok := <-apRecv:
+diff --git a/daemon/player_state.go b/daemon/player_state.go
+index 8a86fb8..8b333b8 100644
+--- a/daemon/player_state.go
++++ b/daemon/player_state.go
+@@ -215,7 +215,7 @@ func (p *AppPlayer) putConnectStateWithClient(ctx context.Context, reason connec
+ 	p.aliasMu.Lock()
+ 	id := p.spotConnId
+ 	retired := p.aliasRetired
+-	missingInitial := !p.hasInitialConnectState
++	missingInitial, pause := !p.hasInitialConnectState, p.registration.notBefore
+ 	p.aliasMu.Unlock()
+ 	if err := ctx.Err(); err != nil {
+ 		return err
+@@ -226,6 +226,9 @@ func (p *AppPlayer) putConnectStateWithClient(ctx context.Context, reason connec
+ 	// Recover only the shipped external-volume owner at an existing publication.
+ 	// Internal-volume initialisation remains exclusive to handleConnectionMessage.
+ 	if reason != connectpb.PutStateReason_NEW_DEVICE && missingInitial && p.app.cfg.ExternalVolume {
++		if time.Now().Before(pause) {
++			return &spclient.StateRateLimit{RetryAt: pause}
++		}
+ 		if err := p.putConnectStateWithClient(ctx, connectpb.PutStateReason_NEW_DEVICE, sp); err != nil {
+ 			return err
+ 		}
+@@ -272,6 +275,10 @@ func (p *AppPlayer) putConnectStateWithClient(ctx context.Context, reason connec
+ 		current := ctx.Err() == nil && !p.aliasRetired && p.spotConnId == id && p.hasSpotConnId
+ 		if current {
+ 			p.hasInitialConnectState = true
++			if p.registration.tries > 0 {
++				p.app.log.Infof("speaker registered with Spotify after %d failed tries", p.registration.tries)
++			}
++			p.registration = pendingRegistration{}
+ 		}
+ 		p.aliasMu.Unlock()
+ 		if !current {
+diff --git a/daemon/registration.go b/daemon/registration.go
+new file mode 100644
+index 0000000..85c93c7
+--- /dev/null
++++ b/daemon/registration.go
+@@ -0,0 +1,90 @@
++package daemon
++
++// Spotify only knows the speaker once its first state is accepted. Without it every start from Home Assistant gets 404
++// and no phone can use the speaker, though its login is fine. An idle speaker sends nothing else, so a first state that
++// failed is sent again here, from the player's own loop: never by anybody else, and never for an older connection.
++
++import (
++	"context"
++	"errors"
++	"time"
++
++	connectpb "github.com/devgianlu/go-librespot/proto/spotify/connectstate"
++	"github.com/devgianlu/go-librespot/spclient"
++)
++
++const (
++	registerFirstPause = 5 * time.Second
++	registerLongPause  = 5 * time.Minute
++	// The player's loop waits for the answer.
++	registerDeadline = 10 * time.Second
++)
++
++// pendingRegistration is empty while the connection is registered or its first state is on its way.
++type pendingRegistration struct {
++	tries     int
++	at        time.Time
++	notBefore time.Time // Spotify's own Retry-After: not even a phone hurries it
++}
++
++func (p *AppPlayer) maintainPublication(ctx context.Context, sp *spclient.Spclient) {
++	p.registerWhenDue(ctx, sp)
++	if !p.stateRetryAt.IsZero() {
++		p.publishPlayerState(ctx, sp)
++	}
++}
++
++func (p *AppPlayer) registerLater(err error) {
++	p.aliasMu.Lock()
++	defer p.aliasMu.Unlock()
++	r, now := &p.registration, time.Now()
++	pause := registerLongPause
++	if r.tries < 6 {
++		pause = registerFirstPause << r.tries
++	}
++	r.tries++
++	r.at, r.notBefore = now.Add(pause), now
++	var limited *spclient.StateRateLimit
++	if errors.As(err, &limited) {
++		r.notBefore = limited.RetryAt
++		if r.at.Before(limited.RetryAt) {
++			r.at = limited.RetryAt
++		}
++	}
++	p.app.log.Warnf("speaker not registered with Spotify: tries=%d rate_limited=%t next_s=%.0f",
++		r.tries, limited != nil, r.at.Sub(now).Seconds())
++}
++
++func (p *AppPlayer) registerWhenDue(ctx context.Context, sp *spclient.Spclient) {
++	p.aliasMu.Lock()
++	due := p.registration.tries > 0 && !p.aliasRetired && !time.Now().Before(p.registration.at)
++	p.aliasMu.Unlock()
++	if !due || ctx.Err() != nil {
++		return
++	}
++	put, cancel := context.WithTimeout(ctx, registerDeadline)
++	defer cancel()
++	if err := p.putConnectStateWithClient(put, connectpb.PutStateReason_NEW_DEVICE, sp); err != nil && ctx.Err() == nil {
++		p.registerLater(err)
++	}
++}
++
++// registerNow: a phone picked the speaker for the account it already has, so it does not wait for the next try.
++func (p *AppPlayer) registerNow(ctx context.Context, sp *spclient.Spclient) {
++	p.aliasMu.Lock()
++	p.registration.at = p.registration.notBefore
++	p.aliasMu.Unlock()
++	p.registerWhenDue(ctx, sp)
++}
++
++// pickedAgain hands the phone's press to the player's loop and waits for nothing.
++func (app *App) pickedAgain() {
++	app.ownerMu.Lock()
++	defer app.ownerMu.Unlock()
++	if app.currentPlayer != nil {
++		select {
++		case app.currentPlayer.pickedAgain <- struct{}{}:
++		default:
++		}
++	}
++}
+diff --git a/daemon/registration_test.go b/daemon/registration_test.go
+new file mode 100644
+index 0000000..236155b
+--- /dev/null
++++ b/daemon/registration_test.go
+@@ -0,0 +1,197 @@
++package daemon
++
++import (
++	"io"
++	"net/http"
++	"strings"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	connectpb "github.com/devgianlu/go-librespot/proto/spotify/connectstate"
++	"github.com/devgianlu/go-librespot/spclient"
++	"google.golang.org/protobuf/proto"
++)
++
++const (
++	firstConnection  = "fixture-current-connection-00000001"
++	secondConnection = "fixture-replacement-connection-00000002"
++)
++
++// registrationHouse is an idle speaker whose first registration Spotify turns down.
++type registrationHouse struct {
++	*testing.T
++	p      *AppPlayer
++	server *aliasTestServer
++	sp     *spclient.Spclient
++	start  time.Time
++	status int // what Spotify answers
++	after  string
++	tries  []time.Duration // when a registration was sent
++	owners []string
++	active bool // one of them said that music plays here
++}
++
++func inRegistrationHouse(t *testing.T, status int, story func(h *registrationHouse)) {
++	synctest.Test(t, func(t *testing.T) {
++		h := &registrationHouse{T: t, status: status, start: time.Now()}
++		h.p, h.server = pc10InitialOwner(t)
++		h.sp = pc13Spclient(t, pc13RoundTrip(func(r *http.Request) (*http.Response, error) {
++			body, err := io.ReadAll(r.Body)
++			var request connectpb.PutStateRequest
++			if err != nil || proto.Unmarshal(body, &request) != nil {
++				t.Error("unreadable registration")
++			}
++			if request.PutStateReason != connectpb.PutStateReason_NEW_DEVICE {
++				t.Errorf("an idle speaker sent %s", request.PutStateReason)
++			}
++			h.active = h.active || request.IsActive
++			h.tries = append(h.tries, time.Since(h.start))
++			h.owners = append(h.owners, r.Header.Get("X-Spotify-Connection-Id"))
++			return &http.Response{StatusCode: h.status, Header: http.Header{"Retry-After": {h.after}},
++				Body: io.NopCloser(strings.NewReader(`{"message":"fixture"}`)), Request: r}, nil
++		}))
++		story(h)
++		if h.active || h.p.state.active || h.p.primaryStream != nil {
++			t.Error("a registration started or claimed music")
++		}
++	})
++}
++
++func (h *registrationHouse) connect(id string) error {
++	return h.p.handleConnectionMessage(h.Context(), pc10Connection(id), h.sp)
++}
++
++// wait is the player's own loop while nobody touches anything: one look a second.
++func (h *registrationHouse) wait(d time.Duration) {
++	for until := time.Now().Add(d); time.Now().Before(until); {
++		time.Sleep(time.Second)
++		h.p.maintainPublication(h.Context(), h.sp)
++	}
++}
++
++func (h *registrationHouse) registered() bool { return h.p.hasInitialConnectState }
++
++// Spotify answers no for a moment just as the speaker comes up. Nobody plays, so no other message is ever sent: before,
++// the speaker stayed unknown to Spotify until the add-on was restarted.
++func TestAnIdleSpeakerRegistersWhenSpotifyIsBack(t *testing.T) {
++	inRegistrationHouse(t, http.StatusServiceUnavailable, func(h *registrationHouse) {
++		if h.connect(firstConnection) == nil || h.registered() {
++			t.Fatal("the first registration was meant to fail")
++		}
++		h.wait(20 * time.Second)
++		h.status = http.StatusOK
++		h.wait(time.Minute)
++		if !h.registered() {
++			t.Fatal("the speaker never registered: Spotify answers 404 to every start")
++		}
++		sent := len(h.tries)
++		h.wait(time.Hour)
++		if len(h.tries) != sent {
++			t.Fatal("a registered speaker registers again")
++		}
++	})
++}
++
++// Slower and slower, and never given up. What Spotify asks for counts more.
++func TestRegistrationPauses(t *testing.T) {
++	for name, spotify := range map[string]struct {
++		status int
++		after  string
++		want   []time.Duration
++	}{
++		"unavailable": {http.StatusServiceUnavailable, "", []time.Duration{0, 5, 15, 35, 75, 155, 315, 615, 915}},
++		"rate limit":  {http.StatusTooManyRequests, "120", []time.Duration{0, 120, 240, 360, 480, 600, 760, 1060}},
++	} {
++		t.Run(name, func(t *testing.T) {
++			inRegistrationHouse(t, spotify.status, func(h *registrationHouse) {
++				h.after = spotify.after
++				_ = h.connect(firstConnection)
++				h.wait(20 * time.Minute)
++				var rounds []time.Duration // one round is up to three quick tries of the same request
++				for _, at := range h.tries {
++					if len(rounds) == 0 || at-rounds[len(rounds)-1] > 4*time.Second {
++						rounds = append(rounds, at)
++					}
++				}
++				if len(rounds) < len(spotify.want) || h.registered() {
++					t.Fatalf("gave up after %v", rounds)
++				}
++				for i, want := range spotify.want {
++					// The tries themselves and the look once a second add a few seconds each round.
++					if late := rounds[i] - want*time.Second; late < 0 || late > time.Duration(4*i)*time.Second {
++						t.Fatalf("round %d at %v, want about %v: %v", i, rounds[i], want*time.Second, rounds)
++					}
++				}
++				if spotify.after != "" && len(rounds) != len(h.tries) {
++					t.Fatalf("hurried Spotify while it asked for a pause: %v", h.tries)
++				}
++			})
++		})
++	}
++}
++
++func TestANewerConnectionTakesOverTheRegistration(t *testing.T) {
++	inRegistrationHouse(t, http.StatusServiceUnavailable, func(h *registrationHouse) {
++		_ = h.connect(firstConnection)
++		h.wait(time.Minute)
++		h.status, h.owners = http.StatusOK, nil
++		if err := h.connect(secondConnection); err != nil || !h.registered() {
++			t.Fatal(err)
++		}
++		h.wait(time.Hour)
++		if len(h.owners) != 1 || h.owners[0] != secondConnection {
++			t.Fatalf("the older connection went on: %v", h.owners)
++		}
++	})
++}
++
++// A logout, another person's login and the end of the daemon all retire the player.
++func TestARetiredSpeakerStopsRegistering(t *testing.T) {
++	inRegistrationHouse(t, http.StatusServiceUnavailable, func(h *registrationHouse) {
++		_ = h.connect(firstConnection)
++		sent := len(h.tries)
++		h.p.aliasMu.Lock()
++		h.p.aliasRetired = true
++		h.p.aliasMu.Unlock()
++		h.wait(time.Hour)
++		if len(h.tries) != sent {
++			t.Fatal("a speaker nobody is logged in on registered")
++		}
++	})
++}
++
++func TestAPhoneThatPicksTheSpeakerAgainHurriesTheRegistration(t *testing.T) {
++	inRegistrationHouse(t, http.StatusServiceUnavailable, func(h *registrationHouse) {
++		h.p.pickedAgain = make(chan struct{}, 1)
++		h.p.app.currentPlayer = h.p
++		pick := func() {
++			h.p.app.pickedAgain()
++			h.p.app.pickedAgain() // Never waits, however often the phone asks.
++			<-h.p.pickedAgain
++			h.p.registerNow(h.Context(), h.sp)
++		}
++		_ = h.connect(firstConnection)
++		h.wait(10 * time.Minute) // The next try is minutes away.
++		h.status, h.after = http.StatusTooManyRequests, "60"
++		pick()
++		h.status = http.StatusOK
++		sent := len(h.tries)
++		pick()
++		h.p.publishPlayerState(h.Context(), h.sp) // Nor does a change of state.
++		h.p.stateRetryAt = time.Time{}
++		if len(h.tries) != sent {
++			t.Fatal("a phone broke the pause Spotify asked for")
++		}
++		time.Sleep(time.Minute)
++		pick()
++		if !h.registered() || len(h.tries) != sent+1 {
++			t.Fatal("the phone's press did not register the speaker")
++		}
++		pick()
++		if len(h.tries) != sent+1 {
++			t.Fatal("a registered speaker registers again")
++		}
++		h.p.app.currentPlayer = nil
++	})
++}
+diff --git a/daemon/stored_recovery.go b/daemon/stored_recovery.go
+index 39c0601..7f82f52 100644
+--- a/daemon/stored_recovery.go
++++ b/daemon/stored_recovery.go
+@@ -35,21 +35,13 @@ func (app *App) restoreStored(ctx context.Context, create func(context.Context,
+ 	if err == nil || ctx.Err() != nil {
+ 		return p, err
+ 	}
+-	if !temporaryStoredLogin(err) {
+-		var login *login5.LoginError
+-		var access *ap.AccesspointLoginError
+-		if errors.As(err, &login) || errors.As(err, &access) {
+-			// Keep discovery alive for deliberate re-pairing. Never hammer a
+-			// rejected account by restarting the daemon on a bad boot login.
+-			app.log.Warn("stored Spotify login rejected; waiting for pairing")
+-			return nil, nil
+-		}
+-		// An unclassified response (for example HTTP 429 from the client-token
+-		// endpoint) is not permission to retry. Returning it at boot would
+-		// restart the process and bypass this recovery budget.
+-		app.log.Warn("stored Spotify login unavailable; waiting for pairing")
++	if finalStoredLogin(err) {
++		// Keep discovery alive for deliberate re-pairing. Never hammer a
++		// rejected account by restarting the daemon on a bad boot login.
++		app.log.Warn("stored Spotify login rejected; waiting for pairing")
+ 		return nil, nil
+ 	}
++	// Returning the error at boot would restart the process and bypass these pauses.
+ 	app.ownerMu.Lock()
+ 	defer app.ownerMu.Unlock()
+ 	if app.closed || ctx.Err() != nil {
+@@ -58,15 +50,47 @@ func (app *App) restoreStored(ctx context.Context, create func(context.Context,
+ 	ticket := make(chan struct{})
+ 	app.pendingRestore = ticket
+ 	app.log.Warn("stored Spotify login temporarily unavailable; scheduling recovery")
+-	go app.retryStored(ctx, ticket, attempt)
++	go app.retryStored(ctx, ticket, attempt, nextStoredPause(-1, err))
+ 	return nil, nil
+ }
+ 
++// Every pause before the next try; the last one goes on until the login is back, a phone picks the speaker or Spotify
++// says no for good. A speaker that gives up can only be found again by a phone.
++var storedPauses = []time.Duration{2 * time.Second, 8 * time.Second, 30 * time.Second, 2 * time.Minute, 5 * time.Minute, 15 * time.Minute}
++
++// nextStoredPause: an answer nobody knows (for example HTTP 429 from the client-token endpoint) is not permission to
++// hurry, so it starts with the long pauses.
++func nextStoredPause(last int, err error) int {
++	next := min(last+1, len(storedPauses)-1)
++	if !temporaryStoredLogin(err) {
++		next = max(next, 3)
++	}
++	return next
++}
++
++// finalStoredLogin: Spotify will not take this login later either.
++func finalStoredLogin(err error) bool {
++	var login *login5.LoginError
++	if errors.As(err, &login) {
++		switch login.Code {
++		case pb.LoginError_UNKNOWN_ERROR, pb.LoginError_TIMEOUT, pb.LoginError_TRY_AGAIN_LATER, pb.LoginError_TOO_MANY_ATTEMPTS:
++			return false
++		}
++		return true
++	}
++	var access *ap.AccesspointLoginError
++	return errors.As(err, &access) && access.Final()
++}
++
+ func temporaryStoredLogin(err error) bool {
+ 	var login *login5.LoginError
+ 	if errors.As(err, &login) {
+ 		return login.Code == pb.LoginError_TIMEOUT || login.Code == pb.LoginError_TRY_AGAIN_LATER
+ 	}
++	var name *net.DNSError
++	if errors.As(err, &name) {
++		return true // Also »no such host«: after a power cut the house's name server comes up after the speaker.
++	}
+ 	var network net.Error
+ 	return (errors.As(err, &network) && network.Timeout()) || errors.Is(err, io.ErrUnexpectedEOF) ||
+ 		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
+@@ -80,7 +104,7 @@ func (app *App) cancelRestoreLocked() {
+ 	}
+ }
+ 
+-func (app *App) retryStored(ctx context.Context, ticket chan struct{}, attempt func(context.Context) (*AppPlayer, error)) {
++func (app *App) retryStored(ctx context.Context, ticket chan struct{}, attempt func(context.Context) (*AppPlayer, error), pause int) {
+ 	defer func() {
+ 		app.ownerMu.Lock()
+ 		defer app.ownerMu.Unlock()
+@@ -90,28 +114,30 @@ func (app *App) retryStored(ctx context.Context, ticket chan struct{}, attempt f
+ 	}()
+ 	// Do not hold a player transition during backoff. The next successful
+ 	// pairing supersedes this exact ticket, even if its owner later retires.
+-	for _, delay := range []time.Duration{2 * time.Second, 8 * time.Second, 30 * time.Second, 2 * time.Minute} {
++	for {
+ 		select {
+ 		case <-ctx.Done():
+ 			return
+ 		case <-ticket:
+ 			return
+-		case <-time.After(delay):
++		case <-time.After(storedPauses[pause]):
+ 		}
+ 		_, err := app.transitionOwnedPlayer(ctx, nil, false, ticket, func(ctx context.Context) (*AppPlayer, error) {
+ 			p, err := attempt(ctx)
+ 			if p != nil && err == nil {
+ 				// An automatic re-login is not a new volume or play intent.
+ 				p.initialVolumeOnce.Do(func() {})
++				app.log.Info("stored Spotify login is back")
+ 			}
+ 			return p, err
+ 		})
+ 		if err == nil || ctx.Err() != nil {
+ 			return
+ 		}
+-		if !temporaryStoredLogin(err) {
+-			break
++		if finalStoredLogin(err) {
++			app.log.Warn("stored Spotify login rejected; waiting for pairing")
++			return
+ 		}
++		pause = nextStoredPause(pause, err)
+ 	}
+-	app.log.Warn("stored Spotify login unavailable; waiting for pairing")
+ }
+diff --git a/daemon/stored_recovery_test.go b/daemon/stored_recovery_test.go
+index 35aaabc..9196498 100644
+--- a/daemon/stored_recovery_test.go
++++ b/daemon/stored_recovery_test.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"errors"
+ 	"fmt"
++	"net"
+ 	"syscall"
+ 	"testing"
+ 	"testing/synctest"
+@@ -26,7 +27,7 @@ func recoveryApp() *App {
+ 
+ func TestStoredRecovery(t *testing.T) {
+ 	reject := &login5.LoginError{Code: pb.LoginError_INVALID_CREDENTIALS}
+-	for _, scenario := range []string{"success", "cancel during retry", "exhausted", "refused", "rate limited", "client token rejected", "refused later", "explicit logout", "new owner", "rejected pairing", "credentials changed", "shutdown", "unpaired", "no persistence"} {
++	for _, scenario := range []string{"success", "cancel during retry", "exhausted", "no name server", "refused", "rate limited", "client token rejected", "refused later", "explicit logout", "new owner", "rejected pairing", "credentials changed", "shutdown", "unpaired", "no persistence"} {
+ 		t.Run(scenario, func(t *testing.T) {
+ 			synctest.Test(t, func(t *testing.T) {
+ 				ctx, cancel := context.WithCancel(context.Background())
+@@ -60,6 +61,9 @@ func TestStoredRecovery(t *testing.T) {
+ 					if scenario == "rate limited" {
+ 						return nil, &login5.LoginError{Code: pb.LoginError_TOO_MANY_ATTEMPTS}
+ 					}
++					if scenario == "no name server" && len(times) == 1 { // The house is back before its network is.
++						return nil, fmt.Errorf("client token: %w", &net.DNSError{Err: "no such host", IsNotFound: true})
++					}
+ 					if len(times) == 1 || scenario == "exhausted" {
+ 						return nil, fmt.Errorf("transient: %w", syscall.ECONNRESET)
+ 					}
+@@ -80,9 +84,11 @@ func TestStoredRecovery(t *testing.T) {
+ 				switch scenario {
+ 				case "explicit logout", "unpaired", "no persistence":
+ 					expected = 0
+-				case "refused", "rate limited", "client token rejected":
++				case "refused":
+ 					expected = 1
+-				case "exhausted":
++				case "exhausted": // Spotify stays away: slower and slower, and never given up.
++					expected = 8
++				case "rate limited", "client token rejected": // Not a no for good. Asked again, but not soon.
+ 					expected = 5
+ 				case "new owner":
+ 					_, err = app.replaceAppPlayer(ctx, nil, func(context.Context) (*AppPlayer, error) { return nil, nil })
+@@ -104,7 +110,15 @@ func TestStoredRecovery(t *testing.T) {
+ 					_ = app.Close()
+ 					expected = 1
+ 				}
+-				time.Sleep(5 * time.Minute)
++				time.Sleep(38*time.Minute + time.Second)
++				synctest.Wait()
++				app.ownerMu.Lock()
++				stopped := app.pendingRestore == nil
++				app.ownerMu.Unlock()
++				if waits := expected == 8 || expected == 5; waits == stopped {
++					t.Errorf("still trying: %t", !stopped)
++				}
++				cancel() // The daemon ends: nothing is left behind.
+ 				synctest.Wait()
+ 				if len(times) != expected || app.currentPlayer != nil || app.currentAPI != nil || app.openedWriterOwner != nil || app.pendingRestore != nil {
+ 					t.Fatalf("got attempts %v want %d or leaked recovery state", times, expected)
+@@ -115,7 +129,8 @@ func TestStoredRecovery(t *testing.T) {
+ 					}
+ 					candidate.initialVolumeOnce.Do(func() { t.Error("initial volume still armed on automatic recovery") })
+ 				}
+-				if expected == 5 && fmt.Sprint(times) != "[0s 2s 10s 40s 2m40s]" {
++				if expected == 8 && fmt.Sprint(times) != "[0s 2s 10s 40s 2m40s 7m40s 22m40s 37m40s]" ||
++					expected == 5 && fmt.Sprint(times) != "[0s 2m0s 7m0s 22m0s 37m0s]" {
+ 					t.Errorf("unexpected backoff %v", times)
+ 				}
+ 			})
+diff --git a/spclient/spclient.go b/spclient/spclient.go
+index 9715731..dd0fc5f 100644
+--- a/spclient/spclient.go
++++ b/spclient/spclient.go
+@@ -190,7 +190,7 @@ func (c *Spclient) PutConnectStateInactive(ctx context.Context, spotConnId strin
+ 	}
+ }
+ 
+-// StateRateLimit applies only to routine player-state publication. Retry with
++// StateRateLimit applies to routine player-state publication and to the speaker's registration. Retry with
+ // a fresh state from the player loop, never the serialized request on this stack.
+ type StateRateLimit struct{ RetryAt time.Time }
+ 
+@@ -229,7 +229,8 @@ func (c *Spclient) PutConnectState(ctx context.Context, spotConnId string, reqPr
+ 		}
+ 		defer func() { _ = resp.Body.Close() }()
+ 
+-		if resp.StatusCode == http.StatusTooManyRequests && reqProto.PutStateReason == connectpb.PutStateReason_PLAYER_STATE_CHANGED {
++		if resp.StatusCode == http.StatusTooManyRequests && (reqProto.PutStateReason == connectpb.PutStateReason_PLAYER_STATE_CHANGED ||
++			reqProto.PutStateReason == connectpb.PutStateReason_NEW_DEVICE) {
+ 			return nil, backoff.Permanent(&StateRateLimit{RetryAt: stateRetryAt(time.Now(), resp.Header.Get("Retry-After"))})
+ 		}
+ 		if resp.StatusCode != 200 {
+diff --git a/zeroconf/add_user_session_test.go b/zeroconf/add_user_session_test.go
+index fd09f0d..b2192b0 100644
+--- a/zeroconf/add_user_session_test.go
++++ b/zeroconf/add_user_session_test.go
+@@ -43,3 +43,16 @@ func TestZeroconfPairingOnlyAcknowledgesPublishedUsers(t *testing.T) {
+ 		t.Fatal("late result acknowledged a logged out user")
+ 	}
+ }
++
++func TestZeroconfTellsWhenItsOwnUserPicksItAgain(t *testing.T) {
++	picks := 0
++	z := &Zeroconf{log: &librespot.NullLogger{}, reqsChan: make(chan NewUserRequest), PickedAgain: func() { picks++ }}
++	z.SetCurrentUser("nora")
++	w := httptest.NewRecorder()
++	if err := z.dispatchAddUser(w, "nora", "test", nil); err != nil || w.Code != http.StatusOK {
++		t.Fatal(w.Code, err)
++	}
++	if picks != 1 {
++		t.Fatal("the phone got an empty OK")
++	}
++}
+diff --git a/zeroconf/zeroconf.go b/zeroconf/zeroconf.go
+index 1fc4d23..0a0c705 100644
+--- a/zeroconf/zeroconf.go
++++ b/zeroconf/zeroconf.go
+@@ -38,6 +38,8 @@ type Zeroconf struct {
+ 	authenticatingUser string
+ 	currentUser        string
+ 	userLock           sync.RWMutex
++	// PickedAgain is told when a phone picks the speaker for the user it already has.
++	PickedAgain func()
+ }
+ 
+ type NewUserRequest struct {
+@@ -232,6 +234,9 @@ func (z *Zeroconf) dispatchAddUser(writer http.ResponseWriter, username, deviceN
+ 	// check if we are authenticating the same user that is holding the session
+ 	if z.currentUser == username {
+ 		z.userLock.Unlock()
++		if z.PickedAgain != nil {
++			z.PickedAgain()
++		}
+ 
+ 		writer.WriteHeader(http.StatusOK)
+ 		return json.NewEncoder(writer).Encode(AddUserResponse{

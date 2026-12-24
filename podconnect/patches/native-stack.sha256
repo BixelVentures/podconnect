@@ -73,3 +73,4 @@ b2376e113aa1365ab39b714db1454a7dd9671027b889b806e69dbe0fefcc7407  /patches/previ
 d5032c73ed90cfed0aff6dd97273ea7941311075dfd8bb4c7132f7d2f5ad523a  /patches/queue-signal-native.patch
 d38905832efb8cf8747e3a0dc6e29a0427ee1e445e81ebed3866ab8d26e8285c  /patches/heard-history-native.patch
 7efe51e290df383a989f437749d1502c4d176d414323add66787e93bb46f0133  /patches/played-native.patch
+deecbfe4eb9c87401203d19bb7caa8f5926823918fb76603aa7b989ff430dd74  /patches/speaker-login-native.patch
