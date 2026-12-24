@@ -177,6 +177,8 @@ RUN git clone --depth 1 --branch "${GO_LIBRESPOT_VERSION}" https://github.com/de
   && git apply /patches/played-native.patch \
   && git apply --check /patches/speaker-login-native.patch \
   && git apply /patches/speaker-login-native.patch \
+  && git apply --check /patches/autoplay-wait-native.patch \
+  && git apply /patches/autoplay-wait-native.patch \
   && go test ./ap ./daemon ./player ./output ./tracks ./audio ./session ./zeroconf ./spclient ./vorbis \
   && go build -trimpath -ldflags="-s -w" -o /go-librespot ./cmd/daemon
 
