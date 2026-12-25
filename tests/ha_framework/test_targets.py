@@ -60,6 +60,10 @@ def expire_spotify_backoff(entries):
             api._rate_limited_until = api._clock() - 1
 
 
+async def _no_such_path(_request):
+    return web.Response(status=404)
+
+
 class TargetFrameworkTests(unittest.IsolatedAsyncioTestCase):
     # The PodConnect speaker's Spotify id; only that device becomes an HA entity.
     engine_identity = "a" * 40
@@ -98,6 +102,9 @@ class TargetFrameworkTests(unittest.IsolatedAsyncioTestCase):
         self.stack.callback(loop.set_exception_handler, original_handler)
         async with asyncio.timeout(30):
             app = web.Application()
+            if not getattr(self, "knows_accounts", False):
+                # An older Speakers: told whose home it is, it has no such path.
+                app.router.add_route("POST", "/api/accounts", _no_such_path)
             app.router.add_route("*", "/{path:.*}", self._backend)
             self.backend = TestServer(app, host="127.0.0.1")
             await self.backend.start_server()

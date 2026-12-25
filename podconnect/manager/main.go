@@ -1439,12 +1439,15 @@ type roomInfo struct {
 	// on the room whose source is Spotify. Never the raw username; Control compares it.
 	AccountSHA256 string `json:"account_sha256,omitempty"`
 	// EngineAccountSHA256 is the engine's login whether or not it plays, on the primary room only.
-	EngineAccountSHA256 string            `json:"engine_account_sha256,omitempty"`
-	Interrupted         *interruptionHint `json:"interrupted,omitempty"`
-	Released            bool              `json:"released"`
-	NowPlaying          string            `json:"now_playing"`
-	Volume              int               `json:"volume"` // 0..100, or -1 if unknown
-	Alias               bool              `json:"alias"`  // alias-mode: this room is an alias on the primary engine (no own engine)
+	EngineAccountSHA256 string `json:"engine_account_sha256,omitempty"`
+	// EngineAnswered, on the primary room only: false when the engine gave no answer about this read (it is busy or
+	// gone). The rooms then look idle, but nobody knows whether Spotify plays or for whom.
+	EngineAnswered *bool             `json:"engine_answered,omitempty"`
+	Interrupted    *interruptionHint `json:"interrupted,omitempty"`
+	Released       bool              `json:"released"`
+	NowPlaying     string            `json:"now_playing"`
+	Volume         int               `json:"volume"` // 0..100, or -1 if unknown
+	Alias          bool              `json:"alias"`  // alias-mode: this room is an alias on the primary engine (no own engine)
 
 	// Per-room settings (UX-1b): the EFFECTIVE values plus whether each is a per-room override (true)
 	// or inherited from the global add-on default (false), so the panel can prefill + label them.

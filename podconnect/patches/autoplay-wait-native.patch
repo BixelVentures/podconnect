@@ -1,0 +1,709 @@
+diff --git a/daemon/autoplay_preview.go b/daemon/autoplay_preview.go
+index 6b859f5..92b8817 100644
+--- a/daemon/autoplay_preview.go
++++ b/daemon/autoplay_preview.go
+@@ -2,10 +2,13 @@ package daemon
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"strings"
+ 	"time"
+ 
++	librespot "github.com/devgianlu/go-librespot"
+ 	connectpb "github.com/devgianlu/go-librespot/proto/spotify/connectstate"
++	"github.com/devgianlu/go-librespot/spclient"
+ 	"github.com/devgianlu/go-librespot/tracks"
+ 	"google.golang.org/protobuf/proto"
+ )
+@@ -16,8 +19,12 @@ const (
+ 
+ const (
+ 	autoplayPreviewLifetime = 2 * time.Minute
+-	autoplayPreviewTimeout  = 3 * time.Second
+-	autoplayPreviewHistory  = 256
++	// Right after the engine has started, or when Spotify is slow, the first answer may take many seconds. A queue
++	// read holds the room's commands, so it waits only at first; after that it says pending at once.
++	autoplayPreviewTimeout = 15 * time.Second
++	autoplayReadWait       = 3 * time.Second
++	autoplayAskAgain       = 2 * time.Second // then twice as long each time
++	autoplayPreviewHistory = 256
+ )
+ 
+ type autoplayStation struct {
+@@ -26,6 +33,9 @@ type autoplayStation struct {
+ 	occurrences tracks.QueueObservation
+ }
+ 
++// Spotify gave no answer in time. That says nothing about what follows, so it is not kept as long as a refusal.
++var autoplayUnanswered = &autoplayStation{}
++
+ type autoplayPreview struct {
+ 	owner        *nativeQueueOffer
+ 	options      *connectpb.ContextPlayerOptions
+@@ -35,6 +45,7 @@ type autoplayPreview struct {
+ 	pending      <-chan *autoplayStation
+ 	pendingUntil time.Time
+ 	done         <-chan struct{}
++	waitUntil    time.Time
+ 	cancel       context.CancelFunc
+ 	station      *autoplayStation
+ 	choice       *nativeQueueOffer
+@@ -94,15 +105,20 @@ func (p *AppPlayer) warmAutoplayPreview(ctx context.Context, offer *nativeQueueO
+ 	readCtx, cancel := context.WithTimeout(ctx, autoplayPreviewTimeout)
+ 	pendingUntil, _ := readCtx.Deadline()
+ 	preview.pending, preview.pendingUntil, preview.done, preview.cancel = result, pendingUntil, done, cancel
++	preview.waitUntil = time.Now().Add(autoplayReadWait)
+ 	p.autoplayPreview = preview
+ 	log := p.app.log
+ 	uri, played, shuffle := preview.uri, preview.played, preview.options.GetShufflingContext()
+ 	go func() {
+ 		defer close(done)
+ 		defer cancel()
+-		station, err := resolveAutoplayHistory(readCtx, client, uri, recent, played)
+-		if err != nil || !strings.HasPrefix(station.GetUri(), "spotify:station:") {
+-			result <- nil
++		station, err := resolveAutoplayAnswer(readCtx, client, uri, recent, played)
++		if err != nil {
++			result <- noAutoplayStation(readCtx, log, "resolve", err)
++			return
++		}
++		if !strings.HasPrefix(station.GetUri(), "spotify:station:") {
++			result <- noAutoplayStation(readCtx, log, "not_station", nil)
+ 			return
+ 		}
+ 		staged, err := tracks.NewTrackListFromContext(readCtx, log, client, station)
+@@ -111,18 +127,53 @@ func (p *AppPlayer) warmAutoplayPreview(ctx context.Context, offer *nativeQueueO
+ 				shuffle && len(station.GetRestrictions().GetDisallowTogglingShuffleReasons()) == 0)
+ 		}
+ 		if err != nil || readCtx.Err() != nil {
+-			result <- nil
++			result <- noAutoplayStation(readCtx, log, "load", err)
+ 			return
+ 		}
+ 		occurrences, err := staged.ObserveStation(readCtx)
+ 		if err != nil {
+-			result <- nil
++			result <- noAutoplayStation(readCtx, log, "rows", err)
+ 			return
+ 		}
+ 		result <- &autoplayStation{station, staged, occurrences}
+ 	}()
+ }
+ 
++// resolveAutoplayAnswer asks again, slower and slower, while Spotify itself fails (5xx), within the time of ctx.
++func resolveAutoplayAnswer(ctx context.Context, sp *spclient.Spclient, uri string, recent []string, played string) (*connectpb.Context, error) {
++	for pause := autoplayAskAgain; ; pause *= 2 {
++		station, err := resolveAutoplayHistory(ctx, sp, uri, recent, played)
++		var status *spclient.AutoplayStatusError
++		if !errors.As(err, &status) || status.StatusCode < 500 {
++			return station, err
++		}
++		select {
++		case <-ctx.Done():
++			return nil, err
++		case <-time.After(pause):
++		}
++	}
++}
++
++// noAutoplayStation is what a resolve without a station leaves: nil when Spotify refused, autoplayUnanswered when the
++// time ran out. The queue shows no songs after this one then, so the log says why.
++func noAutoplayStation(ctx context.Context, log librespot.Logger, stage string, err error) *autoplayStation {
++	if errors.Is(ctx.Err(), context.Canceled) {
++		return autoplayUnanswered // A newer song or command ended it.
++	}
++	code := 0
++	var status *spclient.AutoplayStatusError
++	if errors.As(err, &status) {
++		code = status.StatusCode
++	}
++	if ctx.Err() != nil {
++		log.Warnf("autoplay_preview event=unanswered stage=%s status=%d", stage, code)
++		return autoplayUnanswered
++	}
++	log.Warnf("autoplay_preview event=refused stage=%s status=%d", stage, code)
++	return nil
++}
++
+ func firstAutoplayTrack(*connectpb.ContextTrack) bool { return true }
+ 
+ func (p *AppPlayer) canPreviewAutoplay() bool {
+@@ -132,6 +183,21 @@ func (p *AppPlayer) canPreviewAutoplay() bool {
+ 		!strings.HasPrefix(state.ContextUri, "spotify:station:")
+ }
+ 
++// autoplayExpected: songs follow this context, or Spotify has not said yet whether they do. A read without them came
++// before the answer, or together with a command; the next one has them.
++func (p *AppPlayer) autoplayExpected() bool {
++	if !p.canPreviewAutoplay() || p.sess.Spclient() == nil {
++		return false
++	}
++	recent := p.state.tracks.ResidentAutoplayHistory(autoplayPreviewHistory)
++	if len(recent) == 0 {
++		return false
++	}
++	key := p.autoplayStationKeyFor(p.state.tracks, recent)
++	station, known := p.cachedAutoplayStation(key)
++	return !known && p.autoplayFirstRound(key) || station != nil && len(station.occurrences.Items) != 0
++}
++
+ func (p *AppPlayer) autoplayPreviewSnapshotCurrent(preview *autoplayPreview) bool {
+ 	offer := preview.owner
+ 	return p.autoplayPreview == preview && time.Now().Before(preview.until) &&
+@@ -160,6 +226,13 @@ func (p *AppPlayer) collectAutoplayPreview() {
+ 	select {
+ 	case preview.station = <-preview.pending:
+ 		preview.pending = nil
++		if preview.station == autoplayUnanswered {
++			p.autoplayPreview = nil
++			if !preview.until.IsZero() {
++				p.storeAutoplayUnanswered(preview.key)
++			} // Else a command ended it: the next read asks again.
++			return
++		}
+ 		if preview.station != nil || !preview.until.IsZero() {
+ 			// A cancelled read is not a provider answer; everything else is.
+ 			p.storeAutoplayStation(preview.key, preview.station)
+diff --git a/daemon/autoplay_queue_http.go b/daemon/autoplay_queue_http.go
+index 3ca6fb7..cb247dc 100644
+--- a/daemon/autoplay_queue_http.go
++++ b/daemon/autoplay_queue_http.go
+@@ -46,7 +46,12 @@ type queueAutoplayTailPending struct{}
+ // all bound to the one just-issued ordinary observation.
+ func (p *AppPlayer) autoplayQueueExtension(ctx context.Context, current queueStateResponse) any {
+ 	if len(current.Items) == 0 && !current.Truncated {
+-		return p.autoplayPreviewExtension(ctx, current, "preview", queueAutoplayPendingResponse{Kind: "pending"})
++		pending := queueAutoplayPendingResponse{Kind: "pending"}
++		extension := p.autoplayPreviewExtension(ctx, current, "preview", pending)
++		if extension == nil && p.autoplayExpected() {
++			return pending // Not known yet is not nothing.
++		}
++		return extension
+ 	}
+ 	value, err := p.readAutoplayPromotion(ctx, autoplayPromotionRead{current.Owner, current.ObservationID})
+ 	if err != nil {
+@@ -79,7 +84,7 @@ func (p *AppPlayer) autoplayPreviewExtension(ctx context.Context, current queueS
+ 	view := value.(prospectiveQueueView)
+ 	if len(view.Rows) == 0 {
+ 		preview := p.autoplayPreview
+-		if preview.pending != nil && time.Now().Before(preview.pendingUntil) &&
++		if preview.pending != nil && p.autoplayFirstRound(preview.key) && time.Now().Before(preview.pendingUntil) &&
+ 			preview.owner.Writer.Wire == current.Writer {
+ 			return pending
+ 		}
+@@ -109,7 +114,7 @@ func (p *AppPlayer) autoplayPreviewExtension(ctx context.Context, current queueS
+ // the existing HTTP deadline for one fresh owner read, with pending as fallback.
+ func (s *ConcreteApiServer) finishAutoplayQueueRead(ctx context.Context, request roomTransportStateRequest, pending queueStateResponse) (any, error) {
+ 	deadline, _ := ctx.Deadline()
+-	waitUntil := deadline.Add(-250 * time.Millisecond)
++	waitUntil := minTime(deadline.Add(-250*time.Millisecond), pending.autoplayUntil)
+ 	if !time.Now().Before(waitUntil) {
+ 		return pending, nil
+ 	}
+diff --git a/daemon/autoplay_station.go b/daemon/autoplay_station.go
+index faf0f1e..f656656 100644
+--- a/daemon/autoplay_station.go
++++ b/daemon/autoplay_station.go
+@@ -18,8 +18,10 @@ const (
+ 	// One resolved station serves its whole context: the last songs of a
+ 	// playlist, a pause, and the end of the context itself.
+ 	autoplayStationLifetime = 45 * time.Minute
+-	// A refused or timed out resolve is not retried per read or per track.
++	// A refused resolve is not retried per read or per track.
+ 	autoplayStationRetry = 2 * time.Minute
++	// One without an answer is no refusal: it is asked for again after 15 s, 30 s, 1 min and then every 2 min.
++	autoplaySilentRetry = 15 * time.Second
+ )
+ 
+ // The station Spotify autoplay continues with is a function of the session,
+@@ -60,6 +62,7 @@ func (p *AppPlayer) cachedAutoplayStation(key autoplayStationKey) (*autoplayStat
+ }
+ 
+ func (p *AppPlayer) storeAutoplayStation(key autoplayStationKey, station *autoplayStation) {
++	p.autoplaySilence = autoplaySilence{}
+ 	lifetime := autoplayStationLifetime
+ 	if station == nil {
+ 		lifetime = autoplayStationRetry
+@@ -67,6 +70,27 @@ func (p *AppPlayer) storeAutoplayStation(key autoplayStationKey, station *autopl
+ 	p.autoplayStation = &autoplayStationCache{key, station, time.Now().Add(lifetime)}
+ }
+ 
++// autoplaySilence counts the rounds that Spotify left without an answer for one context.
++type autoplaySilence struct {
++	key    autoplayStationKey
++	rounds int
++}
++
++// autoplayFirstRound: only then does the queue say pending. After it the queue is shown as it is, and what follows
++// comes when Spotify answers.
++func (p *AppPlayer) autoplayFirstRound(key autoplayStationKey) bool {
++	return p.autoplaySilence.key != key || p.autoplaySilence.rounds == 0
++}
++
++func (p *AppPlayer) storeAutoplayUnanswered(key autoplayStationKey) {
++	if p.autoplaySilence.key != key {
++		p.autoplaySilence = autoplaySilence{key: key}
++	}
++	pause := min(autoplaySilentRetry<<min(p.autoplaySilence.rounds, 8), autoplayStationRetry)
++	p.autoplaySilence.rounds++
++	p.autoplayStation = &autoplayStationCache{key, nil, time.Now().Add(pause)}
++}
++
+ // currentAutoplayStation is the cached station for the context that is
+ // playing now, or nil. It never calls the provider.
+ func (p *AppPlayer) currentAutoplayStation() *autoplayStation {
+diff --git a/daemon/player.go b/daemon/player.go
+index 558a63d..ec7a5df 100644
+--- a/daemon/player.go
++++ b/daemon/player.go
+@@ -63,6 +63,7 @@ type AppPlayer struct {
+ 	autoplayPreview                  *autoplayPreview
+ 	autoplayPromotion                *autoplayPromotion
+ 	autoplayStation                  *autoplayStationCache
++	autoplaySilence                  autoplaySilence
+ 	app                              *App
+ 	sess                             *session.Session
+ 
+diff --git a/daemon/room_queue.go b/daemon/room_queue.go
+index 58db514..bf987fc 100644
+--- a/daemon/room_queue.go
++++ b/daemon/room_queue.go
+@@ -74,6 +74,7 @@ type queueMetadata struct {
+ type queueStateResponse struct {
+ 	Autoplay      any `json:"autoplay,omitempty"`
+ 	autoplayDone  <-chan struct{}
++	autoplayUntil time.Time
+ 	Metadata      map[string]queueMetadata `json:"metadata,omitempty"`
+ 	Playing       string                   `json:"playing,omitempty"`
+ 	Passed        []string                 `json:"passed,omitempty"`
+@@ -294,11 +295,12 @@ func (p *AppPlayer) observeRoomQueue(parent context.Context, request roomTranspo
+ 	response := queueStateResponse{Playing: offer.Snapshot.Playing, Passed: offer.Snapshot.Passed, Played: offer.Snapshot.playable(), Schema: "podconnect.native_room_queue_state.v1", Ready: true, Purpose: queuePurpose, Owner: identity, ObservationID: offer.Snapshot.ObservationID, Revision: offer.Snapshot.QueueRevision, Expires: min(remaining, 10000), Items: offer.Snapshot.Items, Truncated: offer.Snapshot.Truncated, Writer: writer.Wire, Physical: false, Metadata: metadata}
+ 	if includeAutoplay {
+ 		response.Autoplay = p.autoplayQueueExtension(ctx, response)
+-		if _, pending := response.Autoplay.(queueAutoplayPendingResponse); pending {
+-			response.autoplayDone = p.autoplayPreview.done
++		if _, pending := response.Autoplay.(queueAutoplayPendingResponse); pending && p.autoplayPreview != nil {
++			response.autoplayDone, response.autoplayUntil = p.autoplayPreview.done, p.autoplayPreview.waitUntil
+ 		}
+ 		if _, pending := response.Autoplay.(queueAutoplayTailPending); pending {
+-			response.Autoplay, response.autoplayDone = nil, p.autoplayPreview.done
++			response.Autoplay = nil
++			response.autoplayDone, response.autoplayUntil = p.autoplayPreview.done, p.autoplayPreview.waitUntil
+ 		}
+ 		response.Expires = min(int(time.Until(offer.Expires).Milliseconds()), 10000)
+ 		if response.Expires < 1 || ctx.Err() != nil {
+diff --git a/daemon/single_song_queue_test.go b/daemon/single_song_queue_test.go
+new file mode 100644
+index 0000000..adbbc81
+--- /dev/null
++++ b/daemon/single_song_queue_test.go
+@@ -0,0 +1,381 @@
++package daemon
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"reflect"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"syscall"
++	"testing"
++	"testing/synctest"
++	"time"
++	"unsafe"
++
++	librespot "github.com/devgianlu/go-librespot"
++	"github.com/devgianlu/go-librespot/ap"
++	"github.com/devgianlu/go-librespot/output"
++	"github.com/devgianlu/go-librespot/player"
++	pb "github.com/devgianlu/go-librespot/proto/spotify"
++	connectpb "github.com/devgianlu/go-librespot/proto/spotify/connectstate"
++	"github.com/devgianlu/go-librespot/tracks"
++	"google.golang.org/protobuf/proto"
++)
++
++const singleSong = "spotify:track:0000000000000000000005"
++
++type quietSource struct{ contentInertSource }
++
++func (*quietSource) Read([]float32) (int, error) {
++	time.Sleep(time.Millisecond)
++	return 0, nil
++}
++
++type singleRoom struct {
++	p     *AppPlayer
++	read  func() queueStateResponse // The queue as Speakers reads it.
++	plain func() queueStateResponse // The same for a song that is about to be added.
++	turn  chan func()               // Runs on the player actor.
++	asked *atomic.Int32
++	log   *singleRoomLog
++}
++
++type singleRoomLog struct {
++	librespot.NullLogger
++	mu    sync.Mutex
++	lines []string
++}
++
++func (l *singleRoomLog) Warnf(format string, args ...any) {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	l.lines = append(l.lines, fmt.Sprintf(format, args...))
++}
++
++func (l *singleRoomLog) autoplay() (lines []string) {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	for _, line := range l.lines {
++		if strings.HasPrefix(line, "autoplay_preview ") {
++			lines = append(lines, line)
++		}
++	}
++	return lines
++}
++
++// singleSongRoom plays one song and nothing else. The answer is what Spotify says when it is asked what comes after it:
++// a status, and the URI it names.
++func singleSongRoom(t *testing.T, answer func(*http.Request) (int, string, error)) *singleRoom {
++	t.Helper()
++	p, _ := roomTransportAdmittedFixture(t)
++	p.roomTransportOffer = nil
++	log := &singleRoomLog{}
++	p.app.log = log
++	path := filepath.Join(t.TempDir(), "pcm.fifo")
++	if err := syscall.Mkfifo(path, 0600); err != nil {
++		t.Fatal(err)
++	}
++	reader, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = reader.Close() })
++	p.player, err = player.NewPlayer(&player.Options{
++		Log: &librespot.NullLogger{}, AudioBackend: "pipe", AudioOutputPipe: path, AudioOutputPipeFormat: "s16le",
++		WithNewOutput: func(create func() (output.Output, error)) (output.Output, error) {
++			return p.app.withNewOutput(p, create)
++		},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(p.player.Close)
++	source := &quietSource{}
++	if err := p.player.SetPrimaryStream(source, false, false); err != nil {
++		t.Fatal(err)
++	}
++	p.primaryStream = &player.Stream{Source: source}
++	p.app.cfg.AudioOutputPipe, p.app.cfg.AudioBackend, p.app.cfg.ExternalVolume = path, "pipe", true
++
++	asked := &atomic.Int32{}
++	nextSessionField(p.sess, "sp", pc13Spclient(t, pc13RoundTrip(func(r *http.Request) (*http.Response, error) {
++		if r.URL.Path != "/context-resolve/v1/autoplay" {
++			return &http.Response{StatusCode: 404, Header: make(http.Header), Body: http.NoBody, Request: r}, nil
++		}
++		asked.Add(1)
++		status, uri, err := answer(r)
++		if err != nil {
++			return nil, err
++		}
++		body := io.NopCloser(strings.NewReader(fmt.Sprintf(
++			`{"uri":%q,"pages":[{"tracks":[{"uri":%q},{"uri":%q}]}]}`, uri, tailStationTrack, singleSong)))
++		return &http.Response{StatusCode: status, Header: make(http.Header), Body: body, Request: r}, nil
++	})))
++	access := ap.NewAccesspoint(p.app.log, nil, "fixture")
++	left, right := net.Pipe()
++	t.Cleanup(func() { _, _ = left.Close(), right.Close() })
++	fields := reflect.ValueOf(access).Elem()
++	for name, value := range map[string]reflect.Value{
++		"conn":    reflect.ValueOf(left),
++		"encConn": reflect.New(fields.FieldByName("encConn").Type().Elem()),
++		"welcome": reflect.ValueOf(&pb.APWelcome{CanonicalUsername: proto.String("account")}),
++	} {
++		f := fields.FieldByName(name)
++		reflect.NewAt(f.Type(), unsafe.Pointer(f.UnsafeAddr())).Elem().Set(value)
++	}
++	nextSessionField(p.sess, "ap", access)
++	p.hasSpotConnId, p.hasInitialConnectState, p.playbackReadyCh = true, true, make(chan struct{})
++	close(p.playbackReadyCh)
++
++	ctx, cancel := context.WithCancel(context.Background())
++	list, err := tracks.NewTrackListFromContext(ctx, p.app.log, nil, &connectpb.Context{
++		Uri: singleSong, Pages: []*connectpb.ContextPage{{Tracks: []*connectpb.ContextTrack{{Uri: singleSong}}}},
++	})
++	if err != nil || !list.GoStart(ctx) {
++		t.Fatal("fixture", err)
++	}
++	p.state.tracks = list
++	p.state.player.ContextUri, p.state.player.Track = singleSong, list.CurrentTrack()
++	p.state.player.Options = &connectpb.ContextPlayerOptions{}
++
++	server := &ConcreteApiServer{requests: make(chan ApiRequest)}
++	done, turn := make(chan struct{}), make(chan func())
++	go func() {
++		defer close(done)
++		for {
++			select {
++			case req := <-server.requests:
++				value, err := p.handleApiRequest(ctx, req)
++				req.Reply(value, err)
++			case run := <-turn:
++				run()
++			case <-ctx.Done():
++				p.clearAutoplayPreview()
++				return
++			}
++		}
++	}()
++	t.Cleanup(func() { cancel(); <-done; p.queueMetadata.close() })
++	ask := func(autoplay string) queueStateResponse {
++		t.Helper()
++		request := httptest.NewRequest(http.MethodGet,
++			"/player/room_transport/bound-queue?account_user_id=account&target_id=engine&room_id=r0&homepod_id=101", nil)
++		if autoplay != "" {
++			request.Header.Set(queueAutoplayHeader, autoplay)
++		}
++		out := httptest.NewRecorder()
++		server.handleRoomQueue(out, request)
++		var state queueStateResponse
++		if out.Code != http.StatusOK || json.Unmarshal(out.Body.Bytes(), &state) != nil {
++			t.Fatalf("queue read: %d %s", out.Code, out.Body)
++		}
++		return state
++	}
++	return &singleRoom{p, func() queueStateResponse { return ask("1") }, func() queueStateResponse { return ask("") }, turn, asked, log}
++}
++
++func autoplayKind(state queueStateResponse) string {
++	autoplay, _ := state.Autoplay.(map[string]any)
++	kind, _ := autoplay["kind"].(string)
++	return kind
++}
++
++// following is the first song after this one that the queue read names, "pending" or "" (nothing follows).
++func following(state queueStateResponse) string {
++	if kind := autoplayKind(state); kind != "preview" {
++		return kind
++	}
++	items, _ := state.Autoplay.(map[string]any)["items"].([]any)
++	if len(items) == 0 {
++		return ""
++	}
++	row, _ := items[0].(map[string]any)
++	uri, _ := row["uri"].(string)
++	return uri
++}
++
++func waitFollowing(t *testing.T, room *singleRoom, within time.Duration) {
++	t.Helper()
++	for until := time.Now().Add(within); ; time.Sleep(50 * time.Millisecond) {
++		got := following(room.read())
++		if got == tailStationTrack {
++			return
++		}
++		if got != "pending" || time.Now().After(until) {
++			t.Fatalf("the queue says %q, not the songs Spotify chose", got)
++		}
++	}
++}
++
++// Owner, 24 Dec: one song was started, and the queue was empty after it. Spotify's answer came later than the queue
++// waited for it, and that was kept for two minutes as if nothing followed.
++func TestSingleSongQueueNeverSaysNothingFollowsBeforeSpotifyAnswers(t *testing.T) {
++	t.Parallel()
++	answered := make(chan struct{})
++	room := singleSongRoom(t, func(r *http.Request) (int, string, error) {
++		select {
++		case <-answered:
++			return 200, tailStation, nil
++		case <-r.Context().Done():
++			return 0, "", r.Context().Err()
++		}
++	})
++	started := time.Now()
++	for time.Since(started) < 3500*time.Millisecond {
++		if got := following(room.read()); got != "pending" {
++			t.Fatalf("after %v the queue says %q", time.Since(started), got)
++		}
++		time.Sleep(100 * time.Millisecond)
++	}
++	// A read holds the room's commands: a late answer is not waited for again and again.
++	if at := time.Now(); following(room.read()) != "pending" || time.Since(at) > time.Second {
++		t.Fatalf("a read still waits: %v", time.Since(at))
++	}
++	close(answered)
++	waitFollowing(t, room, 2*time.Second)
++	if got := room.asked.Load(); got != 1 {
++		t.Fatalf("Spotify was asked %d times", got)
++	}
++}
++
++// Spotify's own failure (5xx) is not a no: it is asked again a moment later.
++func TestSingleSongQueueAsksAgainWhenSpotifyFails(t *testing.T) {
++	t.Parallel()
++	var calls atomic.Int32
++	room := singleSongRoom(t, func(*http.Request) (int, string, error) {
++		if calls.Add(1) == 1 {
++			return 503, tailStation, nil
++		}
++		return 200, tailStation, nil
++	})
++	waitFollowing(t, room, 6*time.Second)
++}
++
++// A refusal is a fact: the queue ends there, Spotify is not asked at every read, and the log says why without names.
++func TestSingleSongQueueEndsWhenSpotifyRefuses(t *testing.T) {
++	for name, tc := range map[string]struct {
++		status int
++		uri    string
++		log    string
++	}{
++		"unknown":     {404, tailStation, "stage=resolve status=404"},
++		"rate limit":  {429, tailStation, "stage=resolve status=429"},
++		"not station": {200, "spotify:playlist:0000000000000000000009", "stage=not_station status=0"},
++	} {
++		t.Run(name, func(t *testing.T) {
++			t.Parallel()
++			room := singleSongRoom(t, func(*http.Request) (int, string, error) { return tc.status, tc.uri, nil })
++			for range 3 {
++				if got := following(room.read()); got != "" {
++					t.Fatalf("the queue says %q", got)
++				}
++			}
++			if got := room.asked.Load(); got != 1 {
++				t.Fatalf("Spotify was asked %d times", got)
++			}
++			if got := room.log.autoplay(); len(got) != 1 || got[0] != "autoplay_preview event=refused "+tc.log {
++				t.Fatalf("log %q", got)
++			}
++		})
++	}
++}
++
++// A command while Spotify is asked (the volume, a pause and play) ends that question. The next read asks again.
++func TestSingleSongQueueIsNotEmptyBecauseOfACommand(t *testing.T) {
++	t.Parallel()
++	asked, answered := make(chan struct{}, 8), make(chan struct{})
++	room := singleSongRoom(t, func(r *http.Request) (int, string, error) {
++		asked <- struct{}{}
++		select {
++		case <-answered:
++			return 200, tailStation, nil
++		case <-r.Context().Done():
++			return 0, "", r.Context().Err()
++		}
++	})
++	first := make(chan string, 1)
++	go func() { first <- following(room.read()) }()
++	<-asked
++	room.turn <- func() { room.p.invalidateRoomTransportGeneration() }
++	close(answered)
++	if got := <-first; got != "pending" {
++		t.Fatalf("the queue says %q", got)
++	}
++	waitFollowing(t, room, 2*time.Second)
++}
++
++// Spotify is down for a while: the screen waits once, then shows the queue as it is, and Spotify is asked more and more
++// seldom. A song can be added all the while.
++func TestSingleSongQueueDoesNotWaitForever(t *testing.T) {
++	t.Parallel()
++	room := singleSongRoom(t, func(*http.Request) (int, string, error) { return 503, tailStation, nil })
++	started, last := time.Now(), time.Duration(0)
++	for time.Since(started) < 34*time.Second {
++		if following(room.read()) == "pending" {
++			last = time.Since(started)
++		}
++		if at := time.Now(); true {
++			if state := room.plain(); !state.Ready || state.Autoplay != nil || time.Since(at) > time.Second {
++				t.Fatalf("no song can be added after %v: %+v", time.Since(started), state)
++			}
++		}
++		time.Sleep(500 * time.Millisecond)
++	}
++	if last < 10*time.Second || last > autoplayPreviewTimeout+time.Second {
++		t.Fatalf("the queue said »pending« until %v", last)
++	}
++	if got := room.asked.Load(); got > 6 {
++		t.Fatalf("Spotify was asked %d times in 34 s: %q", got, room.log.autoplay())
++	}
++}
++
++// The pauses belong to one context, grow, and are over with the first answer.
++func TestAutoplayPauses(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		p := &AppPlayer{}
++		key := autoplayStationKey{uri: singleSong, seed: "fixture"}
++		for i, want := range []time.Duration{15, 30, 60, 120, 120} {
++			p.storeAutoplayUnanswered(key)
++			time.Sleep(want*time.Second - time.Second)
++			if station, known := p.cachedAutoplayStation(key); !known || station != nil {
++				t.Fatalf("round %d is over too soon", i)
++			}
++			time.Sleep(time.Second)
++			if _, known := p.cachedAutoplayStation(key); known || p.autoplayFirstRound(key) {
++				t.Fatalf("round %d", i)
++			}
++		}
++		if !p.autoplayFirstRound(autoplayStationKey{uri: singleSong, seed: "the next song"}) {
++			t.Fatal("another song waits because of this one")
++		}
++		p.storeAutoplayStation(key, &autoplayStation{})
++		if !p.autoplayFirstRound(key) {
++			t.Fatal("still paused after an answer")
++		}
++	})
++}
++
++func TestNoAnswerInTimeIsNoRefusal(t *testing.T) {
++	log := &singleRoomLog{}
++	ctx, cancel := context.WithTimeout(context.Background(), 0)
++	defer cancel()
++	pending, key := make(chan *autoplayStation, 1), autoplayStationKey{uri: singleSong, seed: "fixture"}
++	pending <- noAutoplayStation(ctx, log, "resolve", ctx.Err())
++	p := &AppPlayer{autoplayPreview: &autoplayPreview{
++		pending: pending, until: time.Now().Add(time.Minute), key: key, cancel: func() {}}}
++	p.collectAutoplayPreview()
++	if p.autoplayFirstRound(key) || p.autoplayStation.until.After(time.Now().Add(20*time.Second)) || p.autoplayPreview != nil {
++		t.Fatal("no answer in time was kept as a refusal")
++	}
++	if got := log.autoplay(); len(got) != 1 || got[0] != "autoplay_preview event=unanswered stage=resolve status=0" {
++		t.Fatalf("log %q", got)
++	}
++}
+diff --git a/spclient/spclient.go b/spclient/spclient.go
+index dd0fc5f..9ce9723 100644
+--- a/spclient/spclient.go
++++ b/spclient/spclient.go
+@@ -450,6 +450,13 @@ func (c *Spclient) ContextResolveUrl(ctx context.Context, hmUrl string) (*connec
+ 	return &context, nil
+ }
+ 
++// AutoplayStatusError is Spotify's own answer to an autoplay request that gave no station.
++type AutoplayStatusError struct{ StatusCode int }
++
++func (e *AutoplayStatusError) Error() string {
++	return fmt.Sprintf("invalid status code from context resolve autoplay: %d", e.StatusCode)
++}
++
+ func (c *Spclient) ContextResolveAutoplay(ctx context.Context, reqProto *playerpb.AutoplayContextRequest, playedTrackURI string) (*connectpb.Context, error) {
+ 	if reqProto.GetContextUri() == "" {
+ 		playedTrack, err := librespot.SpotifyIdFromUri(playedTrackURI)
+@@ -475,7 +482,7 @@ func (c *Spclient) ContextResolveAutoplay(ctx context.Context, reqProto *playerp
+ 	defer func() { _ = resp.Body.Close() }()
+ 
+ 	if resp.StatusCode != 200 {
+-		return nil, fmt.Errorf("invalid status code from context resolve autoplay: %d", resp.StatusCode)
++		return nil, &AutoplayStatusError{resp.StatusCode}
+ 	}
+ 
+ 	respBytes, err := io.ReadAll(resp.Body)

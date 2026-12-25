@@ -1,3 +1,16 @@
+## Speakers 0.26.150 / Control 0.10.75 — Højttaleren finder selv hjem til jeres Spotify
+
+- Har en gæst brugt højttaleren fra sin egen telefon, kan I starte musik på skærmen bagefter. Højttaleren gemmer nu
+  hjemmets login, også når der kun er én konto. Spiller gæsten stadig, bliver starten på skærmen afvist.
+- En start eller et tryk på en profil stopper ikke længere en gæst, der lige er begyndt, og flytter ikke gæstens musik
+  til et andet rum. Svarer højttaleren ikke lige nu, bliver der ikke logget ind på den.
+- Kan Spotify ikke se højttaleren efter en genstart, melder den sig igen af sig selv. Er internettet ikke klar, når
+  højttaleren starter, logger den ind, når det er tilbage.
+- Den konto, som højttaleren allerede er logget ind med, kan nu tilføjes. Før blev den afvist.
+- Er Spotify langsom, når I starter en enkelt sang, står køen ikke længere som tom i to minutter.
+  Svarer Spotify slet ikke, venter køen højst 15 sekunder og prøver så igen af sig selv.
+- Genstart Home Assistant efter opdateringen: først dér får højttaleren at vide, hvilket login den skal gemme.
+
 ## Speakers 0.26.149 / Control 0.10.74 — Én Spotify er standard, og et login går ikke tabt
 
 - En Spotify-konto er gemt i samme øjeblik, nogen har sagt ja hos Spotify. Siden må lukkes, sove eller blive genindlæst. En ekstra tur til Spotify ender ikke længere i en fejlside.

@@ -6,7 +6,6 @@ import asyncio
 from collections.abc import Mapping
 from contextlib import suppress
 import logging
-import re
 from typing import Any
 
 import voluptuous as vol
@@ -31,20 +30,17 @@ from .const import (
 from .profiles import (
     PICTURE,
     PROFILE_OF,
-    home_confirmed,
     home_of,
     home_profile_options,
     homes,
     is_home_profile,
     is_profile,
+    may_be_added,
+    same_name,
 )
 from .speakers import SpeakersClient, SpeakersError, speakers_url
 from .targets import configured_alias_targets
 
-
-# The speaker knows a person by the hash of the user name it logs in with, PodConnect by the hash of the id. Nothing
-# promises that Spotify spells both alike, but letter case and escaping cannot change a name of these characters.
-_SAME_NAME = re.compile(r"[a-z0-9._-]+")
 
 # A page that fell asleep on the way to Spotify and back missed Home Assistant's call and would show the old step for
 # ever. It is called this often, for this long, until it asks how the login went.
@@ -91,7 +87,7 @@ class PodConnectFlowHandler(config_entry_oauth2_flow.AbstractOAuth2FlowHandler, 
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Say before the login, not after it, when another person can't be added yet."""
-        if len(found := homes(self.hass)) == 1 and not home_confirmed(found[0]):
+        if len(found := homes(self.hass)) == 1 and not may_be_added(found[0]):
             return self.async_abort(reason="home_not_confirmed")
         return await super().async_step_user(user_input)
 
@@ -174,9 +170,9 @@ class PodConnectFlowHandler(config_entry_oauth2_flow.AbstractOAuth2FlowHandler, 
         if len(found) != 1:
             self.VERSION = 1
             return self.async_create_entry(title=name, data=data)
-        if not home_confirmed(found[0]):
+        if not may_be_added(found[0], me["id"]):
             return self.async_abort(reason="home_not_confirmed")
-        if not _SAME_NAME.fullmatch(me["id"]):
+        if not same_name(me["id"]):
             return self.async_abort(reason="user_name_unsupported")
         # Somebody else in the home that already has the speakers.
         images = me.get("images")

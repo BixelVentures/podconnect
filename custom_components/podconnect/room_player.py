@@ -781,6 +781,8 @@ class PodConnectRoomPlayer(CoordinatorEntity[RoomStatus], MediaPlayerEntity):
                 return
             # Green 10 Dec 11:38: refused starts left no line in HA's log either.
             status = getattr(err, "status", None)
+            if status == 404 and data.profiles is not None:
+                data.profiles.not_seen()
             # Sent, but without an answer that says what happened: the song may still begin. Never sent again.
             unconfirmed = start.sent_at is not None and (status is None or status >= 500)
             _LOGGER.warning(

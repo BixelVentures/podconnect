@@ -29,6 +29,7 @@ def sha(user):
 
 class HouseTests(unittest.IsolatedAsyncioTestCase):
     engine_identity = ENGINE
+    knows_accounts = True
     account_overrides = {HOME: "huset"}
     for _name in ("_cleanup", "_task", "_writes", "entity_id", "call"):
         locals()[_name] = getattr(rooms.RoomPlayerFrameworkTests, _name)

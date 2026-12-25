@@ -3,8 +3,8 @@
 The engine is logged in as one person at a time, and that login (Speakers' `engine_account_sha256`) is the only truth
 about who plays: PodConnect follows it, whoever changed it (the wall, a phone, a restart), and keeps no second choice.
 `chosen` is whose lists the wall shows and who the next start plays as. The home entry owns the speakers; every added
-account is a dormant config entry that only keeps a login. A home without added profiles never enters this module's
-rules.
+account is a dormant config entry that only keeps a login. A home without added profiles has two things here: Speakers
+is told whose it is, and a start puts the home's login back when somebody else's is on the speaker.
 
 »Standard« is the home entry's account, or the one the family has chosen as the home's own (CONF_HOME_PROFILE): every
 other account is a loan that goes back to it. With such a choice, a start by somebody who listens elsewhere plays on
@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
@@ -70,10 +71,16 @@ _REFUSED = {
 }
 
 
-def home_confirmed(home) -> bool:
-    """Whether another person can be added: the speaker must first have shown that it knows the home's own account."""
+def may_be_added(home, user: str | None = None) -> bool:
+    """Whether another person can be added; before the login, without `user`, whether anybody can."""
     profiles = getattr(getattr(home, "runtime_data", None), "profiles", None)
-    return profiles is not None and profiles.home_confirmed
+    return profiles is not None and profiles.may_be_added(user)
+
+
+def same_name(user: str | None) -> bool:
+    """The speaker knows a person by the hash of the user name it logs in with, PodConnect by the hash of the id.
+    Nothing promises that Spotify spells both alike, but letter case and escaping cannot change a name like this."""
+    return re.fullmatch(r"[a-z0-9._-]+", user or "") is not None
 
 
 def is_profile(entry) -> bool:
@@ -241,8 +248,9 @@ class Profiles:
         return self._fixed.id
 
     def _owner(self, account: Account) -> tuple[str, bool]:
-        """For SpotifyApi.refuse_elsewhere: what to call the account, and whether it was chosen as the home's own."""
-        return account.entry.title, is_home_profile(self._entry, account.entry.unique_id)
+        """For SpotifyApi.refuse_elsewhere: what to call the account, and whether it was chosen as the home's own.
+        A home with one account is told no name."""
+        return account.entry.title if self.on else "", is_home_profile(self._entry, account.entry.unique_id)
 
     @property
     def chosen(self) -> str:
@@ -262,10 +270,21 @@ class Profiles:
         return self._of_ours(digest) != GUEST
 
     @property
-    def home_confirmed(self) -> bool:
-        """The engine has said it is logged in as one of us. An account whose user name there is not its id would be
-        taken for a guest in its own home."""
-        return self.knows(self._digest)
+    def _another_login(self) -> bool:
+        """The speaker has said whose login it has, and it is none of ours."""
+        return self._digest is not None and not self.knows(self._digest)
+
+    def may_be_added(self, user: str | None) -> bool:
+        """The speaker must know the home's own account by its id: with another name there the home would be taken for a
+        guest in its own house, once there are more accounts. It has shown that with its login or a saved one. Or the
+        home is not on the speaker because the added account itself is."""
+        if self.knows(self._digest) or _hash(self._home.entry) in (self._saved or ()):
+            return True
+        other = self._another_login and same_name(self._home.entry.unique_id)
+        return other and (user is None or account_hash(user) == self._digest)
+
+    def _on_speaker(self, account: Account) -> bool:
+        return self._digest is not None and self._of_ours(self._digest) == account.id
 
     def _of_ours(self, digest: str | None) -> str:
         return next((a.id for a in self._accounts.values() if _hash(a.entry) == digest), GUEST)
@@ -335,6 +354,25 @@ class Profiles:
         rows = (getattr(self._data.rooms, "data", None) or {}).values()
         return any(row.get("source") == "spotify" and row.get("state") in states for row in rows)
 
+    @property
+    def _login_told(self) -> str | None:
+        """Whose login the last rooms name. `_digest` is kept over an answer that names nobody."""
+        rows = (getattr(self._data.rooms, "data", None) or {}).values()
+        return next((digest for row in rows if (digest := row.get("engine_account_sha256"))), None)
+
+    @property
+    def _told_all(self) -> bool:
+        """The last rooms say what the engine does. Speakers may not answer, or its engine not answer Speakers (it is
+        busy for a moment): then no room shows Spotify, and that is not »nothing plays«. An older Speakers does not say
+        which it is, so there only a login that is named counts."""
+        rows = (getattr(self._data.rooms, "data", None) or {}).values()
+        answered = self._login_told is not None or any(row.get("engine_answered") is True for row in rows)
+        return self._data.rooms.last_update_success and answered
+
+    @property
+    def _logged_out(self) -> bool:
+        return self._told_all and self._login_told is None
+
     def _music(self) -> bool:
         """Spotify music that a change of login would end: also a paused song, and a start on its way."""
         start = self._data.start
@@ -344,7 +382,7 @@ class Profiles:
     def rooms_changed(self) -> None:
         ok = self._data.rooms.last_update_success
         back, self._speakers_ok = ok and not self._speakers_ok, ok
-        if back and self._to_tell():
+        if back:
             self._name_soon()  # It may be another version, or have missed that somebody left.
         self._clock()
         self.followed.rooms_changed()
@@ -356,14 +394,14 @@ class Profiles:
         silence: the clock stands still meanwhile."""
         lent = self.playing in self._accounts and self.playing != self.home_id
         if not self.on or not (lent or self.chosen != self.home_id) or (
-            self._speakers_ok and lent and self._spotify("playing", "connecting")
+            self._told_all and lent and self._spotify("playing", "connecting")
         ):
             self._stop_clock()
             self._loan = self._loan_left = None
             self._returned = 0
             return
         now = self._hass.loop.time()
-        if not self._speakers_ok:
+        if not self._told_all:
             if self._loan_timer is not None:
                 self._loan_left = max(0, self._loan_timer.when() - now)
                 self._stop_clock()
@@ -408,13 +446,13 @@ class Profiles:
             return False
         if self.agreed and self.playing == account.id == self.chosen:
             self._stop_clock()
-            self._begin(self._fixed, self._music_again, look_again=True)
+            self._begin(self._fixed, self._music_again)
         return True
 
     @property
     def _quiet(self) -> bool:
         """Speakers says that a change of login ends nothing, not even a paused song."""
-        return self._data.rooms.last_update_success and not self._spotify("playing", "paused", "connecting")
+        return self._told_all and not self._spotify("playing", "paused", "connecting")
 
     def _music_again(self, _account: Account) -> bool:
         """Their music is back, or Speakers does not answer: this change of login can wait."""
@@ -427,9 +465,9 @@ class Profiles:
         return True
 
     def _sounds_again(self, _account: Account) -> bool:
-        """The loan plays again just as it ran out: it goes on. (A home that can't log in stays where it is, says
-        why, and the clock tries again later and later.)"""
-        if not self._spotify("playing", "connecting"):
+        """The loan plays again just as it ran out, or may do so: it goes on. (A home that can't log in stays where
+        it is, says why, and the clock tries again later and later.)"""
+        if self._told_all and not self._spotify("playing", "connecting"):
             return False
         self._trying = None
         self.publish()
@@ -488,9 +526,9 @@ class Profiles:
         self.publish()
         return self._answer(None)
 
-    def _begin(self, account: Account, given_up, *, look_again: bool = False) -> asyncio.Task:
+    def _begin(self, account: Account, given_up) -> asyncio.Task:
         self._press += 1
-        change = self._change(account, self._press, given_up, look_again)
+        change = self._change(account, self._press, given_up)
         task = self._entry.async_create_background_task(
             self._hass, change, "podconnect profile change", eager_start=False
         )
@@ -509,19 +547,20 @@ class Profiles:
         self.publish()
         return True
 
-    async def _change(self, account: Account, mine: int, given_up, look_again: bool) -> str | None:
+    async def _change(self, account: Account, mine: int, given_up) -> str | None:
         """Log the engine in for the newest press. None, or the reason nothing changed."""
         reason = FAILED
         try:
             async with self._turn():
                 if self._press != mine:
                     return SUPERSEDED
-                if look_again:
-                    await self.look_again(account)
-                    if self._press != mine:
-                        return SUPERSEDED
+                await self.look_again(account)
+                if self._press != mine:
+                    return SUPERSEDED
                 if given_up(account):  # A song began while this waited: it plays on.
                     return None
+                if not self._told_all:
+                    return reason  # Nobody knows what this login would end.
                 reason = await self._login(account, lambda: self._press == mine)
         finally:
             if self._press == mine and self._trying is not None:
@@ -573,21 +612,18 @@ class Profiles:
     async def login_for(self, start) -> None:
         """The start's own person on the engine, before anything else is touched. Runs under `start_lock`."""
         from .reasons import explain
-        from .speaker_rules import OTHER_ACCOUNT
 
-        if not self.on or not self.supported:
+        if not self.supported:
+            return
+        if not self.on:
+            await self._own_login(start)
             return
         self._forget_failure()
         account = self._accounts.get(start.account)
         if account is None:
             return
-        if self.playing == GUEST and self._spotify("playing", "paused", "connecting"):
-            room = next(row for row in self._data.rooms.data.values() if row.get("source") == "spotify")
-            raise ServiceValidationError(
-                translation_domain=DOMAIN,
-                translation_key=OTHER_ACCOUNT,
-                translation_placeholders={"room": room.get("name") or room["id"], "action": "play_track"},
-            )
+        if self._guests_music:
+            self._refuse_for_another()
         if self.agreed and self.state(self._standard_account) == NEEDS_PHONE:
             self._name_soon()  # Perhaps its phone gave the speaker a login that nobody saw: then the next is there.
         asked, why, before = account, None, self.playing
@@ -630,6 +666,56 @@ class Profiles:
         await self._data.rooms.async_refresh()  # The song the login ended is not shown as somebody else's.
         start.check()
 
+    @property
+    def _kept(self) -> bool:
+        """Whether the speaker may have the home's own login. It keeps none for a home whose name there is not its id:
+        that one is on the speaker under the other name, and what plays may be its own."""
+        return self._saved is None or _hash(self._home.entry) in self._saved
+
+    @property
+    def _own_login_wanted(self) -> bool:
+        """One account: somebody else's login is on the speaker, or none at all."""
+        alone = self.supported and not self.on
+        return alone and self._kept and (self._digest != _hash(self._home.entry) or self._logged_out)
+
+    async def _own_login(self, start) -> None:
+        """One account, but not its login on the speaker (a phone, or an account that is not here now): Spotify would
+        not find the speaker. Only when Speakers has just said that it ends nobody's music. A login that is refused
+        stops nothing: the start is tried as it always was."""
+        if not self._own_login_wanted:
+            return
+        await self.look_again(self._home)
+        start.check()
+        if self._saved is not None and self._guests_music:
+            self._refuse_for_another()  # Before the room is changed: a guest's music stays where it is.
+        if not self._own_login_wanted or not self._told_all or self._guests_music:
+            return
+        reason = await self._login(self._home, start.admit_login)
+        start.check()
+        LOGGER.info("speaker_login event=own_login reason=%s", reason)
+        if reason is None:
+            await self._data.rooms.async_refresh()
+            start.check()
+
+    @property
+    def _guests_music(self) -> bool:
+        return self._another_login and self._spotify("playing", "paused", "connecting")
+
+    def not_seen(self) -> None:
+        """Spotify does not find the speaker for the home's one account. Somebody else's music there is why."""
+        if not self.on and self._guests_music:
+            self._refuse_for_another()
+
+    def _refuse_for_another(self) -> None:
+        from .speaker_rules import OTHER_ACCOUNT
+
+        room = next(row for row in self._data.rooms.data.values() if row.get("source") == "spotify")
+        raise ServiceValidationError(
+            translation_domain=DOMAIN,
+            translation_key=OTHER_ACCOUNT,
+            translation_placeholders={"room": room.get("name") or room["id"], "action": "play_track"},
+        )
+
     async def _ask(self, account: Account) -> None:
         """Whether this person listens elsewhere. A start on the login the speaker has asks itself, just before it is
         sent; only where it may go to »Standard« instead is it asked before the room is touched."""
@@ -637,11 +723,13 @@ class Profiles:
             await account.api.refuse_elsewhere(new_content=True)
 
     async def _login_unless_there(self, account: Account, start) -> str | None:
-        if self.playing != account.id:
-            if start.offer is not None:
-                await self.look_again(account)
-                start.check()
-            reason = await self._login(account, start.admit_login)
+        if self.playing != account.id or self._logged_out:
+            await self.look_again(account)
+            start.check()
+        if self.playing != account.id or self._logged_out:
+            if self._guests_music:
+                self._refuse_for_another()
+            reason = await self._login(account, start.admit_login) if self._told_all else FAILED
         else:
             # The speaker plays as »Standard«, but its login at Spotify has ended: nothing can be started with it.
             there = account is self._standard_account and account is not self._home
@@ -659,9 +747,9 @@ class Profiles:
     async def login_for_chosen(self) -> bool:
         """The same, for a start that does not go through a room (the hidden engine entity). Whether it asked, so the
         account that is in use may be another."""
-        if not self.on or not self.supported:
+        if not self.supported or not (self.on or self._own_login_wanted):
             return False
-        if self.playing == self.chosen and not (self.agreed and self.chosen != self._standard_account.id):
+        if self.on and self.playing == self.chosen and not (self.agreed and self.chosen != self._standard_account.id):
             return False
         try:
             async with self._data.start_lock:
@@ -683,7 +771,7 @@ class Profiles:
             reply = await self._data.speakers.login_account(_hash(account.entry))
         except SpeakersError as err:
             if err.rejected:
-                if self.playing == account.id:
+                if self._on_speaker(account):
                     return None  # Their own phone gave the speaker a login meanwhile: the no is about the one before.
                 if err.reason == "unsupported":
                     self.supported = False
@@ -699,15 +787,15 @@ class Profiles:
                 return UNKNOWN
             self.answers += 1
             self.follow(rows)
-            return None if self.playing == account.id else UNKNOWN
+            return None if self._on_speaker(account) else UNKNOWN
         self.answers += 1
         self._saved = set(reply["saved"])
         self._engine(reply["account_sha256"])
-        return None if self.playing == account.id else SUPERSEDED
+        return None if self._on_speaker(account) else SUPERSEDED
 
     async def look_again(self, account: Account) -> None:
-        """What nobody pressed for may never end music. Renewing the login can take seconds: only then are the rooms
-        read, so that nothing is left between the last look and the change."""
+        """A login ends what plays, so just before it the rooms are read. Renewing the account's own login can take
+        seconds: that is done first, so that nothing is left between the last look and the change."""
         await self._token(account)
         await self._data.rooms.async_refresh()
 
@@ -731,7 +819,9 @@ class Profiles:
     def _engine(self, digest: str | None) -> None:
         new, self._digest = digest and digest != self._digest, digest or self._digest
         self._resolve()
-        if new and self.playing in self._accounts and self._saved is not None and digest not in self._saved:
+        if new and self._another_login and not self.on:
+            LOGGER.warning("speaker_login event=another_account")
+        if new and self.knows(digest) and self._saved is not None and digest not in self._saved:
             self._name_soon()  # Their phone just gave the speaker a login: ask once whether it is kept.
 
     def _resolve(self) -> None:
@@ -821,8 +911,7 @@ class Profiles:
         """A person left the home: »Standard« is back on the speaker, and their login is deleted there."""
         account = self._accounts.pop(entry_id, None)
         if account is None:  # Turned off before the home was loaded: only the speaker still knows them.
-            if self._to_tell():
-                await self._name()
+            await self._name()
             return
         if self._trying is not None and self._trying[0] == entry_id:
             self._press += 1
@@ -850,10 +939,6 @@ class Profiles:
         family = self._family()
         return [digest for digest in self._told if digest not in family]
 
-    def _to_tell(self) -> bool:
-        """A home that never had more than one account has nothing to say."""
-        return len(family := self._family()) > 1 or self._told not in ([], family)
-
     async def _name(self) -> None:
         """Tell Speakers who belongs to the home, and whose saved login to delete: those it knew who have left."""
         async with self._telling:
@@ -873,8 +958,9 @@ class Profiles:
             else:
                 # Whose login the engine has comes from the rooms: this answer may be older than they are.
                 self.supported, self._saved = True, set(reply["saved"])
-                self._told = family
-                await self._store.async_save({"told": family})
+                if self._told != family:
+                    self._told = family
+                    await self._store.async_save({"told": family})
         self._guard()
         self.publish()
 
