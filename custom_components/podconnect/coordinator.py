@@ -595,14 +595,10 @@ class PodConnectCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # nothing was sent; the last data stays.
                 outcome = "budget"
                 self.budget_deferred_polls += 1
-                if cached and read_devices:
-                    self._devices_wanted = True
                 if isinstance(self.data, dict):
                     return self.data
                 raise UpdateFailed(str(err)) from err
             outcome = "spotify_api"
-            if cached and read_devices:
-                self._devices_wanted = True
             remaining = getattr(self.api, "rate_limit_remaining", lambda: 0.0)()
             if remaining > 0:
                 raise UpdateFailed(str(err), retry_after=remaining) from err
@@ -612,6 +608,12 @@ class PodConnectCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             raise
         except UpdateFailed:
             outcome = "owner_changed"
+            raise
+        except TimeoutError:
+            outcome = "timeout"
+            raise
+        except OSError:
+            outcome = "transport"
             raise
         except Exception:
             outcome = "unexpected"
@@ -630,6 +632,10 @@ class PodConnectCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 raise
             finally:
                 if outcome != "success":
+                    # The cache was not replaced. Keep the requested device read for
+                    # the next normal poll, even if the post-command deadline fired.
+                    if cached and read_devices:
+                        self._devices_wanted = True
                     diagnose(outcome)
         try:
             self._check_command_owner()

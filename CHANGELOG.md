@@ -1,3 +1,9 @@
+## Speakers 0.26.151 / Control 0.10.76 — Hent højttalerlisten efter et afbrudt opslag
+
+- Afbrydes opdateringen efter en kommando, henter næste normale statusopslag også højttalerlisten.
+  Kommandoen bliver ikke gentaget.
+- Loggen skelner mellem en overskredet tidsgrænse og en afbrudt netværksforbindelse ved statusopslag.
+
 ## Speakers 0.26.150 / Control 0.10.75 — Højttaleren finder selv hjem til jeres Spotify
 
 - Har en gæst brugt højttaleren fra sin egen telefon, kan I starte musik på skærmen bagefter. Højttaleren gemmer nu
