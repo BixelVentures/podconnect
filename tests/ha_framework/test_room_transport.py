@@ -775,6 +775,43 @@ class RoomTransportFrameworkTests(CommandFrameworkTests):
             return_response=True,
         )
 
+    async def test_timed_out_playback_read_is_classified_and_does_not_refresh_cached_devices(self):
+        coordinator = self.entries[0].runtime_data.coordinator
+        with (
+            self.assertLogs("custom_components.podconnect", level="WARNING") as captured,
+            patch.object(coordinator.api, "playback_state", side_effect=TimeoutError("private sentinel")),
+        ):
+            await coordinator.async_refresh()
+        self.assertFalse(coordinator.last_update_success)
+        diagnostics = [line for line in captured.output if "playback_poll event=failed" in line]
+        self.assertEqual(len(diagnostics), 1)
+        self.assertIn(" kind=timeout playback=error playback_kind=timeout", diagnostics[0])
+        self.assertIn("devices=cached", diagnostics[0])
+        self.assertNotIn("private sentinel", diagnostics[0])
+        await coordinator.async_refresh()
+        self.assertTrue(coordinator.last_update_success)
+        self.assertFalse(any("devices" in path for _, path, *_ in self.calls))
+
+    async def test_interrupted_post_command_read_keeps_device_refresh_for_next_poll(self):
+        coordinator = self.entries[0].runtime_data.coordinator
+        for error in (TimeoutError(), ConnectionResetError(), asyncio.CancelledError()):
+            with self.subTest(error=type(error).__name__):
+                self.calls.clear()
+                with (
+                    patch.object(coordinator.api, "devices", side_effect=error),
+                    patch.object(coordinator, "_schedule_followup_refreshes"),
+                ):
+                    await coordinator.async_refresh_after_command()
+                    self.assertFalse(coordinator.last_update_success)
+                self.calls.clear()
+                await coordinator.async_refresh()
+                self.assertTrue(coordinator.last_update_success)
+                self.assertEqual(sum("devices" in path for _, path, *_ in self.calls), 1)
+                self.calls.clear()
+                await coordinator.async_refresh()
+                self.assertFalse(any("devices" in path for _, path, *_ in self.calls))
+                self.assertEqual(self._writes(), [])
+
     async def test_playback_failure_distinguishes_cached_devices_from_a_live_read(self):
         coordinator = self.entries[0].runtime_data.coordinator
         read_devices = coordinator.api.devices
